@@ -1,0 +1,1049 @@
+//! Model Context Protocol (MCP) Server & Command Dispatcher for KFlow.
+//!
+//! Supports:
+//! - Live GUI synchronization over `bridge.json` when the KFlow desktop app is open
+//! - Seamless standalone headless CFD + GPU/CPU viewport execution when KFlow is not open
+//! - Stdio JSON-RPC 2.0 (`kflow-mcp`) and Streamable HTTP (`kflow-mcp --http 127.0.0.1:8095`)
+
+pub mod bridge;
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::Path;
+
+use base64::Engine as _;
+use bridge::BridgeClient;
+use kflow_kreate::{read_kreate_or_cad_file, KreateBridgeClient};
+use kflow_model::{
+    builtin_fluids, builtin_solids, list_presets, preset_by_id, FaceBoundary, FaceId, GridPreset,
+    Language, PartRole, PartShape, PartThermalMode, Project, SolverBackendPref, TurbulenceModel,
+};
+use kflow_render::{
+    build_scene_geometry, render_headless_png, OrbitCamera, PartShadeMode, SliceAxis,
+    ViewportSettings,
+};
+use kflow_solver::{
+    export_colored_mesh_obj, export_markdown_report, export_slice_csv, export_vtk, probe_at_point,
+    ColormapKind, FieldKind, SimulationEngine,
+};
+use serde_json::{json, Value};
+
+pub const PROTOCOL_VERSION: &str = "2025-06-18";
+const KNOWN_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
+
+const INSTRUCTIONS: &str = "\
+KFlow is an expert-grade 3D Fluid Dynamics (D3Q19 Regularized LBM + Smagorinsky LES) and \
+Conjugate Heat Transfer (Patankar Power-Law Harmonic-Interface CHT + Boussinesq Buoyancy) \
+simulator integrated with Kreate. \
+Workflow: \
+1. Call `get_status` or `list_presets` / `load_preset` (or `kreate_import_live` / `open_file` for .kreate, .step, .stl, .glb, .obj) to set up geometry. \
+2. Use `configure_domain`, `set_boundary`, `add_box_part`, and `configure_part` to assign fluids (air, water, dielectric fluid), heat dissipation in Watts (W), supply fans, or vents. \
+3. Call `run_simulation` (e.g., steps=160) to compute coupled 3D velocity, pressure, temperature, and air-age fields. \
+4. Call `get_summary` and `probe_point` to inspect junction temperatures, thermal resistance R_theta [K/W], Nusselt/Reynolds/Rayleigh numbers, pressure drop [Pa], drag/lift Cd/Cl, ACH, and safety verdicts. \
+5. Call `set_view` and `capture_viewport` to visually inspect the 3D thermal plume, slice contours, and streamlines as a PNG image, or `kreate_export_streamlines` to send 3D streamlines back into Kreate.";
+
+const PROMPTS: &[(&str, &str, &str, &str)] = &[
+    (
+        "analyze_kreate_cooling",
+        "Import the open 3D model from Kreate and analyze its thermal cooling performance",
+        "heat_watts",
+        "Import the active 3D scene from Kreate using `kreate_import_live`, assign {} W of heat generation to the main heat source part, run 180 simulation steps, capture a 3D thermal viewport image, and summarize peak temperature, R_theta, and cooling improvement advice.",
+    ),
+    (
+        "optimize_heatsink",
+        "Run CPU heatsink cooling simulation and evaluate fan speed sensitivity",
+        "target_temp_c",
+        "Load the `cpu_heatsink` preset in KFlow, run the simulation, and check if peak CPU die temperature stays below {} °C. Adjust inlet air velocity with `set_boundary` until the target is met with minimal pressure drop, then capture the viewport.",
+    ),
+    (
+        "room_ventilation_audit",
+        "Evaluate indoor HVAC thermal comfort, air age, and stagnant dead-zones",
+        "supply_temp_c",
+        "Load the `room_hvac` preset, configure the ceiling diffuser supply temperature to {} °C, run 180 simulation steps, inspect `get_summary` for ACH and dead-zone percentage, and capture both temperature and air_age slice views.",
+    ),
+];
+
+/// Stateful KFlow workspace usable headless inside `kflow-mcp` or `kflowc`,
+/// and mirrored by the live GUI's bridge handler.
+pub struct SimWorkspace {
+    pub project: Project,
+    pub engine: SimulationEngine,
+    pub view: ViewportSettings,
+    pub camera: OrbitCamera,
+}
+
+impl Default for SimWorkspace {
+    fn default() -> Self {
+        Self::from_project(Project::default())
+    }
+}
+
+impl SimWorkspace {
+    pub fn from_project(project: Project) -> Self {
+        let engine = SimulationEngine::new(&project, None);
+        let mut camera = OrbitCamera::default();
+        camera.fit_bounds(project.domain.min, project.domain.max);
+        Self {
+            project,
+            engine,
+            view: ViewportSettings::default(),
+            camera,
+        }
+    }
+
+    pub fn rebuild_solver(&mut self) {
+        self.engine = SimulationEngine::new(&self.project, None);
+    }
+
+    pub fn execute(&mut self, method: &str, params: &Value) -> Result<Value, String> {
+        execute_on_parts(
+            &mut self.project,
+            &mut self.engine,
+            &mut self.view,
+            &mut self.camera,
+            method,
+            params,
+            None,
+        )
+    }
+}
+
+/// Shared execution logic used by BOTH the headless MCP workspace AND the live GUI window!
+pub fn execute_on_parts(
+    project: &mut Project,
+    engine: &mut SimulationEngine,
+    view: &mut ViewportSettings,
+    camera: &mut OrbitCamera,
+    method: &str,
+    params: &Value,
+    gui_png_capture: Option<&dyn Fn(&Project, &SimulationEngine, &ViewportSettings, &OrbitCamera, u32, u32) -> Result<Vec<u8>, String>>,
+) -> Result<Value, String> {
+    match method {
+        "get_status" => {
+            let (dims, dx) = project.domain.resolved_grid();
+            Ok(json!({
+                "project_name": project.name,
+                "category": format!("{:?}", project.category),
+                "fluid_id": project.domain.fluid_id,
+                "ambient_temp_c": project.domain.ambient_temp_c,
+                "buoyancy_enabled": project.domain.buoyancy_enabled,
+                "grid_dims": dims,
+                "cell_size_mm": dx * 1000.0,
+                "backend": engine.backend_label(),
+                "steps_completed": engine.step_count(),
+                "total_heat_watts": project.total_heat_watts(),
+                "domain_min": project.domain.min,
+                "domain_max": project.domain.max,
+                "parts": project.parts.iter().map(|p| {
+                    let (lo, hi) = p.shape.bounds();
+                    json!({
+                        "id": p.id,
+                        "name": p.name,
+                        "visible": p.visible,
+                        "role": p.role.summary_label(false),
+                        "bounds_min": lo,
+                        "bounds_max": hi,
+                    })
+                }).collect::<Vec<_>>(),
+            }))
+        }
+        "list_presets" => Ok(json!({ "presets": list_presets() })),
+        "load_preset" => {
+            let id = params
+                .get("preset_id")
+                .and_then(Value::as_str)
+                .unwrap_or("cpu_heatsink");
+            *project = preset_by_id(id);
+            camera.fit_bounds(project.domain.min, project.domain.max);
+            *engine = SimulationEngine::new(project, None);
+            Ok(json!({
+                "loaded": project.name,
+                "preset_id": id,
+                "parts": project.parts.len(),
+                "grid_dims": engine.grid().dims,
+            }))
+        }
+        "list_materials" => Ok(json!({
+            "fluids": builtin_fluids(),
+            "solids": builtin_solids(),
+        })),
+        "open_file" => {
+            let path_str = params
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or("missing `path`")?;
+            let path = Path::new(path_str);
+            let ext = path
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_default();
+            if ext == "kflow" || ext == "json" {
+                *project = Project::load_file(path)?;
+            } else {
+                let unit = params.get("unit_scale").and_then(Value::as_f64).map(|v| v as f32);
+                let parts = read_kreate_or_cad_file(path, unit, 1)?;
+                project.name = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Imported Model")
+                    .to_string();
+                project.parts = parts;
+                project.next_part_id = project.parts.len() as u64 + 1;
+                project.fit_domain_around_parts(0.6, 1.4, 0.5);
+            }
+            camera.fit_bounds(project.domain.min, project.domain.max);
+            *engine = SimulationEngine::new(project, None);
+            Ok(json!({
+                "opened": path_str,
+                "project_name": project.name,
+                "part_count": project.parts.len(),
+                "domain_min": project.domain.min,
+                "domain_max": project.domain.max,
+            }))
+        }
+        "save_project" => {
+            let path_str = params
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or("missing `path`")?;
+            project.save_file(Path::new(path_str))?;
+            Ok(json!({ "saved": path_str }))
+        }
+        "kreate_import_live" => {
+            let selected_only = params
+                .get("selected_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let replace = params
+                .get("replace_existing")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let client = KreateBridgeClient::connect()?;
+            let start_id = if replace { 1 } else { project.next_part_id };
+            let (parts, note) = client.import_live_parts(selected_only, start_id)?;
+            if replace {
+                project.parts = parts;
+            } else {
+                project.parts.extend(parts);
+            }
+            project.next_part_id = project.parts.iter().map(|p| p.id).max().unwrap_or(0) + 1;
+            project.fit_domain_around_parts(0.6, 1.4, 0.5);
+            camera.fit_bounds(project.domain.min, project.domain.max);
+            *engine = SimulationEngine::new(project, None);
+            Ok(json!({
+                "message": note,
+                "part_count": project.parts.len(),
+                "domain_min": project.domain.min,
+                "domain_max": project.domain.max,
+            }))
+        }
+        "kreate_export_streamlines" => {
+            let name = params
+                .get("object_name")
+                .and_then(Value::as_str)
+                .unwrap_or("KFlow_Streamlines");
+            let geom = build_scene_geometry(project, engine.grid(), engine.fields(), view, 0.0);
+            let client = KreateBridgeClient::connect()?;
+            let msg = client.send_visual_mesh(&geom.streamline_mesh, name)?;
+            Ok(json!({ "message": msg }))
+        }
+        "configure_domain" => {
+            if let Some(f) = params.get("fluid_id").and_then(Value::as_str) {
+                project.domain.fluid_id = f.to_string();
+            }
+            if let Some(t) = params.get("ambient_temp_c").and_then(Value::as_f64) {
+                project.domain.ambient_temp_c = t as f32;
+            }
+            if let Some(b) = params.get("buoyancy_enabled").and_then(Value::as_bool) {
+                project.domain.buoyancy_enabled = b;
+            }
+            if let Some(gp) = params.get("grid_preset").and_then(Value::as_str) {
+                project.domain.grid_preset = match gp {
+                    "fast" => GridPreset::Fast,
+                    "fine" => GridPreset::Fine,
+                    "ultra" => GridPreset::Ultra,
+                    _ => GridPreset::Standard,
+                };
+            }
+            if let Some(tb) = params.get("turbulence").and_then(Value::as_str) {
+                project.domain.turbulence = match tb {
+                    "laminar" => TurbulenceModel::Laminar,
+                    _ => TurbulenceModel::SmagorinskyLes,
+                };
+            }
+            if let Some(bk) = params.get("backend").and_then(Value::as_str) {
+                project.domain.backend_pref = match bk {
+                    "cpu" => SolverBackendPref::Cpu,
+                    _ => SolverBackendPref::AutoGpu,
+                };
+            }
+            if params
+                .get("auto_fit_bounds")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                project.fit_domain_around_parts(0.6, 1.4, 0.5);
+                camera.fit_bounds(project.domain.min, project.domain.max);
+            }
+            *engine = SimulationEngine::new(project, None);
+            Ok(json!({
+                "grid_dims": engine.grid().dims,
+                "cell_size_mm": engine.grid().dx * 1000.0,
+                "backend": engine.backend_label(),
+            }))
+        }
+        "set_boundary" => {
+            let face_str = params
+                .get("face")
+                .and_then(Value::as_str)
+                .ok_or("missing `face`")?;
+            let face = match face_str {
+                "min_x" => FaceId::MinX,
+                "max_x" => FaceId::MaxX,
+                "min_y" => FaceId::MinY,
+                "max_y" => FaceId::MaxY,
+                "min_z" => FaceId::MinZ,
+                "max_z" => FaceId::MaxZ,
+                other => return Err(format!("unknown face `{other}`")),
+            };
+            let kind = params
+                .get("kind")
+                .and_then(Value::as_str)
+                .ok_or("missing `kind`")?;
+            let temp = params
+                .get("temperature_c")
+                .and_then(Value::as_f64)
+                .map(|v| v as f32)
+                .unwrap_or(project.domain.ambient_temp_c);
+            let bc = match kind {
+                "velocity_inlet" => {
+                    let v = parse_vec3(params.get("velocity"), [2.0, 0.0, 0.0]);
+                    FaceBoundary::VelocityInlet {
+                        velocity: v,
+                        temperature_c: temp,
+                    }
+                }
+                "pressure_outlet" => FaceBoundary::PressureOutlet {
+                    gauge_pa: 0.0,
+                    backflow_temp_c: temp,
+                },
+                "adiabatic_wall" => FaceBoundary::NoSlipAdiabatic,
+                "isothermal_wall" => FaceBoundary::NoSlipIsothermal {
+                    temperature_c: temp,
+                },
+                "symmetry" => FaceBoundary::FreeSlipSymmetry,
+                "natural_vent" => FaceBoundary::NaturalVent {
+                    ambient_temp_c: temp,
+                },
+                other => return Err(format!("unknown boundary kind `{other}`")),
+            };
+            *project.domain.boundaries.get_mut(face) = bc;
+            *engine = SimulationEngine::new(project, None);
+            Ok(json!({ "updated_face": face_str, "kind": kind }))
+        }
+        "add_box_part" => {
+            let name = params
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("새 부품");
+            let min = parse_vec3(params.get("min"), [-0.01, -0.01, 0.0]);
+            let max = parse_vec3(params.get("max"), [0.01, 0.01, 0.02]);
+            let mat = params
+                .get("material_id")
+                .and_then(Value::as_str)
+                .unwrap_or("al_6061");
+            let role = if let Some(w) = params.get("heat_watts").and_then(Value::as_f64) {
+                PartRole::Solid {
+                    material_id: mat.into(),
+                    thermal: PartThermalMode::HeatPower { watts: w as f32 },
+                }
+            } else {
+                PartRole::Solid {
+                    material_id: mat.into(),
+                    thermal: PartThermalMode::Conduction,
+                }
+            };
+            let id = project.add_part(name, PartShape::Box { min, max }, role);
+            *engine = SimulationEngine::new(project, None);
+            Ok(json!({ "part_id": id, "name": name }))
+        }
+        "configure_part" => {
+            let target_id = params.get("part_id").and_then(Value::as_u64);
+            let target_name = params.get("name").and_then(Value::as_str);
+            let part = project
+                .parts
+                .iter_mut()
+                .find(|p| Some(p.id) == target_id || target_name.is_some_and(|n| p.name.contains(n)))
+                .ok_or("part not found by `part_id` or `name`")?;
+
+            if let Some(vis) = params.get("visible").and_then(Value::as_bool) {
+                part.visible = vis;
+            }
+            let mat_id = params
+                .get("material_id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    part.role
+                        .solid_material()
+                        .map(|m| m.id)
+                        .unwrap_or_else(|| "al_6061".into())
+                });
+
+            if let Some(role_kind) = params.get("role").and_then(Value::as_str) {
+                part.role = match role_kind {
+                    "heat_power" => PartRole::Solid {
+                        material_id: mat_id,
+                        thermal: PartThermalMode::HeatPower {
+                            watts: params
+                                .get("watts")
+                                .and_then(Value::as_f64)
+                                .unwrap_or(25.0) as f32,
+                        },
+                    },
+                    "fixed_temperature" => PartRole::Solid {
+                        material_id: mat_id,
+                        thermal: PartThermalMode::FixedTemperature {
+                            temperature_c: params
+                                .get("temperature_c")
+                                .and_then(Value::as_f64)
+                                .unwrap_or(50.0) as f32,
+                        },
+                    },
+                    "adiabatic" => PartRole::Solid {
+                        material_id: mat_id,
+                        thermal: PartThermalMode::Adiabatic,
+                    },
+                    "supply_fan" => PartRole::SupplyFan {
+                        velocity: parse_vec3(params.get("velocity"), [2.0, 0.0, 0.0]),
+                        supply_temp_c: params
+                            .get("temperature_c")
+                            .and_then(Value::as_f64)
+                            .unwrap_or(20.0) as f32,
+                    },
+                    "exhaust_vent" => PartRole::ExhaustVent { gauge_pa: 0.0 },
+                    _ => PartRole::Solid {
+                        material_id: mat_id,
+                        thermal: PartThermalMode::Conduction,
+                    },
+                };
+            }
+            let pid = part.id;
+            let summary = part.role.summary_label(false);
+            *engine = SimulationEngine::new(project, None);
+            Ok(json!({ "part_id": pid, "role": summary }))
+        }
+        "run_simulation" => {
+            let steps = params
+                .get("steps")
+                .and_then(Value::as_u64)
+                .unwrap_or(150)
+                .clamp(1, 5000) as usize;
+            let th_sub = params
+                .get("thermal_substeps")
+                .and_then(Value::as_u64)
+                .unwrap_or(4)
+                .clamp(2, 24) as usize;
+
+            let batch = 25usize;
+            let mut done = 0usize;
+            let mut last = None;
+            while done < steps {
+                let chunk = (steps - done).min(batch);
+                last = Some(engine.step_n(chunk, th_sub));
+                done += chunk;
+            }
+            let sum = engine.summary(project);
+            Ok(json!({
+                "steps_completed": engine.step_count(),
+                "last_residual": last,
+                "summary": sum,
+            }))
+        }
+        "reset_simulation" => {
+            *engine = SimulationEngine::new(project, None);
+            Ok(json!({ "reset": true }))
+        }
+        "get_summary" => Ok(serde_json::to_value(engine.summary(project)).map_err(|e| e.to_string())?),
+        "probe_point" => {
+            let pos = parse_vec3(params.get("position"), [0.0, 0.0, 0.0]);
+            let probe = probe_at_point(pos, engine.grid(), engine.fields());
+            Ok(serde_json::to_value(probe).map_err(|e| e.to_string())?)
+        }
+        "set_view" => {
+            if let Some(f) = params.get("field").and_then(Value::as_str) {
+                view.field = match f {
+                    "velocity" => FieldKind::VelocityMag,
+                    "pressure" => FieldKind::Pressure,
+                    "vorticity" => FieldKind::Vorticity,
+                    "q_criterion" => FieldKind::QCriterion,
+                    "eddy_viscosity" => FieldKind::TurbulentViscosity,
+                    "air_age" => FieldKind::AirAge,
+                    _ => FieldKind::Temperature,
+                };
+            }
+            if let Some(cm) = params.get("colormap").and_then(Value::as_str) {
+                view.colormap = match cm {
+                    "turbo" => ColormapKind::Turbo,
+                    "viridis" => ColormapKind::Viridis,
+                    "coolwarm" => ColormapKind::Coolwarm,
+                    _ => ColormapKind::Thermal,
+                };
+            }
+            if let Some(ax) = params.get("slice_axis").and_then(Value::as_str) {
+                view.slice_axis = match ax {
+                    "x" => SliceAxis::X,
+                    "z" => SliceAxis::Z,
+                    _ => SliceAxis::Y,
+                };
+            }
+            if let Some(sp) = params.get("slice_pos").and_then(Value::as_f64) {
+                view.slice_pos = (sp as f32).clamp(0.0, 1.0);
+            }
+            if let Some(sl) = params.get("show_streamlines").and_then(Value::as_bool) {
+                view.show_streamlines = sl;
+            }
+            if let Some(iso) = params.get("show_isosurface").and_then(Value::as_bool) {
+                view.show_isosurface = iso;
+            }
+            if let Some(pm) = params.get("part_mode").and_then(Value::as_str) {
+                view.part_mode = match pm {
+                    "solid" => PartShadeMode::MaterialSolid,
+                    "xray" => PartShadeMode::TranslucentXray,
+                    _ => PartShadeMode::ThermalSurface,
+                };
+            }
+            if let Some(cam) = params.get("camera").and_then(Value::as_str) {
+                camera.set_standard_view(cam);
+            }
+            Ok(json!({ "view": view }))
+        }
+        "capture_viewport" => {
+            let w = params.get("width").and_then(Value::as_u64).unwrap_or(960) as u32;
+            let h = params.get("height").and_then(Value::as_u64).unwrap_or(600) as u32;
+            let png = if let Some(cb) = gui_png_capture {
+                cb(project, engine, view, camera, w, h)?
+            } else {
+                render_headless_png(project, engine.grid(), engine.fields(), view, camera, w, h)?
+            };
+            if let Some(out_path) = params.get("save_path").and_then(Value::as_str) {
+                std::fs::write(out_path, &png).map_err(|e| e.to_string())?;
+            }
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+            Ok(json!({
+                "png_base64": b64,
+                "width": w,
+                "height": h,
+                "field": view.field.label(false),
+            }))
+        }
+        "export_results" => {
+            let path_str = params
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or("missing `path`")?;
+            let path = Path::new(path_str);
+            let ext = path
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_default();
+            match ext.as_str() {
+                "vtk" => {
+                    let vtk = export_vtk(engine.grid(), engine.fields());
+                    std::fs::write(path, vtk).map_err(|e| e.to_string())?;
+                }
+                "csv" => {
+                    let ax = view.slice_axis.index();
+                    let idx = ((view.slice_pos * (engine.grid().dims[ax] - 1) as f32).round()
+                        as usize)
+                        .min(engine.grid().dims[ax] - 1);
+                    let csv = export_slice_csv(engine.grid(), engine.fields(), ax, idx);
+                    std::fs::write(path, csv).map_err(|e| e.to_string())?;
+                }
+                "obj" => {
+                    let geom = build_scene_geometry(project, engine.grid(), engine.fields(), view, 0.0);
+                    let obj = export_colored_mesh_obj(&geom.streamline_mesh, "KFlow_Streamlines");
+                    std::fs::write(path, obj).map_err(|e| e.to_string())?;
+                }
+                "md" => {
+                    let sum = engine.summary(project);
+                    let md = export_markdown_report(project, &sum, Language::Ko);
+                    std::fs::write(path, md).map_err(|e| e.to_string())?;
+                }
+                _ => return Err("supported export extensions: .vtk, .csv, .obj, .md".into()),
+            }
+            Ok(json!({ "exported": path_str }))
+        }
+        other => Err(format!("unknown method `{other}`")),
+    }
+}
+
+fn parse_vec3(v: Option<&Value>, default: [f32; 3]) -> [f32; 3] {
+    let Some(arr) = v.and_then(Value::as_array) else {
+        return default;
+    };
+    if arr.len() < 3 {
+        return default;
+    }
+    [
+        arr[0].as_f64().unwrap_or(default[0] as f64) as f32,
+        arr[1].as_f64().unwrap_or(default[1] as f64) as f32,
+        arr[2].as_f64().unwrap_or(default[2] as f64) as f32,
+    ]
+}
+
+pub fn tools_schema() -> Value {
+    json!([
+        {
+            "name": "get_status",
+            "description": "Inspects the active KFlow simulation project: domain bounds, grid dimensions, fluid, total heat Watts, steps completed, compute backend (GPU/CPU), and scene parts.",
+            "inputSchema": { "type": "object", "properties": {} },
+            "annotations": { "readOnlyHint": true }
+        },
+        {
+            "name": "list_presets",
+            "description": "Lists all 6 built-in CFD & Conjugate Heat Transfer presets (CPU heatsink, PCB natural convection, indoor room HVAC, liquid coldplate, 3D wind tunnel, Rayleigh-Benard).",
+            "inputSchema": { "type": "object", "properties": {} },
+            "annotations": { "readOnlyHint": true }
+        },
+        {
+            "name": "load_preset",
+            "description": "Loads a ready-to-run CFD/thermal preset by ID.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "preset_id": {
+                        "type": "string",
+                        "enum": ["cpu_heatsink", "pcb_enclosure", "room_hvac", "liquid_coldplate", "wind_tunnel", "rayleigh_benard"]
+                    }
+                },
+                "required": ["preset_id"]
+            }
+        },
+        {
+            "name": "list_materials",
+            "description": "Lists working fluids (air, water, glycol, dielectric immersion fluid, mineral oil, helium) and CHT solids (aluminum, copper, silicon die, FR-4 PCB, AlN ceramic, steel, ABS).",
+            "inputSchema": { "type": "object", "properties": {} },
+            "annotations": { "readOnlyHint": true }
+        },
+        {
+            "name": "open_file",
+            "description": "Opens a `.kflow` project, `.kreate` native Kreate scene, or CAD/mesh file (`.step`, `.stp`, `.stl`, `.obj`, `.glb`, `.gltf`, `.3mf`, `.ply`, `.fbx`).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Absolute path to file." },
+                    "unit_scale": { "type": "number", "description": "Optional metres-per-unit scale override." }
+                },
+                "required": ["path"]
+            }
+        },
+        {
+            "name": "save_project",
+            "description": "Saves the open KFlow setup to a `.kflow` archive.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "path": { "type": "string" } },
+                "required": ["path"]
+            }
+        },
+        {
+            "name": "kreate_import_live",
+            "description": "Connects to a running Kreate application via its local bridge.json socket and imports its 3D mesh objects (with exact world transforms) directly into KFlow.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "selected_only": { "type": "boolean", "description": "Import only objects currently selected in Kreate. Default false." },
+                    "replace_existing": { "type": "boolean", "description": "Replace existing parts in KFlow. Default true." }
+                }
+            }
+        },
+        {
+            "name": "kreate_export_streamlines",
+            "description": "Generates 3D colored streamline tubes from the current KFlow simulation and sends them directly into the running Kreate viewport.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "object_name": { "type": "string", "description": "Object name in Kreate. Default KFlow_Streamlines." }
+                }
+            }
+        },
+        {
+            "name": "configure_domain",
+            "description": "Updates fluid material, ambient temperature, grid resolution (`fast`/`standard`/`fine`/`ultra`), Boussinesq buoyancy, turbulence model (`les`/`laminar`), or GPU/CPU backend.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "fluid_id": { "type": "string" },
+                    "ambient_temp_c": { "type": "number" },
+                    "buoyancy_enabled": { "type": "boolean" },
+                    "grid_preset": { "type": "string", "enum": ["fast", "standard", "fine", "ultra"] },
+                    "turbulence": { "type": "string", "enum": ["les", "laminar"] },
+                    "backend": { "type": "string", "enum": ["gpu", "cpu"] },
+                    "auto_fit_bounds": { "type": "boolean" }
+                }
+            }
+        },
+        {
+            "name": "set_boundary",
+            "description": "Sets boundary condition on one of the 6 outer domain faces.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "face": { "type": "string", "enum": ["min_x", "max_x", "min_y", "max_y", "min_z", "max_z"] },
+                    "kind": { "type": "string", "enum": ["velocity_inlet", "pressure_outlet", "adiabatic_wall", "isothermal_wall", "symmetry", "natural_vent"] },
+                    "velocity": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "temperature_c": { "type": "number" }
+                },
+                "required": ["face", "kind"]
+            }
+        },
+        {
+            "name": "add_box_part",
+            "description": "Adds a 3D box component (chip, heatsink fin, baffle) to the CFD scene.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "min": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "max": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "material_id": { "type": "string" },
+                    "heat_watts": { "type": "number" }
+                },
+                "required": ["name", "min", "max"]
+            }
+        },
+        {
+            "name": "configure_part",
+            "description": "Configures thermal/flow role (`conduction`, `heat_power`, `fixed_temperature`, `adiabatic`, `supply_fan`, `exhaust_vent`) and solid material on a part.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "part_id": { "type": "integer" },
+                    "name": { "type": "string" },
+                    "visible": { "type": "boolean" },
+                    "material_id": { "type": "string" },
+                    "role": { "type": "string", "enum": ["conduction", "heat_power", "fixed_temperature", "adiabatic", "supply_fan", "exhaust_vent"] },
+                    "watts": { "type": "number" },
+                    "temperature_c": { "type": "number" },
+                    "velocity": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }
+                }
+            }
+        },
+        {
+            "name": "run_simulation",
+            "description": "Advances the 3D coupled Lattice Boltzmann + Conjugate Heat Transfer solver for `steps` iterations and returns residuals & full engineering summary.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "steps": { "type": "integer", "default": 150 },
+                    "thermal_substeps": { "type": "integer", "default": 4 }
+                }
+            }
+        },
+        {
+            "name": "reset_simulation",
+            "description": "Resets flow and temperature fields to initial conditions.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "get_summary",
+            "description": "Returns peak/mean temperatures, thermal resistance R_theta [K/W], Nusselt/Reynolds/Rayleigh numbers, static pressure drop [Pa], drag/lift Cd/Cl, ACH, air age, per-part verdicts, and plain-language advice.",
+            "inputSchema": { "type": "object", "properties": {} },
+            "annotations": { "readOnlyHint": true }
+        },
+        {
+            "name": "probe_point",
+            "description": "Samples local velocity `[ux, uy, uz]`, speed, gauge pressure, temperature, and air age at `[x, y, z]` metres.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }
+                },
+                "required": ["position"]
+            },
+            "annotations": { "readOnlyHint": true }
+        },
+        {
+            "name": "set_view",
+            "description": "Configures the 3D scientific viewport (field, colormap, slice axis/position, streamlines, iso-surface, CAD shading mode, camera angle).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "field": { "type": "string", "enum": ["temperature", "velocity", "pressure", "vorticity", "q_criterion", "eddy_viscosity", "air_age"] },
+                    "colormap": { "type": "string", "enum": ["thermal", "turbo", "viridis", "coolwarm"] },
+                    "slice_axis": { "type": "string", "enum": ["x", "y", "z"] },
+                    "slice_pos": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                    "show_streamlines": { "type": "boolean" },
+                    "show_isosurface": { "type": "boolean" },
+                    "part_mode": { "type": "string", "enum": ["thermal", "solid", "xray"] },
+                    "camera": { "type": "string", "enum": ["iso", "front", "right", "top"] }
+                }
+            }
+        },
+        {
+            "name": "capture_viewport",
+            "description": "Renders the 3D scientific viewport as a PNG image (returned directly as an MCP image block).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "width": { "type": "integer", "default": 960 },
+                    "height": { "type": "integer", "default": 600 },
+                    "save_path": { "type": "string", "description": "Optional path to also write the PNG on disk." }
+                }
+            },
+            "annotations": { "readOnlyHint": true }
+        },
+        {
+            "name": "export_results",
+            "description": "Exports simulation data to `.vtk` (ParaView), `.csv` (slice table), `.obj` (3D colored streamlines), or `.md` (engineering report).",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "path": { "type": "string" } },
+                "required": ["path"]
+            }
+        }
+    ])
+}
+
+pub struct McpRouter {
+    standalone_only: bool,
+    fallback: SimWorkspace,
+}
+
+impl McpRouter {
+    pub fn new(standalone_only: bool) -> Self {
+        Self {
+            standalone_only,
+            fallback: SimWorkspace::default(),
+        }
+    }
+
+    pub fn call_method(&mut self, method: &str, params: &Value) -> Result<Value, String> {
+        if !self.standalone_only {
+            if let Some(gui_reply) = BridgeClient::try_call_live_gui(method, params) {
+                return gui_reply;
+            }
+        }
+        self.fallback.execute(method, params)
+    }
+
+    pub fn handle_jsonrpc(&mut self, message: &Value) -> Option<Value> {
+        let id = message.get("id").cloned()?;
+        let method = message.get("method").and_then(Value::as_str).unwrap_or("");
+
+        let result: Result<Value, (i64, String)> = match method {
+            "initialize" => {
+                let asked = message
+                    .pointer("/params/protocolVersion")
+                    .and_then(Value::as_str)
+                    .unwrap_or(PROTOCOL_VERSION);
+                let version = if KNOWN_VERSIONS.contains(&asked) {
+                    asked
+                } else {
+                    PROTOCOL_VERSION
+                };
+                Ok(json!({
+                    "protocolVersion": version,
+                    "capabilities": {
+                        "tools": { "listChanged": false },
+                        "prompts": { "listChanged": false }
+                    },
+                    "serverInfo": {
+                        "name": "kflow",
+                        "version": env!("CARGO_PKG_VERSION")
+                    },
+                    "instructions": INSTRUCTIONS,
+                }))
+            }
+            "ping" => Ok(json!({})),
+            "prompts/list" => Ok(json!({
+                "prompts": PROMPTS.iter().map(|(name, desc, arg, _)| json!({
+                    "name": name,
+                    "description": desc,
+                    "arguments": [{ "name": arg, "required": true }],
+                })).collect::<Vec<_>>()
+            })),
+            "prompts/get" => {
+                let name = message
+                    .pointer("/params/name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                match PROMPTS.iter().find(|p| p.0 == name) {
+                    None => Err((-32602, format!("unknown prompt `{name}`"))),
+                    Some((_, desc, arg, tmpl)) => {
+                        let given = message
+                            .pointer(&format!("/params/arguments/{arg}"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("25");
+                        Ok(json!({
+                            "description": desc,
+                            "messages": [{
+                                "role": "user",
+                                "content": { "type": "text", "text": tmpl.replace("{}", given) }
+                            }]
+                        }))
+                    }
+                }
+            }
+            "tools/list" => Ok(json!({ "tools": tools_schema() })),
+            "tools/call" => {
+                let name = message
+                    .pointer("/params/name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let exists = tools_schema()
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|t| t["name"] == name));
+                if !exists {
+                    Err((-32602, format!("unknown tool `{name}`")))
+                } else {
+                    let args = message
+                        .pointer("/params/arguments")
+                        .cloned()
+                        .unwrap_or_else(|| json!({}));
+                    match self.call_method(name, &args) {
+                        Err(why) => Ok(json!({
+                            "content": [{ "type": "text", "text": why }],
+                            "isError": true
+                        })),
+                        Ok(mut val) if name == "capture_viewport" => {
+                            let data = val
+                                .get("png_base64")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string();
+                            if let Some(m) = val.as_object_mut() {
+                                m.remove("png_base64");
+                            }
+                            Ok(json!({
+                                "content": [
+                                    { "type": "image", "data": data, "mimeType": "image/png" },
+                                    { "type": "text", "text": serde_json::to_string_pretty(&val).unwrap_or_default() }
+                                ]
+                            }))
+                        }
+                        Ok(val) => Ok(json!({
+                            "content": [{
+                                "type": "text",
+                                "text": serde_json::to_string_pretty(&val).unwrap_or_default()
+                            }]
+                        })),
+                    }
+                }
+            }
+            other => Err((-32601, format!("method not found: {other}"))),
+        };
+
+        Some(match result {
+            Ok(res) => json!({ "jsonrpc": "2.0", "id": id, "result": res }),
+            Err((code, msg)) => {
+                json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": msg } })
+            }
+        })
+    }
+}
+
+pub fn serve_stdio(router: &mut McpRouter) -> std::io::Result<()> {
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout().lock();
+    for line in stdin.lock().lines() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let reply = match serde_json::from_str::<Value>(&line) {
+            Ok(msg) => router.handle_jsonrpc(&msg),
+            Err(e) => Some(json!({
+                "jsonrpc": "2.0",
+                "id": null,
+                "error": { "code": -32700, "message": format!("parse error: {e}") }
+            })),
+        };
+        if let Some(r) = reply {
+            writeln!(stdout, "{r}")?;
+            stdout.flush()?;
+        }
+    }
+    Ok(())
+}
+
+/// Minimal Streamable HTTP MCP server (`POST /mcp` and `GET /health`).
+pub fn serve_http(router: &mut McpRouter, bind_addr: &str) -> Result<(), String> {
+    let listener = TcpListener::bind(bind_addr).map_err(|e| format!("bind {bind_addr}: {e}"))?;
+    eprintln!("kflow-mcp Streamable HTTP listening on http://{bind_addr}/mcp");
+    for stream in listener.incoming().flatten() {
+        let _ = handle_http_conn(stream, router);
+    }
+    Ok(())
+}
+
+fn handle_http_conn(mut stream: TcpStream, router: &mut McpRouter) -> std::io::Result<()> {
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut req_line = String::new();
+    reader.read_line(&mut req_line)?;
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let path = parts.next().unwrap_or("");
+
+    let mut content_len = 0usize;
+    loop {
+        let mut h = String::new();
+        reader.read_line(&mut h)?;
+        if h == "\r\n" || h == "\n" || h.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = h.split_once(':') {
+            if k.eq_ignore_ascii_case("content-length") {
+                content_len = v.trim().parse().unwrap_or(0);
+            }
+        }
+    }
+
+    if method == "GET" && path == "/health" {
+        let body = br#"{"status":"ok","service":"kflow-mcp"}"#;
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )?;
+        stream.write_all(body)?;
+        return Ok(());
+    }
+
+    if method != "POST" {
+        let body = b"Method Not Allowed";
+        write!(
+            stream,
+            "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )?;
+        stream.write_all(body)?;
+        return Ok(());
+    }
+
+    let mut body = vec![0u8; content_len.min(16 << 20)];
+    reader.read_exact(&mut body)?;
+
+    let msg: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    match router.handle_jsonrpc(&msg) {
+        Some(reply) => {
+            let out = serde_json::to_vec(&reply)?;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                out.len()
+            )?;
+            stream.write_all(&out)?;
+        }
+        None => {
+            write!(
+                stream,
+                "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )?;
+        }
+    }
+    Ok(())
+}

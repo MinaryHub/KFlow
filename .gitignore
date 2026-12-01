@@ -1,0 +1,9 @@
+/target/
+/dist/
+**/*.rs.bk
+.DS_Store
+apps/kflow-android/gradle/.gradle/
+apps/kflow-android/gradle/build/
+apps/kflow-android/gradle/app/build/
+apps/kflow-android/gradle/app/src/main/jniLibs/
+apps/kflow-android/gradle/local.properties

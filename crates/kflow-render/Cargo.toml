@@ -1,0 +1,18 @@
+[package]
+name = "kflow-render"
+version.workspace = true
+publish.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+kflow-model.workspace = true
+kflow-solver.workspace = true
+glam.workspace = true
+bytemuck.workspace = true
+wgpu.workspace = true
+pollster.workspace = true
+image.workspace = true
+serde.workspace = true

@@ -1,0 +1,19 @@
+[package]
+name = "kflowc"
+version.workspace = true
+publish.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "kflowc"
+path = "src/main.rs"
+
+[dependencies]
+kflow-model.workspace = true
+kflow-solver.workspace = true
+kflow-kreate.workspace = true
+kflow-render.workspace = true
+serde_json.workspace = true

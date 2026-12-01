@@ -1,0 +1,29 @@
+plugins {
+    id "com.android.application"
+}
+
+android {
+    namespace "com.minaryhub.kflow"
+    compileSdk 34
+
+    defaultConfig {
+        applicationId "com.minaryhub.kflow"
+        minSdk 26
+        targetSdk 34
+        versionCode((System.getenv("KFLOW_VERSION_CODE") ?: "1") as int)
+        versionName(System.getenv("KFLOW_VERSION_NAME") ?: "0.1.0")
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            signingConfig signingConfigs.debug
+        }
+    }
+
+    packagingOptions {
+        jniLibs {
+            useLegacyPackaging false
+        }
+    }
+}

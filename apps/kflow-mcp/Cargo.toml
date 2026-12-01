@@ -1,0 +1,15 @@
+[package]
+name = "kflow-mcp"
+version.workspace = true
+publish.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "kflow-mcp"
+path = "src/main.rs"
+
+[dependencies]
+kflow-mcp-core.workspace = true

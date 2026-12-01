@@ -1,0 +1,19 @@
+# KFlow for Android: NativeActivity shared library (`libkflow_android.so`).
+# On non-Android hosts this crate compiles as an empty stub with zero overhead.
+[package]
+name = "kflow-android"
+version.workspace = true
+publish.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "kflow_android"
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[target.'cfg(target_os = "android")'.dependencies]
+kflow = { path = "../kflow" }
+winit = { workspace = true, features = ["android-native-activity"] }

@@ -1,0 +1,71 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/kflow-model",
+    "crates/kflow-solver",
+    "crates/kflow-kreate",
+    "crates/kflow-render",
+    "crates/kflow-mcp",
+    "apps/kflow",
+    "apps/kflow-mcp",
+    "apps/kflowc",
+    "apps/kflow-android",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.94"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/MinaryHub/KFlow"
+publish = false
+
+[workspace.dependencies]
+kflow-model  = { path = "crates/kflow-model" }
+kflow-solver = { path = "crates/kflow-solver" }
+kflow-kreate = { path = "crates/kflow-kreate" }
+kflow-render   = { path = "crates/kflow-render" }
+kflow-mcp-core = { path = "crates/kflow-mcp" }
+
+# Kreate's scene, file format and live collaboration protocol from MinaryHub/Kreate.
+kreate-math   = { git = "https://github.com/MinaryHub/Kreate.git", rev = "bf0a06ed7755480a6dc01ab5097b7b9a367dfe42" }
+kreate-mesh   = { git = "https://github.com/MinaryHub/Kreate.git", rev = "bf0a06ed7755480a6dc01ab5097b7b9a367dfe42" }
+kreate-scene  = { git = "https://github.com/MinaryHub/Kreate.git", rev = "bf0a06ed7755480a6dc01ab5097b7b9a367dfe42" }
+kreate-io     = { git = "https://github.com/MinaryHub/Kreate.git", rev = "bf0a06ed7755480a6dc01ab5097b7b9a367dfe42" }
+kreate-collab = { git = "https://github.com/MinaryHub/Kreate.git", rev = "bf0a06ed7755480a6dc01ab5097b7b9a367dfe42" }
+
+# --- graphics cluster (pinned identically to Kreate) ---
+wgpu       = "=29.0.4"
+winit      = "=0.30.13"
+egui       = "=0.35.0"
+egui-wgpu  = "=0.35.0"
+egui-winit = "=0.35.0"
+
+# --- math & data ---
+glam       = { version = "0.30", features = ["bytemuck", "serde"] }
+bytemuck   = { version = "=1.25.0", features = ["derive"] }
+rayon      = "1.10"
+pollster   = "0.4"
+serde      = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+thiserror  = "2.0"
+tracing    = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+zip        = { version = "9", default-features = false, features = ["deflate"] }
+image      = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+base64     = "0.22"
+getrandom  = "0.3"
+rfd        = { version = "0.17", default-features = false, features = ["xdg-portal"] }
+
+[profile.dev]
+opt-level = 2
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 3
+debug = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

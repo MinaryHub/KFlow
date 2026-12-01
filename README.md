@@ -1,0 +1,73 @@
+# KFlow
+
+**Kreate 연동 3D 유체역학(CFD) & 열유동·방열(Conjugate Heat Transfer) 시뮬레이터** — 순수 Rust (`wgpu` GPU 컴퓨트·3D 뷰포트 + `egui` 한글 UI)로 작성되어 **Windows · macOS · Linux · Android**를 단일 코드베이스로 지원하며, AI 에이전트(Claude, Cursor, Antigravity 등)가 직접 시뮬레이션을 실행·검증할 수 있는 **MCP 서버(`kflow-mcp`)**를 내장합니다.
+
+---
+
+## 핵심 기능
+
+### 1. 전문가 수준의 3D 유체 + 열유동(CHT) 솔버 (`crates/kflow-solver`)
+- **유체 운동량**: 3D **D3Q19 Regularized Lattice Boltzmann Method (LBM)** + **Smagorinsky SGS LES 난류 모델** + **Guo 외력 정밀 보정**
+- **복합 열전달(Conjugate Heat Transfer)**: 유체–고체 계면 조화평균 열전도도(`k_harm`)와 **Patankar Power-Law 유한체적(FVM)** 에너지 방정식, 거친 격자 벽면 경계층 보정(Prandtl-Pohlhausen)을 결합해 방열판 핀·구리 히트스프레더·실리콘 칩 내부 전도와 유체 대류를 동시에 계산
+- **자연대류 부력**: Boussinesq 근사(`F_b = -ρ·β·(T - T_amb)·g`)로 무팬(Fanless) 전자기기 함체 및 실내 대류 플룸 정밀 해석
+- **실내 환기/공조 지표**: **공기 연령(Mean Age of Air)**, **시간당 환기 횟수(ACH)**, **정체 구역(Dead-zone %)** 자동 산출
+- **공학 무차원수 & 판정**: 최고/평균 온도, 시스템 열저항 `Rθ (K/W)`, 대류 열전달계수 `h`, `Nusselt (Nu)`, `Reynolds (Re)`, `Rayleigh (Ra)`, `Prandtl (Pr)`, 정압 강하 `ΔP (Pa)`, 공력 항력/양력 계수 `Cd / Cl`
+- **GPU & CPU 하이브리드 가속**: Vulkan / Metal / DX12 기반 `wgpu` WGSL Compute Shader를 우선 사용하며, 헤드리스/저사양 환경에서는 멀티스레드 `rayon` CPU 솔버로 자동 폴백
+
+### 2. 초보자도 바로 다루는 6단계 가이드 UI (`apps/kflow`)
+- **원클릭 6종 내장 프리셋**:
+  1. `cpu_heatsink` — CPU 알루미늄 7핀 방열판 강제 공랭 (65 W CHT)
+  2. `pcb_enclosure` — 통풍형 산업용 제어기 함체 자연대류 방열 (26 W)
+  3. `room_hvac` — 실내 사무실 에어컨 급기(18 °C)·창문 일사·재실자 발열·환기(ACH) 해석
+  4. `liquid_coldplate` — 240 W 전력반도체 구리 수랭 콜드플레이트 마이크로채널
+  5. `wind_tunnel` — 3D 외부 풍동 실험 (공력 항력·양력 + 하부 EV 배터리 방열)
+  6. `rayleigh_benard` — Rayleigh-Bénard 열 플룸 표준 벤치마크
+- **쉬운 결과 해석**: `안전 · 주의 · 위험` 판정 카드, 부품별 허용 온도 비교표, 설계 개선 조언, 단위·수식 자동 파서(`65 W`, `0.1 kW`, `300 K`, `=12*5`), 모든 핵심 항목의 `?` 도움말
+- **실시간 3D 시각화**: 열화상 CAD 표면 매핑 / X-Ray 모드, X/Y/Z 등고선 컬러맵 단면, 3D RK4 유선 튜브, 애니메이션 유동 입자, 등온/와류 핵(Q-기준) 등치면, 한글 Pretendard 번들 폰트, 한국어/영어 전환, 다크/라이트 테마
+
+### 3. Kreate 실시간 양방향 연동 (`crates/kflow-kreate`)
+1. **실시간 브리지(`bridge.json`)**: 실행 중인 Kreate에서 전체 씬 또는 선택한 부품만 원클릭으로 가져오고, 계산된 **3D 컬러 유선(Streamlines)**을 Kreate 뷰포트로 즉시 되돌려 보냅니다.
+2. **공동 편집 세션(`kreate-collab`, TCP 7878)**: Kreate의 공동 편집 세션에 읽기 전용 참여자로 붙어, Kreate에서 핀 두께·배플 위치를 수정할 때마다 KFlow의 CFD 격자가 실시간 자동 갱신됩니다.
+3. **네이티브 파일 직접 열기**: `kreate-io` 리더를 내장하여 `.kreate`, `.step/.stp`, `.stl`, `.obj`, `.glb/.gltf`, `.3mf`, `.ply`, `.fbx` 파일을 Kreate 없이도 바로 열 수 있습니다.
+
+### 4. MCP 서버 (`apps/kflow-mcp`)
+- `stdio` JSON-RPC 2.0 및 Streamable HTTP(`--http 127.0.0.1:8095`) 지원
+- KFlow GUI가 열려 있으면 `bridge.json` 소켓을 통해 화면에 열린 시뮬레이션을 실시간 조작하고, GUI가 닫혀 있으면 내장 헤드리스 솔버 + 오프스크린 3D PNG 렌더러로 즉시 실행됩니다.
+
+```json
+{
+  "mcpServers": {
+    "kflow": {
+      "command": "/path/to/kflow-mcp"
+    }
+  }
+}
+```
+
+제공 도구(19종): `get_status`, `list_presets`, `load_preset`, `list_materials`, `open_file`, `save_project`, `kreate_import_live`, `kreate_export_streamlines`, `configure_domain`, `set_boundary`, `add_box_part`, `configure_part`, `run_simulation`, `reset_simulation`, `get_summary`, `probe_point`, `set_view`, `capture_viewport`, `export_results`
+
+---
+
+## 빌드 방법 (Windows · macOS · Linux · Android)
+
+```bash
+# 1. 데스크톱 앱 + MCP 서버 + 헤드리스 CLI 빌드
+cargo build --release -p kflow -p kflow-mcp -p kflowc
+
+# 2. 테스트 및 이론해·GPU/CPU 정합성 검증
+cargo test --workspace
+cargo run --release -p kflowc -- validate
+
+# 3. Android arm64 APK 빌드 (Vulkan NativeActivity)
+./scripts/build-android.sh
+
+# 4. Windows x86_64 크로스 컴파일 (Linux 호스트)
+cargo build --release -p kflow -p kflow-mcp -p kflowc --target x86_64-pc-windows-gnu
+```
+
+macOS(`aarch64-apple-darwin`, `x86_64-apple-darwin`) 및 Windows MSVC 빌드는 `.github/workflows/release.yml`에서 자동 패키징됩니다.
+
+---
+
+## 라이선스
+Dual-licensed under **MIT** or **Apache-2.0**.

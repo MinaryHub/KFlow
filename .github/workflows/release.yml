@@ -1,0 +1,107 @@
+name: Release (Windows · macOS · Linux · Android)
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  desktop:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            ext: ".exe"
+          - name: macos-arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+            ext: ""
+          - name: macos-x86_64
+            os: macos-latest
+            target: x86_64-apple-darwin
+            ext: ""
+          - name: linux-x86_64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            ext: ""
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Linux libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev \
+            libxrandr-dev libxi-dev libgl1-mesa-dev libudev-dev libdbus-1-dev
+
+      - name: Build KFlow + kflow-mcp + kflowc
+        run: cargo build --release -p kflow -p kflow-mcp -p kflowc --target ${{ matrix.target }}
+
+      - name: Package Archive
+        shell: bash
+        run: |
+          VER="$(awk '/^\[workspace.package\]/{p=1; next} /^\[/{p=0} p && /^version *=/{gsub(/[" ]/, "", $3); print $3; exit}' Cargo.toml)"
+          mkdir -p dist "stage/kflow-${VER}"
+          cp "target/${{ matrix.target }}/release/kflow${{ matrix.ext }}" "stage/kflow-${VER}/"
+          cp "target/${{ matrix.target }}/release/kflow-mcp${{ matrix.ext }}" "stage/kflow-${VER}/"
+          cp "target/${{ matrix.target }}/release/kflowc${{ matrix.ext }}" "stage/kflow-${VER}/"
+          cp README.md LICENSE-MIT LICENSE-APACHE "stage/kflow-${VER}/"
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            chmod +x scripts/macos-app.sh
+            ./scripts/macos-app.sh "${{ matrix.target }}" "$VER"
+            (cd dist && zip -qr "kflow-${VER}-${{ matrix.name }}.zip" KFlow.app)
+          elif [ "$RUNNER_OS" = "Windows" ]; then
+            pwsh -Command "Compress-Archive -Path stage/kflow-${VER}/* -DestinationPath dist/kflow-${VER}-${{ matrix.name }}.zip"
+          else
+            tar -czf "dist/kflow-${VER}-${{ matrix.name }}.tar.gz" -C stage "kflow-${VER}"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kflow-${{ matrix.name }}
+          path: |
+            dist/*.zip
+            dist/*.tar.gz
+          if-no-files-found: error
+
+  android:
+    name: android-arm64 (APK)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android-arm64
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+      - name: Build Android APK
+        run: |
+          chmod +x scripts/build-android.sh
+          ./scripts/build-android.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kflow-android-arm64
+          path: dist/*.apk
+          if-no-files-found: error

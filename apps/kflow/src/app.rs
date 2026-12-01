@@ -1,0 +1,802 @@
+//! Native cross-platform winit + wgpu + egui application loop for Windows, macOS, Linux, and Android.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
+
+use kflow_kreate::{
+    read_kreate_or_cad_file, KreateBridgeClient, KreateSessionLink, SessionEvent,
+};
+use kflow_mcp_core::bridge::BridgeServer;
+use kflow_mcp_core::execute_on_parts;
+use kflow_model::{preset_by_id, Project};
+use kflow_render::{
+    build_scene_geometry, render_png_with_device, OrbitCamera, SceneGeometryBuffers,
+    ViewportRenderer, ViewportSettings,
+};
+use kflow_solver::{
+    export_colored_mesh_obj, export_markdown_report, export_slice_csv, export_vtk,
+    SimulationEngine, SimulationSummary,
+};
+use winit::application::ApplicationHandler;
+use winit::dpi::LogicalSize;
+use winit::event::WindowEvent;
+use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
+use winit::window::{Window, WindowId};
+
+use crate::theme::{apply_theme, install_fonts, Palette};
+use crate::ui::{draw_shell, UiAction, UiState};
+
+#[derive(Debug)]
+pub enum UserWake {
+    BridgeRequest,
+}
+
+struct ViewportTarget {
+    _texture: wgpu::Texture,
+    render_view: wgpu::TextureView,
+    egui_id: egui::TextureId,
+    size: (u32, u32),
+}
+
+impl ViewportTarget {
+    fn new(
+        device: &wgpu::Device,
+        egui_renderer: &mut egui_wgpu::Renderer,
+        width: u32,
+        height: u32,
+    ) -> Self {
+        let size = (width.max(64), height.max(64));
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("kflow viewport target"),
+            size: wgpu::Extent3d {
+                width: size.0,
+                height: size.1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: ViewportRenderer::TARGET_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[ViewportRenderer::SAMPLED_FORMAT],
+        });
+        let render_view = texture.create_view(&Default::default());
+        let sampled_view = texture.create_view(&wgpu::TextureViewDescriptor {
+            format: Some(ViewportRenderer::SAMPLED_FORMAT),
+            ..Default::default()
+        });
+        let egui_id =
+            egui_renderer.register_native_texture(device, &sampled_view, wgpu::FilterMode::Linear);
+        Self {
+            _texture: texture,
+            render_view,
+            egui_id,
+            size,
+        }
+    }
+
+    fn ensure_size(
+        &mut self,
+        device: &wgpu::Device,
+        egui_renderer: &mut egui_wgpu::Renderer,
+        width: u32,
+        height: u32,
+    ) {
+        let round = |v: u32| v.max(64).div_ceil(64) * 64;
+        let wanted = (round(width), round(height));
+        if wanted != self.size {
+            egui_renderer.free_texture(&self.egui_id);
+            *self = Self::new(device, egui_renderer, wanted.0, wanted.1);
+        }
+    }
+}
+
+struct GfxState {
+    window: Arc<Window>,
+    surface: wgpu::Surface<'static>,
+    config: wgpu::SurfaceConfiguration,
+    device: Arc<wgpu::Device>,
+    queue: Arc<wgpu::Queue>,
+    adapter_name: String,
+    egui_state: egui_winit::State,
+    egui_renderer: egui_wgpu::Renderer,
+    vp_renderer: ViewportRenderer,
+    vp_target: ViewportTarget,
+}
+
+pub struct KFlowApp {
+    _proxy: EventLoopProxy<UserWake>,
+    egui_ctx: egui::Context,
+    palette: Palette,
+    gfx: Option<GfxState>,
+    project: Project,
+    engine: SimulationEngine,
+    summary: SimulationSummary,
+    view: ViewportSettings,
+    camera: OrbitCamera,
+    ui_state: UiState,
+    cached_geom: Option<SceneGeometryBuffers>,
+    geom_dirty: bool,
+    started_at: Instant,
+    bridge: Option<BridgeServer>,
+    kreate_session: Option<KreateSessionLink>,
+    initial_file: Option<PathBuf>,
+}
+
+impl KFlowApp {
+    pub fn new(proxy: EventLoopProxy<UserWake>, initial_file: Option<PathBuf>) -> Self {
+        let project = Project::default();
+        let engine = SimulationEngine::new_cpu(&project);
+        let summary = engine.summary(&project);
+        let mut camera = OrbitCamera::default();
+        camera.fit_bounds(project.domain.min, project.domain.max);
+
+        let egui_ctx = egui::Context::default();
+        install_fonts(&egui_ctx);
+        let palette = apply_theme(&egui_ctx, true);
+
+        let mut ui_state = UiState::default();
+        let wake_proxy = proxy.clone();
+        let bridge = match BridgeServer::start(move || {
+            let _ = wake_proxy.send_event(UserWake::BridgeRequest);
+        }) {
+            Ok(b) => {
+                ui_state.bridge_port = Some(b.port);
+                Some(b)
+            }
+            Err(_) => None,
+        };
+
+        Self {
+            _proxy: proxy,
+            egui_ctx,
+            palette,
+            gfx: None,
+            project,
+            engine,
+            summary,
+            view: ViewportSettings::default(),
+            camera,
+            ui_state,
+            cached_geom: None,
+            geom_dirty: true,
+            started_at: Instant::now(),
+            bridge,
+            kreate_session: None,
+            initial_file,
+        }
+    }
+
+    fn rebuild_solver(&mut self) {
+        let shared_gpu = self
+            .gfx
+            .as_ref()
+            .map(|g| (g.device.clone(), g.queue.clone(), g.adapter_name.clone()));
+        self.engine = SimulationEngine::new(&self.project, shared_gpu);
+        self.summary = self.engine.summary(&self.project);
+        self.geom_dirty = true;
+    }
+
+    fn open_path(&mut self, path: &std::path::Path) {
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        if ext == "kflow" || ext == "json" {
+            match Project::load_file(path) {
+                Ok(proj) => {
+                    self.project = proj;
+                    self.camera
+                        .fit_bounds(self.project.domain.min, self.project.domain.max);
+                    self.rebuild_solver();
+                    self.ui_state.status_banner = format!("프로젝트 열기 완료: {}", path.display());
+                }
+                Err(e) => self.ui_state.status_banner = format!("열기 실패: {e}"),
+            }
+        } else {
+            match read_kreate_or_cad_file(path, None, 1) {
+                Ok(parts) => {
+                    self.project.name = path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("Imported Model")
+                        .to_string();
+                    self.project.preset_id = None;
+                    self.project.parts = parts;
+                    self.project.next_part_id = self.project.parts.len() as u64 + 1;
+                    self.project.fit_domain_around_parts(0.6, 1.4, 0.5);
+                    self.camera
+                        .fit_bounds(self.project.domain.min, self.project.domain.max);
+                    self.rebuild_solver();
+                    self.ui_state.status_banner = format!(
+                        "CAD/Kreate 모델 가져오기 완료 ({}개 부품): {}",
+                        self.project.parts.len(),
+                        path.display()
+                    );
+                }
+                Err(e) => self.ui_state.status_banner = format!("모델 가져오기 실패: {e}"),
+            }
+        }
+    }
+
+    fn process_actions(&mut self, actions: Vec<UiAction>) {
+        for act in actions {
+            match act {
+                UiAction::LoadPreset(id) => {
+                    self.project = preset_by_id(&id);
+                    self.view.selected_part_id = None;
+                    self.camera
+                        .fit_bounds(self.project.domain.min, self.project.domain.max);
+                    self.rebuild_solver();
+                    self.ui_state.status_banner = format!("프리셋 로드됨: {}", self.project.name);
+                }
+                UiAction::OpenFileDialog => {
+                    #[cfg(not(target_os = "android"))]
+                    {
+                        if let Some(p) = rfd::FileDialog::new()
+                            .add_filter(
+                                "KFlow / Kreate / CAD",
+                                &[
+                                    "kflow", "kreate", "step", "stp", "stl", "obj", "glb", "gltf",
+                                    "3mf", "ply", "fbx",
+                                ],
+                            )
+                            .pick_file()
+                        {
+                            self.open_path(&p);
+                        }
+                    }
+                    #[cfg(target_os = "android")]
+                    {
+                        self.ui_state.status_banner =
+                            "Android에서는 앱 Documents 폴더 또는 Kreate 세션 연결을 사용해 주세요."
+                                .into();
+                    }
+                }
+                UiAction::SaveProjectDialog => {
+                    #[cfg(not(target_os = "android"))]
+                    let path_opt = rfd::FileDialog::new()
+                        .set_file_name("simulation.kflow")
+                        .add_filter("KFlow Project", &["kflow"])
+                        .save_file();
+                    #[cfg(target_os = "android")]
+                    let path_opt = std::env::var_os("HOME")
+                        .map(|h| PathBuf::from(h).join("Documents/simulation.kflow"));
+
+                    if let Some(p) = path_opt {
+                        match self.project.save_file(&p) {
+                            Ok(()) => {
+                                self.ui_state.status_banner = format!("저장 완료: {}", p.display())
+                            }
+                            Err(e) => self.ui_state.status_banner = format!("저장 실패: {e}"),
+                        }
+                    }
+                }
+                UiAction::ExportDialog(ext) => {
+                    #[cfg(not(target_os = "android"))]
+                    let path_opt = rfd::FileDialog::new()
+                        .set_file_name(format!("kflow_result.{ext}"))
+                        .add_filter(ext, &[ext])
+                        .save_file();
+                    #[cfg(target_os = "android")]
+                    let path_opt = std::env::var_os("HOME")
+                        .map(|h| PathBuf::from(h).join(format!("Documents/kflow_result.{ext}")));
+
+                    if let Some(p) = path_opt {
+                        let res = match ext {
+                            "vtk" => std::fs::write(
+                                &p,
+                                export_vtk(self.engine.grid(), self.engine.fields()),
+                            )
+                            .map_err(|e| e.to_string()),
+                            "csv" => {
+                                let ax = self.view.slice_axis.index();
+                                let idx = ((self.view.slice_pos
+                                    * (self.engine.grid().dims[ax] - 1) as f32)
+                                    .round() as usize)
+                                    .min(self.engine.grid().dims[ax] - 1);
+                                std::fs::write(
+                                    &p,
+                                    export_slice_csv(
+                                        self.engine.grid(),
+                                        self.engine.fields(),
+                                        ax,
+                                        idx,
+                                    ),
+                                )
+                                .map_err(|e| e.to_string())
+                            }
+                            "obj" => {
+                                let geom = build_scene_geometry(
+                                    &self.project,
+                                    self.engine.grid(),
+                                    self.engine.fields(),
+                                    &self.view,
+                                    0.0,
+                                );
+                                std::fs::write(
+                                    &p,
+                                    export_colored_mesh_obj(
+                                        &geom.streamline_mesh,
+                                        "KFlow_Streamlines",
+                                    ),
+                                )
+                                .map_err(|e| e.to_string())
+                            }
+                            _ => std::fs::write(
+                                &p,
+                                export_markdown_report(
+                                    &self.project,
+                                    &self.summary,
+                                    self.ui_state.lang,
+                                ),
+                            )
+                            .map_err(|e| e.to_string()),
+                        };
+                        match res {
+                            Ok(()) => {
+                                self.ui_state.status_banner =
+                                    format!("내보내기 완료: {}", p.display())
+                            }
+                            Err(e) => self.ui_state.status_banner = format!("내보내기 실패: {e}"),
+                        }
+                    }
+                }
+                UiAction::KreateImportLive { selected_only } => {
+                    match KreateBridgeClient::connect()
+                        .and_then(|c| c.import_live_parts(selected_only, 1))
+                    {
+                        Ok((parts, msg)) => {
+                            self.project.name = "Kreate 실시간 연동 씬".into();
+                            self.project.preset_id = None;
+                            self.project.parts = parts;
+                            self.project.next_part_id = self.project.parts.len() as u64 + 1;
+                            self.project.fit_domain_around_parts(0.6, 1.4, 0.5);
+                            self.camera
+                                .fit_bounds(self.project.domain.min, self.project.domain.max);
+                            self.rebuild_solver();
+                            self.ui_state.kreate_status = msg.clone();
+                            self.ui_state.status_banner = msg;
+                        }
+                        Err(e) => {
+                            self.ui_state.kreate_status = e.clone();
+                            self.ui_state.status_banner = e;
+                        }
+                    }
+                }
+                UiAction::KreateSendStreamlines => {
+                    let geom = build_scene_geometry(
+                        &self.project,
+                        self.engine.grid(),
+                        self.engine.fields(),
+                        &self.view,
+                        0.0,
+                    );
+                    match KreateBridgeClient::connect()
+                        .and_then(|c| c.send_visual_mesh(&geom.streamline_mesh, "KFlow_Streamlines"))
+                    {
+                        Ok(msg) => {
+                            self.ui_state.kreate_status = msg.clone();
+                            self.ui_state.status_banner = msg;
+                        }
+                        Err(e) => {
+                            self.ui_state.kreate_status = e.clone();
+                            self.ui_state.status_banner = e;
+                        }
+                    }
+                }
+                UiAction::KreateToggleSession => {
+                    if self.kreate_session.is_some() {
+                        self.kreate_session = None;
+                        self.ui_state.kreate_session_active = false;
+                        self.ui_state.kreate_status = "Kreate 공동 편집 세션 연결 종료됨".into();
+                    } else {
+                        let link = KreateSessionLink::new(
+                            &self.ui_state.kreate_session_addr,
+                            &self.ui_state.kreate_session_key,
+                        );
+                        self.ui_state.kreate_status =
+                            format!("Kreate 세션({}) 접속 시도 중…", link.address());
+                        self.kreate_session = Some(link);
+                        self.ui_state.kreate_session_active = true;
+                    }
+                }
+                UiAction::RebuildSolver | UiAction::ResetSolver => {
+                    self.rebuild_solver();
+                }
+                UiAction::StepOnce(n) => {
+                    self.engine.step_n(n, self.ui_state.thermal_substeps);
+                    self.summary = self.engine.summary(&self.project);
+                    self.geom_dirty = true;
+                }
+                UiAction::FitCamera => {
+                    self.camera
+                        .fit_bounds(self.project.domain.min, self.project.domain.max);
+                }
+                UiAction::StandardView(v) => {
+                    self.camera.set_standard_view(v);
+                }
+                UiAction::ToggleTheme => {
+                    self.ui_state.dark = !self.ui_state.dark;
+                    self.view.dark_background = self.ui_state.dark;
+                    self.palette = apply_theme(&self.egui_ctx, self.ui_state.dark);
+                }
+                UiAction::PickPartAtUv(uv, aspect) => {
+                    let hit = self.camera.pick_part(uv, aspect, &self.project);
+                    self.view.selected_part_id = hit;
+                    if let Some(pid) = hit {
+                        if let Some(p) = self.project.parts.iter().find(|p| p.id == pid) {
+                            self.ui_state.status_banner = format!(
+                                "선택됨: {} ({})",
+                                p.name,
+                                p.role.summary_label(self.ui_state.lang.is_ko())
+                            );
+                        }
+                    }
+                    self.geom_dirty = true;
+                }
+            }
+        }
+    }
+
+    fn poll_kreate_session(&mut self) {
+        let Some(link) = self.kreate_session.as_mut() else {
+            return;
+        };
+        let mut updated_parts = None;
+        for ev in link.poll() {
+            match ev {
+                SessionEvent::Joined { site, peers } => {
+                    self.ui_state.kreate_status =
+                        format!("Kreate 세션 참가 완료 (site {site}, 참여자 {peers}명)");
+                }
+                SessionEvent::WaitingForScene => {
+                    self.ui_state.kreate_status =
+                        "Kreate 세션이 열려 있으나 아직 씬이 없습니다. 대기 중…".into();
+                }
+                SessionEvent::SceneUpdated { part_count, edits } => {
+                    self.ui_state.kreate_status =
+                        format!("Kreate 실시간 동기화 완료 ({part_count}개 메시 · 편집 #{edits})");
+                    if let Ok(parts) = link.extract_parts(1) {
+                        updated_parts = Some(parts);
+                    }
+                }
+                SessionEvent::Offline(why) => {
+                    self.ui_state.kreate_status = format!("Kreate 세션 재연결 대기: {why}");
+                }
+            }
+        }
+        if let Some(parts) = updated_parts {
+            self.project.parts = parts;
+            self.project.next_part_id = self.project.parts.len() as u64 + 1;
+            self.project.fit_domain_around_parts(0.6, 1.4, 0.5);
+            self.rebuild_solver();
+        }
+    }
+
+    fn poll_mcp_bridge(&mut self) {
+        let Some(bridge) = self.bridge.as_ref() else {
+            return;
+        };
+        let pending = bridge.pending();
+        if pending.is_empty() {
+            return;
+        }
+        for req in pending {
+            let dev_pair = self.gfx.as_ref().map(|g| (g.device.clone(), g.queue.clone()));
+            let capture_fn = |proj: &Project,
+                              eng: &SimulationEngine,
+                              view: &ViewportSettings,
+                              cam: &OrbitCamera,
+                              w: u32,
+                              h: u32|
+             -> Result<Vec<u8>, String> {
+                if let Some((dev, queue)) = &dev_pair {
+                    render_png_with_device(
+                        dev,
+                        queue,
+                        proj,
+                        eng.grid(),
+                        eng.fields(),
+                        view,
+                        cam,
+                        w,
+                        h,
+                    )
+                } else {
+                    kflow_render::render_headless_png(proj, eng.grid(), eng.fields(), view, cam, w, h)
+                }
+            };
+            let res = execute_on_parts(
+                &mut self.project,
+                &mut self.engine,
+                &mut self.view,
+                &mut self.camera,
+                &req.method,
+                &req.params,
+                Some(&capture_fn),
+            );
+            req.answer(res);
+            self.summary = self.engine.summary(&self.project);
+            self.geom_dirty = true;
+        }
+    }
+
+    fn render_frame(&mut self) {
+        self.poll_kreate_session();
+        self.poll_mcp_bridge();
+
+        if self.ui_state.running {
+            self.engine
+                .step_n(self.ui_state.steps_per_frame, self.ui_state.thermal_substeps);
+            self.summary = self.engine.summary(&self.project);
+            self.geom_dirty = true;
+        }
+
+        let Some(gfx) = self.gfx.as_mut() else {
+            return;
+        };
+
+        let raw_input = gfx.egui_state.take_egui_input(&gfx.window);
+        let mut actions = Vec::new();
+        let mut vp_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 480.0));
+
+        let output = self.egui_ctx.run_ui(raw_input, |ui| {
+            vp_rect = draw_shell(
+                ui,
+                self.palette,
+                &mut self.ui_state,
+                &mut self.project,
+                &mut self.view,
+                &mut self.camera,
+                &self.summary,
+                &self.engine.history,
+                gfx.vp_target.egui_id,
+                &mut actions,
+            );
+        });
+
+        gfx.egui_state
+            .handle_platform_output(&gfx.window, output.platform_output);
+
+        // Apply viewport texture updates BEFORE acquiring swapchain surface
+        for (id, delta) in &output.textures_delta.set {
+            gfx.egui_renderer
+                .update_texture(&gfx.device, &gfx.queue, *id, delta);
+        }
+
+        let ppp = output.pixels_per_point;
+        let vp_w = (vp_rect.width() * ppp).round().max(64.0) as u32;
+        let vp_h = (vp_rect.height() * ppp).round().max(64.0) as u32;
+        gfx.vp_target
+            .ensure_size(&gfx.device, &mut gfx.egui_renderer, vp_w, vp_h);
+
+        let anim_phase = (self.started_at.elapsed().as_secs_f32() * 0.25).fract();
+        if self.geom_dirty || self.view.show_particles || self.cached_geom.is_none() {
+            let geom = build_scene_geometry(
+                &self.project,
+                self.engine.grid(),
+                self.engine.fields(),
+                &self.view,
+                anim_phase,
+            );
+            self.ui_state.field_min = geom.field_min;
+            self.ui_state.field_max = geom.field_max;
+            self.cached_geom = Some(geom);
+            self.geom_dirty = false;
+        }
+
+        if let Some(geom) = &self.cached_geom {
+            gfx.vp_renderer.draw(
+                &gfx.device,
+                &gfx.queue,
+                &gfx.vp_target.render_view,
+                gfx.vp_target.size.0,
+                gfx.vp_target.size.1,
+                &self.camera,
+                geom,
+                self.view.dark_background,
+            );
+        }
+
+        use wgpu::CurrentSurfaceTexture as Acquired;
+        let frame = match gfx.surface.get_current_texture() {
+            Acquired::Success(f) => Some(f),
+            Acquired::Suboptimal(f) => {
+                gfx.surface.configure(&gfx.device, &gfx.config);
+                Some(f)
+            }
+            Acquired::Outdated | Acquired::Lost => {
+                gfx.surface.configure(&gfx.device, &gfx.config);
+                None
+            }
+            _ => None,
+        };
+
+        if let Some(frame) = frame {
+            let view = frame.texture.create_view(&Default::default());
+            let paint_jobs = self.egui_ctx.tessellate(output.shapes, ppp);
+            let screen = egui_wgpu::ScreenDescriptor {
+                size_in_pixels: [gfx.config.width, gfx.config.height],
+                pixels_per_point: ppp,
+            };
+            let mut encoder = gfx.device.create_command_encoder(&Default::default());
+            let extra = gfx.egui_renderer.update_buffers(
+                &gfx.device,
+                &gfx.queue,
+                &mut encoder,
+                &paint_jobs,
+                &screen,
+            );
+            {
+                let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("kflow egui"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                gfx.egui_renderer
+                    .render(&mut pass.forget_lifetime(), &paint_jobs, &screen);
+            }
+            gfx.queue
+                .submit(extra.into_iter().chain(Some(encoder.finish())));
+            frame.present();
+        }
+
+        for id in &output.textures_delta.free {
+            gfx.egui_renderer.free_texture(id);
+        }
+
+        if !actions.is_empty() {
+            self.process_actions(actions);
+        }
+
+        if let Some(g) = &self.gfx {
+            g.window.request_redraw();
+        }
+    }
+}
+
+impl ApplicationHandler<UserWake> for KFlowApp {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.gfx.is_some() {
+            return;
+        }
+        let attrs = Window::default_attributes()
+            .with_title(format!("KFlow {} — 3D 열·유체 시뮬레이터", env!("CARGO_PKG_VERSION")))
+            .with_inner_size(LogicalSize::new(1360.0, 840.0));
+        let window = Arc::new(event_loop.create_window(attrs).expect("create window"));
+
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        desc.backends = wgpu::Backends::PRIMARY;
+        let instance = wgpu::Instance::new(desc.with_env());
+        let surface = instance
+            .create_surface(window.clone())
+            .expect("create wgpu surface");
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: Some(&surface),
+            force_fallback_adapter: false,
+        }))
+        .expect("find suitable GPU/Vulkan adapter");
+
+        let info = adapter.get_info();
+        let adapter_name = format!("{} ({:?})", info.name, info.backend);
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("kflow device"),
+            required_features: wgpu::Features::empty(),
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            required_limits: adapter.limits(),
+            memory_hints: wgpu::MemoryHints::Performance,
+            ..Default::default()
+        }))
+        .expect("request wgpu device");
+
+        let device = Arc::new(device);
+        let queue = Arc::new(queue);
+        let size = window.inner_size();
+        let caps = surface.get_capabilities(&adapter);
+        let format = caps
+            .formats
+            .iter()
+            .copied()
+            .find(|f| f.is_srgb())
+            .unwrap_or(caps.formats[0]);
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            width: size.width.max(1),
+            height: size.height.max(1),
+            present_mode: wgpu::PresentMode::AutoVsync,
+            alpha_mode: caps.alpha_modes[0],
+            view_formats: vec![],
+            desired_maximum_frame_latency: 2,
+        };
+        surface.configure(&device, &config);
+
+        let egui_state = egui_winit::State::new(
+            self.egui_ctx.clone(),
+            egui::ViewportId::ROOT,
+            &window,
+            Some(window.scale_factor() as f32),
+            None,
+            Some(device.limits().max_texture_dimension_2d as usize),
+        );
+        let mut egui_renderer =
+            egui_wgpu::Renderer::new(&device, format, egui_wgpu::RendererOptions::default());
+        let vp_renderer = ViewportRenderer::new(&device);
+        let vp_target = ViewportTarget::new(&device, &mut egui_renderer, 960, 640);
+
+        self.gfx = Some(GfxState {
+            window: window.clone(),
+            surface,
+            config,
+            device,
+            queue,
+            adapter_name,
+            egui_state,
+            egui_renderer,
+            vp_renderer,
+            vp_target,
+        });
+
+        // Upgrade solver to shared GPU compute device!
+        if let Some(p) = self.initial_file.take() {
+            self.open_path(&p);
+        } else {
+            self.rebuild_solver();
+        }
+        window.request_redraw();
+    }
+
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: UserWake) {
+        if let Some(g) = &self.gfx {
+            g.window.request_redraw();
+        }
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        if let Some(gfx) = &mut self.gfx {
+            let _ = gfx.egui_state.on_window_event(&gfx.window, &event);
+        }
+        match event {
+            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::Resized(new_size) => {
+                if let Some(gfx) = &mut self.gfx {
+                    if new_size.width > 0 && new_size.height > 0 {
+                        gfx.config.width = new_size.width;
+                        gfx.config.height = new_size.height;
+                        gfx.surface.configure(&gfx.device, &gfx.config);
+                    }
+                }
+            }
+            WindowEvent::DroppedFile(path) => {
+                self.open_path(&path);
+            }
+            WindowEvent::RedrawRequested => {
+                self.render_frame();
+            }
+            _ => {}
+        }
+    }
+}
+
+pub fn run_event_loop(event_loop: EventLoop<UserWake>, initial_file: Option<PathBuf>) {
+    let proxy = event_loop.create_proxy();
+    let mut app = KFlowApp::new(proxy, initial_file);
+    let _ = event_loop.run_app(&mut app);
+}

@@ -1,0 +1,682 @@
+//! CFD & Conjugate Heat Transfer project document, geometry parts, boundaries, and `.kflow` archive I/O.
+
+use std::io::{Cursor, Read, Write};
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use zip::write::SimpleFileOptions;
+use zip::CompressionMethod;
+
+use crate::materials::{find_fluid, find_solid, FluidMaterial, SolidMaterial};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ScenarioCategory {
+    ElectronicsCooling,
+    IndoorHvac,
+    ExternalWindTunnel,
+    InternalPipe,
+}
+
+impl ScenarioCategory {
+    pub fn label(self, ko: bool) -> &'static str {
+        match (self, ko) {
+            (Self::ElectronicsCooling, true) => "전자기기 방열 · 히트싱크",
+            (Self::ElectronicsCooling, false) => "Electronics Cooling & CHT",
+            (Self::IndoorHvac, true) => "실내 환기 · 공조 열쾌적성",
+            (Self::IndoorHvac, false) => "Indoor HVAC & Ventilation",
+            (Self::ExternalWindTunnel, true) => "외부 풍동 · 공력 해석",
+            (Self::ExternalWindTunnel, false) => "External Wind Tunnel",
+            (Self::InternalPipe, true) => "내부 배관 · 열교환 채널",
+            (Self::InternalPipe, false) => "Internal Pipe & Channel",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GridPreset {
+    Fast,
+    Standard,
+    Fine,
+    Ultra,
+    Custom,
+}
+
+impl GridPreset {
+    pub fn label(self, ko: bool) -> &'static str {
+        match (self, ko) {
+            (Self::Fast, true) => "빠름 (초기 검토 · 실시간)",
+            (Self::Fast, false) => "Fast (Real-time preview)",
+            (Self::Standard, true) => "표준 (권장 균형)",
+            (Self::Standard, false) => "Standard (Balanced)",
+            (Self::Fine, true) => "정밀 (핀·경계층 상세)",
+            (Self::Fine, false) => "Fine (Detailed fins/wake)",
+            (Self::Ultra, true) => "초정밀 (GPU 고해상도)",
+            (Self::Ultra, false) => "Ultra (High-res GPU)",
+            (Self::Custom, true) => "사용자 직접 지정",
+            (Self::Custom, false) => "Custom grid",
+        }
+    }
+
+    pub fn longest_axis_cells(self) -> usize {
+        match self {
+            Self::Fast => 44,
+            Self::Standard => 64,
+            Self::Fine => 88,
+            Self::Ultra => 116,
+            Self::Custom => 64,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SolverBackendPref {
+    AutoGpu,
+    Cpu,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TurbulenceModel {
+    SmagorinskyLes,
+    Laminar,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum FaceId {
+    MinX,
+    MaxX,
+    MinY,
+    MaxY,
+    MinZ,
+    MaxZ,
+}
+
+impl FaceId {
+    pub const ALL: [Self; 6] = [
+        Self::MinX,
+        Self::MaxX,
+        Self::MinY,
+        Self::MaxY,
+        Self::MinZ,
+        Self::MaxZ,
+    ];
+
+    pub fn label(self, ko: bool) -> &'static str {
+        match (self, ko) {
+            (Self::MinX, true) => "-X 면 (좌측/입구)",
+            (Self::MinX, false) => "-X Face (West / Inlet)",
+            (Self::MaxX, true) => "+X 면 (우측/출구)",
+            (Self::MaxX, false) => "+X Face (East / Outlet)",
+            (Self::MinY, true) => "-Y 면 (전면)",
+            (Self::MinY, false) => "-Y Face (Front)",
+            (Self::MaxY, true) => "+Y 면 (후면)",
+            (Self::MaxY, false) => "+Y Face (Back)",
+            (Self::MinZ, true) => "-Z 면 (바닥)",
+            (Self::MinZ, false) => "-Z Face (Floor / Bottom)",
+            (Self::MaxZ, true) => "+Z 면 (천장/상단)",
+            (Self::MaxZ, false) => "+Z Face (Ceiling / Top)",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum FaceBoundary {
+    /// Prescribed velocity vector `[ux, uy, uz]` [m/s] and inlet fluid temperature [°C].
+    VelocityInlet {
+        velocity: [f32; 3],
+        temperature_c: f32,
+    },
+    /// Constant static gauge pressure outlet [Pa] with zero-gradient thermal outflow.
+    PressureOutlet {
+        gauge_pa: f32,
+        backflow_temp_c: f32,
+    },
+    /// No-slip wall with zero heat flux (insulated).
+    NoSlipAdiabatic,
+    /// No-slip wall held at a constant temperature [°C].
+    NoSlipIsothermal { temperature_c: f32 },
+    /// Free-slip symmetry / wind-tunnel side wall (zero normal velocity, zero shear, adiabatic).
+    FreeSlipSymmetry,
+    /// Natural-convection open vent at ambient pressure and ambient backflow temperature.
+    NaturalVent { ambient_temp_c: f32 },
+}
+
+impl FaceBoundary {
+    pub fn kind_label(&self, ko: bool) -> &'static str {
+        match (self, ko) {
+            (Self::VelocityInlet { .. }, true) => "유속 입구 (급기)",
+            (Self::VelocityInlet { .. }, false) => "Velocity Inlet",
+            (Self::PressureOutlet { .. }, true) => "압력 출구 (배기)",
+            (Self::PressureOutlet { .. }, false) => "Pressure Outlet",
+            (Self::NoSlipAdiabatic, true) => "단열 벽면 (점착)",
+            (Self::NoSlipAdiabatic, false) => "Adiabatic No-Slip Wall",
+            (Self::NoSlipIsothermal { .. }, true) => "등온 벽면 (고정 온도)",
+            (Self::NoSlipIsothermal { .. }, false) => "Isothermal No-Slip Wall",
+            (Self::FreeSlipSymmetry, true) => "대칭/슬립 벽면 (풍동 외벽)",
+            (Self::FreeSlipSymmetry, false) => "Free-Slip / Symmetry",
+            (Self::NaturalVent { .. }, true) => "자연 통풍구 (개방 경계)",
+            (Self::NaturalVent { .. }, false) => "Open Natural Vent",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DomainBoundaries {
+    pub min_x: FaceBoundary,
+    pub max_x: FaceBoundary,
+    pub min_y: FaceBoundary,
+    pub max_y: FaceBoundary,
+    pub min_z: FaceBoundary,
+    pub max_z: FaceBoundary,
+}
+
+impl Default for DomainBoundaries {
+    fn default() -> Self {
+        Self {
+            min_x: FaceBoundary::VelocityInlet {
+                velocity: [2.0, 0.0, 0.0],
+                temperature_c: 22.0,
+            },
+            max_x: FaceBoundary::PressureOutlet {
+                gauge_pa: 0.0,
+                backflow_temp_c: 22.0,
+            },
+            min_y: FaceBoundary::FreeSlipSymmetry,
+            max_y: FaceBoundary::FreeSlipSymmetry,
+            min_z: FaceBoundary::NoSlipAdiabatic,
+            max_z: FaceBoundary::FreeSlipSymmetry,
+        }
+    }
+}
+
+impl DomainBoundaries {
+    pub fn get(&self, face: FaceId) -> &FaceBoundary {
+        match face {
+            FaceId::MinX => &self.min_x,
+            FaceId::MaxX => &self.max_x,
+            FaceId::MinY => &self.min_y,
+            FaceId::MaxY => &self.max_y,
+            FaceId::MinZ => &self.min_z,
+            FaceId::MaxZ => &self.max_z,
+        }
+    }
+
+    pub fn get_mut(&mut self, face: FaceId) -> &mut FaceBoundary {
+        match face {
+            FaceId::MinX => &mut self.min_x,
+            FaceId::MaxX => &mut self.max_x,
+            FaceId::MinY => &mut self.min_y,
+            FaceId::MaxY => &mut self.max_y,
+            FaceId::MinZ => &mut self.min_z,
+            FaceId::MaxZ => &mut self.max_z,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DomainConfig {
+    /// Minimum corner `[x, y, z]` in world metres (Z is up, matching Kreate).
+    pub min: [f32; 3],
+    /// Maximum corner `[x, y, z]` in world metres.
+    pub max: [f32; 3],
+    pub grid_preset: GridPreset,
+    /// Custom grid dimensions `[nx, ny, nz]` when `grid_preset == GridPreset::Custom`.
+    pub custom_cells: [usize; 3],
+    pub fluid_id: String,
+    pub ambient_temp_c: f32,
+    /// Gravity vector `[gx, gy, gz]` [m/s²]; default `[0, 0, -9.81]`.
+    pub gravity: [f32; 3],
+    /// Enables Boussinesq thermal buoyancy body force `F_b = -ρ β (T - T_amb) g`.
+    pub buoyancy_enabled: bool,
+    pub turbulence: TurbulenceModel,
+    /// Smagorinsky subgrid constant `C_s` (typical 0.12–0.17).
+    pub smagorinsky_cs: f32,
+    /// Turbulent Prandtl number `Pr_t` (typical 0.85).
+    pub turbulent_prandtl: f32,
+    pub backend_pref: SolverBackendPref,
+    pub boundaries: DomainBoundaries,
+}
+
+impl Default for DomainConfig {
+    fn default() -> Self {
+        Self {
+            min: [-0.08, -0.06, 0.0],
+            max: [0.16, 0.06, 0.08],
+            grid_preset: GridPreset::Standard,
+            custom_cells: [64, 40, 32],
+            fluid_id: "air_20c".into(),
+            ambient_temp_c: 24.0,
+            gravity: [0.0, 0.0, -9.81],
+            buoyancy_enabled: true,
+            turbulence: TurbulenceModel::SmagorinskyLes,
+            smagorinsky_cs: 0.14,
+            turbulent_prandtl: 0.85,
+            backend_pref: SolverBackendPref::AutoGpu,
+            boundaries: DomainBoundaries::default(),
+        }
+    }
+}
+
+impl DomainConfig {
+    pub fn size(&self) -> [f32; 3] {
+        [
+            (self.max[0] - self.min[0]).max(1e-4),
+            (self.max[1] - self.min[1]).max(1e-4),
+            (self.max[2] - self.min[2]).max(1e-4),
+        ]
+    }
+
+    /// Computes isotropic lattice dimensions `[nx, ny, nz]` and uniform spacing `dx` [m].
+    pub fn resolved_grid(&self) -> ([usize; 3], f32) {
+        let size = self.size();
+        if self.grid_preset == GridPreset::Custom {
+            let nx = self.custom_cells[0].clamp(12, 256);
+            let dx = size[0] / nx as f32;
+            let ny = ((size[1] / dx).round() as usize).clamp(12, 256);
+            let nz = ((size[2] / dx).round() as usize).clamp(12, 256);
+            return ([nx, ny, nz], dx);
+        }
+        let max_len = size[0].max(size[1]).max(size[2]);
+        let n_max = self.grid_preset.longest_axis_cells();
+        let dx = max_len / n_max as f32;
+        let nx = ((size[0] / dx).round() as usize).clamp(12, 220);
+        let ny = ((size[1] / dx).round() as usize).clamp(12, 220);
+        let nz = ((size[2] / dx).round() as usize).clamp(12, 220);
+        ([nx, ny, nz], size[0] / nx as f32)
+    }
+
+    pub fn fluid(&self) -> FluidMaterial {
+        find_fluid(&self.fluid_id)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum PartThermalMode {
+    /// Insulated solid obstacle (`q = 0` at surface).
+    Adiabatic,
+    /// Conjugate heat transfer (passive thermally conducting solid such as heatsink fins or chassis).
+    Conduction,
+    /// Active volumetric heat generation `watts` [W] inside a solid part (e.g. CPU die, VRM, occupant).
+    HeatPower { watts: f32 },
+    /// Solid held at a fixed temperature [°C] (e.g. chiller coldplate, hot window, boiling pipe).
+    FixedTemperature { temperature_c: f32 },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum PartRole {
+    Solid {
+        material_id: String,
+        thermal: PartThermalMode,
+    },
+    /// Internal momentum & fresh-air supply (fan / HVAC diffuser).
+    SupplyFan {
+        velocity: [f32; 3],
+        supply_temp_c: f32,
+    },
+    /// Internal pressure sink / return exhaust grille.
+    ExhaustVent { gauge_pa: f32 },
+    /// Porous medium (filter, perforated grill) with Darcy-Forchheimer loss coefficient `loss_coeff` [1/m].
+    PorousFilter { loss_coeff: f32 },
+}
+
+impl PartRole {
+    pub fn summary_label(&self, ko: bool) -> String {
+        match self {
+            Self::Solid {
+                material_id,
+                thermal,
+            } => {
+                let mat = find_solid(material_id);
+                let mat_name = if ko { &mat.name_ko } else { &mat.name_en };
+                match thermal {
+                    PartThermalMode::Adiabatic => {
+                        if ko {
+                            format!("단열 고체 ({mat_name})")
+                        } else {
+                            format!("Adiabatic Solid ({mat_name})")
+                        }
+                    }
+                    PartThermalMode::Conduction => {
+                        if ko {
+                            format!("열전도 방열체 ({mat_name})")
+                        } else {
+                            format!("Conducting Solid ({mat_name})")
+                        }
+                    }
+                    PartThermalMode::HeatPower { watts } => {
+                        if ko {
+                            format!("발열 부품 ({watts:.1} W · {mat_name})")
+                        } else {
+                            format!("Heat Source ({watts:.1} W · {mat_name})")
+                        }
+                    }
+                    PartThermalMode::FixedTemperature { temperature_c } => {
+                        if ko {
+                            format!("고정 온도 ({temperature_c:.1} °C)")
+                        } else {
+                            format!("Fixed Temp ({temperature_c:.1} °C)")
+                        }
+                    }
+                }
+            }
+            Self::SupplyFan {
+                velocity,
+                supply_temp_c,
+            } => {
+                let speed =
+                    (velocity[0].powi(2) + velocity[1].powi(2) + velocity[2].powi(2)).sqrt();
+                if ko {
+                    format!("급기 팬/디퓨저 ({speed:.2} m/s, {supply_temp_c:.1} °C)")
+                } else {
+                    format!("Supply Fan ({speed:.2} m/s, {supply_temp_c:.1} °C)")
+                }
+            }
+            Self::ExhaustVent { .. } => {
+                if ko {
+                    "배기구 / 리턴 그릴".into()
+                } else {
+                    "Exhaust / Return Vent".into()
+                }
+            }
+            Self::PorousFilter { loss_coeff } => {
+                if ko {
+                    format!("다공성 필터/망 (K={loss_coeff:.1})")
+                } else {
+                    format!("Porous Filter (K={loss_coeff:.1})")
+                }
+            }
+        }
+    }
+
+    pub fn solid_material(&self) -> Option<SolidMaterial> {
+        match self {
+            Self::Solid { material_id, .. } => Some(find_solid(material_id)),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum PartShape {
+    Box {
+        min: [f32; 3],
+        max: [f32; 3],
+    },
+    Cylinder {
+        center_a: [f32; 3],
+        center_b: [f32; 3],
+        radius: f32,
+    },
+    Sphere {
+        center: [f32; 3],
+        radius: f32,
+    },
+    /// Arbitrary 3D triangle mesh imported from Kreate (`.kreate`, bridge, collab session) or CAD files.
+    TriMesh {
+        vertices: Vec<[f32; 3]>,
+        indices: Vec<[u32; 3]>,
+        source_label: String,
+    },
+}
+
+impl PartShape {
+    pub fn bounds(&self) -> ([f32; 3], [f32; 3]) {
+        match self {
+            Self::Box { min, max } => (*min, *max),
+            Self::Cylinder {
+                center_a,
+                center_b,
+                radius,
+            } => (
+                [
+                    center_a[0].min(center_b[0]) - radius,
+                    center_a[1].min(center_b[1]) - radius,
+                    center_a[2].min(center_b[2]) - radius,
+                ],
+                [
+                    center_a[0].max(center_b[0]) + radius,
+                    center_a[1].max(center_b[1]) + radius,
+                    center_a[2].max(center_b[2]) + radius,
+                ],
+            ),
+            Self::Sphere { center, radius } => (
+                [center[0] - radius, center[1] - radius, center[2] - radius],
+                [center[0] + radius, center[1] + radius, center[2] + radius],
+            ),
+            Self::TriMesh { vertices, .. } => {
+                if vertices.is_empty() {
+                    return ([0.0; 3], [0.0; 3]);
+                }
+                let mut lo = [f32::INFINITY; 3];
+                let mut hi = [f32::NEG_INFINITY; 3];
+                for v in vertices {
+                    for k in 0..3 {
+                        lo[k] = lo[k].min(v[k]);
+                        hi[k] = hi[k].max(v[k]);
+                    }
+                }
+                (lo, hi)
+            }
+        }
+    }
+
+    /// Approximate geometric volume [m³] for reporting.
+    pub fn approx_volume(&self) -> f32 {
+        match self {
+            Self::Box { min, max } => {
+                ((max[0] - min[0]) * (max[1] - min[1]) * (max[2] - min[2])).max(1e-12)
+            }
+            Self::Cylinder {
+                center_a,
+                center_b,
+                radius,
+            } => {
+                let len = ((center_b[0] - center_a[0]).powi(2)
+                    + (center_b[1] - center_a[1]).powi(2)
+                    + (center_b[2] - center_a[2]).powi(2))
+                .sqrt();
+                (std::f32::consts::PI * radius * radius * len).max(1e-12)
+            }
+            Self::Sphere { radius, .. } => {
+                (4.0 / 3.0 * std::f32::consts::PI * radius.powi(3)).max(1e-12)
+            }
+            Self::TriMesh { vertices, indices, .. } => {
+                // Signed tetrahedral volume for closed meshes, falling back to bounding-box fill.
+                let mut signed = 0.0f64;
+                for tri in indices {
+                    let Some(&a) = vertices.get(tri[0] as usize) else { continue };
+                    let Some(&b) = vertices.get(tri[1] as usize) else { continue };
+                    let Some(&c) = vertices.get(tri[2] as usize) else { continue };
+                    let cross = [
+                        (b[1] as f64) * (c[2] as f64) - (b[2] as f64) * (c[1] as f64),
+                        (b[2] as f64) * (c[0] as f64) - (b[0] as f64) * (c[2] as f64),
+                        (b[0] as f64) * (c[1] as f64) - (b[1] as f64) * (c[0] as f64),
+                    ];
+                    signed += ((a[0] as f64) * cross[0]
+                        + (a[1] as f64) * cross[1]
+                        + (a[2] as f64) * cross[2])
+                        / 6.0;
+                }
+                let vol = signed.abs() as f32;
+                if vol > 1e-11 {
+                    vol
+                } else {
+                    let (lo, hi) = self.bounds();
+                    (((hi[0] - lo[0]) * (hi[1] - lo[1]) * (hi[2] - lo[2])) * 0.35).max(1e-9)
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ScenePart {
+    pub id: u64,
+    pub name: String,
+    pub visible: bool,
+    pub shape: PartShape,
+    pub role: PartRole,
+}
+
+impl ScenePart {
+    pub fn display_color(&self) -> [f32; 3] {
+        match &self.role {
+            PartRole::Solid {
+                material_id,
+                thermal,
+            } => {
+                if matches!(thermal, PartThermalMode::HeatPower { watts } if *watts > 0.0) {
+                    [0.92, 0.38, 0.22]
+                } else if matches!(thermal, PartThermalMode::FixedTemperature { .. }) {
+                    [0.24, 0.62, 0.88]
+                } else {
+                    find_solid(material_id).color_rgb
+                }
+            }
+            PartRole::SupplyFan { .. } => [0.18, 0.72, 0.82],
+            PartRole::ExhaustVent { .. } => [0.46, 0.76, 0.44],
+            PartRole::PorousFilter { .. } => [0.68, 0.64, 0.46],
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Project {
+    pub format_version: u32,
+    pub name: String,
+    pub description: String,
+    pub preset_id: Option<String>,
+    pub category: ScenarioCategory,
+    pub domain: DomainConfig,
+    pub parts: Vec<ScenePart>,
+    pub next_part_id: u64,
+}
+
+impl Default for Project {
+    fn default() -> Self {
+        crate::presets::preset_by_id("cpu_heatsink")
+    }
+}
+
+impl Project {
+    pub fn add_part(&mut self, name: impl Into<String>, shape: PartShape, role: PartRole) -> u64 {
+        let id = self.next_part_id;
+        self.next_part_id += 1;
+        self.parts.push(ScenePart {
+            id,
+            name: name.into(),
+            visible: true,
+            shape,
+            role,
+        });
+        id
+    }
+
+    pub fn total_heat_watts(&self) -> f32 {
+        self.parts
+            .iter()
+            .filter(|p| p.visible)
+            .map(|p| match &p.role {
+                PartRole::Solid {
+                    thermal: PartThermalMode::HeatPower { watts },
+                    ..
+                } => *watts,
+                _ => 0.0,
+            })
+            .sum()
+    }
+
+    /// Auto-fits a padded wind-tunnel or thermal-enclosure domain around all visible parts.
+    pub fn fit_domain_around_parts(&mut self, upstream_pad: f32, downstream_pad: f32, side_pad: f32) {
+        let mut lo = [f32::INFINITY; 3];
+        let mut hi = [f32::NEG_INFINITY; 3];
+        let mut any = false;
+        for p in self.parts.iter().filter(|p| p.visible) {
+            let (plo, phi) = p.shape.bounds();
+            for k in 0..3 {
+                lo[k] = lo[k].min(plo[k]);
+                hi[k] = hi[k].max(phi[k]);
+            }
+            any = true;
+        }
+        if !any {
+            return;
+        }
+        let span = [
+            (hi[0] - lo[0]).max(0.02),
+            (hi[1] - lo[1]).max(0.02),
+            (hi[2] - lo[2]).max(0.02),
+        ];
+        self.domain.min = [
+            lo[0] - span[0] * upstream_pad,
+            lo[1] - span[1] * side_pad,
+            lo[2] - span[2] * (side_pad * 0.5),
+        ];
+        self.domain.max = [
+            hi[0] + span[0] * downstream_pad,
+            hi[1] + span[1] * side_pad,
+            hi[2] + span[2] * side_pad,
+        ];
+    }
+
+    /// Saves the project deterministically into a `.kflow` zip container.
+    pub fn save_bytes(&self) -> Result<Vec<u8>, String> {
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut cursor);
+            let opts = SimpleFileOptions::default()
+                .compression_method(CompressionMethod::Deflated)
+                .last_modified_time(zip::DateTime::default());
+
+            let manifest = serde_json::json!({
+                "format": "kflow",
+                "version": 1,
+                "generator": format!("KFlow {}", env!("CARGO_PKG_VERSION")),
+            });
+            zip.start_file("manifest.json", opts)
+                .map_err(|e| e.to_string())?;
+            let m_bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
+            zip.write_all(&m_bytes).map_err(|e| e.to_string())?;
+
+            zip.start_file("project.json", opts)
+                .map_err(|e| e.to_string())?;
+            let p_bytes = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
+            zip.write_all(&p_bytes).map_err(|e| e.to_string())?;
+            zip.finish().map_err(|e| e.to_string())?;
+        }
+        Ok(cursor.into_inner())
+    }
+
+    pub fn load_bytes(bytes: &[u8]) -> Result<Self, String> {
+        // Accept either `.kflow` zip container or raw `project.json` for easy scripting.
+        if bytes.starts_with(b"PK") {
+            let mut archive =
+                zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| e.to_string())?;
+            let entry = archive
+                .by_name("project.json")
+                .map_err(|e| format!("missing project.json in .kflow archive: {e}"))?;
+            if entry.size() > (256 << 20) {
+                return Err("project.json exceeds 256 MiB safety limit".into());
+            }
+            let mut json_bytes = Vec::new();
+            entry
+                .take(256 << 20)
+                .read_to_end(&mut json_bytes)
+                .map_err(|e| e.to_string())?;
+            serde_json::from_slice(&json_bytes).map_err(|e| e.to_string())
+        } else {
+            serde_json::from_slice(bytes).map_err(|e| e.to_string())
+        }
+    }
+
+    pub fn save_file(&self, path: &Path) -> Result<(), String> {
+        let bytes = self.save_bytes()?;
+        let tmp = path.with_extension("kflow.part");
+        std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+    }
+
+    pub fn load_file(path: &Path) -> Result<Self, String> {
+        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+        Self::load_bytes(&bytes)
+    }
+}

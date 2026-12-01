@@ -1,0 +1,19 @@
+[package]
+name = "kflow-solver"
+version.workspace = true
+publish.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+kflow-model.workspace = true
+glam.workspace = true
+bytemuck.workspace = true
+rayon.workspace = true
+wgpu.workspace = true
+pollster.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
