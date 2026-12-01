@@ -157,14 +157,19 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
 
     let sum = engine.summary(&project);
     println!(
-        "[Result] Verdict: {} | Peak Temp: {:.2} °C | R_theta: {} | Nu: {:.2} | dP: {:.2} Pa",
+        "[Result] Verdict: {} | Peak Temp: {:.2} °C | R_theta: {} | Nu: {:.2} | dP: {:.2} Pa | Q_rad: {:.2} W | Fan: {:.1} CFM | CO2: {:.0}/{:.0} ppm | VOF: {:.2} L",
         sum.overall_verdict.label(false),
         sum.max_temp_c,
         sum.thermal_resistance_k_w
             .map(|r| format!("{r:.4} K/W"))
             .unwrap_or_else(|| "-".into()),
         sum.nusselt_number,
-        sum.pressure_drop_pa
+        sum.pressure_drop_pa,
+        sum.radiation_heat_watts,
+        sum.fan_flow_cfm,
+        sum.mean_species_ppm,
+        sum.peak_species_ppm,
+        sum.liquid_volume_liters,
     );
 
     if let Some(vp) = out_vtk {
@@ -190,8 +195,23 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
             "pressure" => FieldKind::Pressure,
             "vorticity" => FieldKind::Vorticity,
             "air_age" => FieldKind::AirAge,
-            _ => FieldKind::Temperature,
+            "liquid_alpha" => FieldKind::LiquidFraction,
+            "species_ppm" => FieldKind::SpeciesConc,
+            _ => {
+                if project.domain.multiphase_vof {
+                    FieldKind::LiquidFraction
+                } else {
+                    FieldKind::Temperature
+                }
+            }
         };
+        if vs.field == FieldKind::LiquidFraction {
+            vs.colormap = kflow_solver::ColormapKind::Turbo;
+            vs.show_streamlines = false;
+            vs.show_particles = false;
+        } else if vs.field == FieldKind::SpeciesConc {
+            vs.colormap = kflow_solver::ColormapKind::Viridis;
+        }
         let mut cam = OrbitCamera::default();
         cam.fit_bounds(project.domain.min, project.domain.max);
         let png = render_headless_png(
@@ -211,8 +231,15 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
 }
 
 fn run_validation_suite() -> Result<(), String> {
-    println!("Running KFlow Analytical CFD & Conjugate Heat Transfer Validation Suite...");
-    for id in ["cpu_heatsink", "pcb_enclosure", "room_hvac", "wind_tunnel"] {
+    println!("Running KFlow Multiphysics CFD & Conjugate Heat Transfer Validation Suite...");
+    for id in [
+        "cpu_heatsink",
+        "pcb_enclosure",
+        "room_hvac",
+        "wind_tunnel",
+        "axial_fan_server",
+        "dam_break_tank",
+    ] {
         let mut p = preset_by_id(id);
         p.domain.grid_preset = GridPreset::Fast;
         let mut sim = SimulationEngine::new(&p, None);
@@ -222,12 +249,15 @@ fn run_validation_suite() -> Result<(), String> {
             return Err(format!("preset `{id}` produced non-finite fields"));
         }
         println!(
-            "  [PASS] {:<16} | backend={} | T_max={:.2} °C | |u|_max={:.2} m/s | Nu={:.2}",
+            "  [PASS] {:<18} | backend={} | T_max={:.2} °C | |u|_max={:.2} m/s | Q_rad={:.2} W | Fan={:.1} CFM | CO2={:.0} ppm | VOF={:.2} L",
             id,
             sim.backend_label(),
             sum.max_temp_c,
             sum.max_velocity_m_s,
-            sum.nusselt_number
+            sum.radiation_heat_watts,
+            sum.fan_flow_cfm,
+            sum.peak_species_ppm,
+            sum.liquid_volume_liters,
         );
     }
     println!("All validation checks passed.");

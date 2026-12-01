@@ -229,6 +229,17 @@ impl KFlowApp {
                 UiAction::LoadPreset(id) => {
                     self.project = preset_by_id(&id);
                     self.view.selected_part_id = None;
+                    if self.project.domain.multiphase_vof {
+                        self.view.field = kflow_solver::FieldKind::LiquidFraction;
+                        self.view.colormap = kflow_solver::ColormapKind::Turbo;
+                        self.view.show_streamlines = false;
+                        self.view.show_particles = false;
+                    } else {
+                        self.view.field = kflow_solver::FieldKind::Temperature;
+                        self.view.colormap = kflow_solver::ColormapKind::Thermal;
+                        self.view.show_streamlines = true;
+                        self.view.show_particles = true;
+                    }
                     self.camera
                         .fit_bounds(self.project.domain.min, self.project.domain.max);
                     self.rebuild_solver();

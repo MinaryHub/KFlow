@@ -9,8 +9,10 @@ use bytemuck::{Pod, Zeroable};
 use kflow_model::{FaceBoundary, Project};
 use wgpu::util::DeviceExt;
 
-use crate::lbm_cpu::{feq, LatticeScaling, MacroFields, Q};
-use crate::voxel::{VoxelGrid, CELL_INLET, CELL_SOLID};
+use crate::lbm_cpu::{
+    feq, step_species_field, step_vof_field, LatticeScaling, MacroFields, Q,
+};
+use crate::voxel::{VoxelGrid, CELL_FAN_DISK, CELL_INLET, CELL_SOLID};
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -39,6 +41,11 @@ struct GpuParams {
     gy: f32,
     gz: f32,
     flags: u32,
+
+    rad_ambient_k: f32,
+    vof_liquid_density: f32,
+    vof_surface_tension: f32,
+    _pad0: f32,
 }
 
 pub struct GpuSolver {
@@ -58,6 +65,8 @@ pub struct GpuSolver {
     temp_a_buf: wgpu::Buffer,
     temp_b_buf: wgpu::Buffer,
     nut_buf: wgpu::Buffer,
+    fan_swirl_alpha_buf: wgpu::Buffer,
+    fan_swirl_alpha_host: Vec<[f32; 4]>,
     f_parity: bool,
     t_parity: bool,
     pub fields: MacroFields,
@@ -134,6 +143,12 @@ impl GpuSolver {
         if scaling.wall_bl_enhancement {
             flags |= 2;
         }
+        if scaling.radiation_enabled {
+            flags |= 4;
+        }
+        if scaling.multiphase_vof {
+            flags |= 8;
+        }
 
         let gpu_params = GpuParams {
             nx: nx as u32,
@@ -156,35 +171,60 @@ impl GpuSolver {
             gy: scaling.gravity_phys[1],
             gz: scaling.gravity_phys[2],
             flags,
+            rad_ambient_k: scaling.radiation_ambient_k,
+            vof_liquid_density: scaling.vof_liquid_density,
+            vof_surface_tension: scaling.vof_surface_tension,
+            _pad0: 0.0,
         };
 
         let mut cell_info = vec![0u32; total];
         let mut cell_props = vec![[0.0f32; 4]; total];
         let mut presc_vel = vec![[0.0f32; 4]; total];
+        let mut fan_swirl_alpha_host = vec![[0.0f32; 4]; total];
         let mut f_init = vec![0.0f32; total * Q];
         let mut macro_init = vec![[0.0f32; 4]; total];
         let mut temp_init = vec![project.domain.ambient_temp_c; total];
         let inv_vs = 1.0 / scaling.vel_scale;
 
         for i in 0..total {
-            let mut info = u32::from(grid.cell_type[i]);
+            let ct = grid.cell_type[i];
+            let mut info = u32::from(ct);
             if grid.fixed_temp_mask[i] != 0 {
                 info |= 0x100;
                 temp_init[i] = grid.prescribed_temp_c[i];
+            } else if grid.initial_alpha[i] > 0.5 {
+                temp_init[i] = grid.prescribed_temp_c[i];
             }
             cell_info[i] = info;
+            let prop_w = if ct == CELL_FAN_DISK {
+                grid.fan_pq[i][1]
+            } else {
+                grid.porous_loss[i]
+            };
             cell_props[i] = [
                 grid.conductivity[i],
                 grid.heat_source_w_m3[i],
                 grid.prescribed_temp_c[i],
-                grid.porous_loss[i],
+                prop_w,
             ];
-            let vp = if grid.cell_type[i] == CELL_INLET {
+            let (pv_xyz, pv_w) = if ct == CELL_INLET {
+                (grid.prescribed_vel[i], 0.0)
+            } else if ct == CELL_FAN_DISK {
+                (grid.prescribed_vel[i], grid.fan_pq[i][0])
+            } else if ct == CELL_SOLID {
+                ([0.0; 3], grid.emissivity[i])
+            } else {
+                ([0.0; 3], 0.0)
+            };
+            presc_vel[i] = [pv_xyz[0], pv_xyz[1], pv_xyz[2], pv_w];
+            let sw = grid.fan_swirl_vel[i];
+            fan_swirl_alpha_host[i] = [sw[0], sw[1], sw[2], grid.initial_alpha[i]];
+
+            let vp = if ct == CELL_INLET {
                 grid.prescribed_vel[i]
             } else {
                 [0.0; 3]
             };
-            presc_vel[i] = [vp[0], vp[1], vp[2], 0.0];
             macro_init[i] = [vp[0], vp[1], vp[2], 0.0];
             let u_lb = [
                 (vp[0] * inv_vs).clamp(-0.18, 0.18),
@@ -246,6 +286,11 @@ impl GpuSolver {
             contents: bytemuck::cast_slice(&vec![0.0f32; total]),
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
         });
+        let fan_swirl_alpha_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("kflow fan_swirl_alpha"),
+            contents: bytemuck::cast_slice(&fan_swirl_alpha_host),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        });
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("kflow lbm_cht shader"),
@@ -295,6 +340,7 @@ impl GpuSolver {
                 entry_s_ro(7),
                 entry_s_rw(8),
                 entry_s_rw(9),
+                entry_s_ro(10),
             ],
         });
 
@@ -379,6 +425,10 @@ impl GpuSolver {
                         binding: 9,
                         resource: nut_buf.as_entire_binding(),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 10,
+                        resource: fan_swirl_alpha_buf.as_entire_binding(),
+                    },
                 ],
             })
         };
@@ -390,6 +440,8 @@ impl GpuSolver {
         let bind_group_th_ba = make_bg(&f_a_buf, &f_b_buf, &temp_b_buf, &temp_a_buf);
 
         let velocity = macro_init.iter().map(|v| [v[0], v[1], v[2]]).collect();
+        let liquid_alpha = grid.initial_alpha.clone();
+        let species_ppm = vec![scaling.species_ambient_ppm; total];
         Ok(Self {
             device,
             queue,
@@ -403,6 +455,8 @@ impl GpuSolver {
                 temperature_c: temp_init,
                 eddy_viscosity: vec![0.0; total],
                 air_age_s: vec![0.0; total],
+                liquid_alpha,
+                species_ppm,
                 aero_force_n: [0.0; 3],
             },
             grid,
@@ -418,6 +472,8 @@ impl GpuSolver {
             temp_a_buf,
             temp_b_buf,
             nut_buf,
+            fan_swirl_alpha_buf,
+            fan_swirl_alpha_host,
             f_parity: false,
             t_parity: false,
             step_count: 0,
@@ -429,6 +485,23 @@ impl GpuSolver {
     }
 
     pub fn step_n(&mut self, n_steps: usize, thermal_substeps: usize) -> (f32, f32) {
+        let total_steps = n_steps.max(1);
+        let chunk = if self.scaling.multiphase_vof {
+            2
+        } else {
+            total_steps
+        };
+        let mut remaining = total_steps;
+        let mut last_res = (0.0f32, 0.0f32);
+        while remaining > 0 {
+            let batch = remaining.min(chunk);
+            last_res = self.dispatch_batch(batch, thermal_substeps);
+            remaining -= batch;
+        }
+        last_res
+    }
+
+    fn dispatch_batch(&mut self, n_steps: usize, thermal_substeps: usize) -> (f32, f32) {
         let [nx, ny, nz] = self.grid.dims;
         let wx = (nx as u32).div_ceil(4);
         let wy = (ny as u32).div_ceil(4);
@@ -496,10 +569,10 @@ impl GpuSolver {
         }
 
         self.queue.submit(Some(encoder.finish()));
-        self.sync_fields_from_gpu()
+        self.sync_fields_from_gpu(n_steps)
     }
 
-    fn sync_fields_from_gpu(&mut self) -> (f32, f32) {
+    fn sync_fields_from_gpu(&mut self, batch_steps: usize) -> (f32, f32) {
         let total = self.grid.dims[0] * self.grid.dims[1] * self.grid.dims[2];
         let vec4_bytes = (total * std::mem::size_of::<[f32; 4]>()) as u64;
         let f32_bytes = (total * std::mem::size_of::<f32>()) as u64;
@@ -574,6 +647,34 @@ impl GpuSolver {
             let data = s_nut.get_mapped_range();
             let arr: &[f32] = bytemuck::cast_slice(&data);
             self.fields.eddy_viscosity.copy_from_slice(arr);
+        }
+
+        // Advance coupled VOF free-surface and push updated `alpha` back to GPU
+        if self.scaling.multiphase_vof {
+            for _ in 0..batch_steps.max(1) {
+                step_vof_field(&self.grid, &self.scaling, &mut self.fields, 2);
+            }
+            for (dst, &a) in self
+                .fan_swirl_alpha_host
+                .iter_mut()
+                .zip(self.fields.liquid_alpha.iter())
+            {
+                dst[3] = a;
+            }
+            self.queue.write_buffer(
+                &self.fan_swirl_alpha_buf,
+                0,
+                bytemuck::cast_slice(&self.fan_swirl_alpha_host),
+            );
+        }
+
+        if self.scaling.species_enabled {
+            step_species_field(
+                &self.grid,
+                &self.scaling,
+                &mut self.fields,
+                (2 * batch_steps).clamp(2, 16),
+            );
         }
 
         // Compute surface pressure + shear drag estimate on interior CAD parts

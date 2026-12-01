@@ -573,7 +573,7 @@ fn draw_step_model_kreate(
 
     ui.add_space(6.0);
     card(ui, pal, if ko { "➕ 빠른 부품 추가" } else { "➕ Add Quick Primitive" }, None, state, |ui, _| {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui.button(if ko { "+ 발열 칩 (25 W)" } else { "+ 25 W Chip" }).clicked() {
                 let c = [
                     0.5 * (project.domain.min[0] + project.domain.max[0]),
@@ -610,6 +610,52 @@ fn draw_step_model_kreate(
                     PartRole::Solid {
                         material_id: "al_6061".into(),
                         thermal: PartThermalMode::Conduction,
+                    },
+                );
+                actions.push(UiAction::RebuildSolver);
+            }
+            if ui.button(if ko { "+ 축류팬 (P-Q)" } else { "+ Axial Fan" }).clicked() {
+                let sz = project.domain.size();
+                let c = [
+                    project.domain.min[0] + sz[0] * 0.16,
+                    0.5 * (project.domain.min[1] + project.domain.max[1]),
+                    0.5 * (project.domain.min[2] + project.domain.max[2]),
+                ];
+                let rad = (sz[1].min(sz[2]) * 0.34).max(0.015);
+                let thick = (sz[0] * 0.08).max(0.008);
+                project.add_part(
+                    if ko { "회전 축류팬 (3600 RPM)" } else { "Axial Fan (3600 RPM)" },
+                    PartShape::Cylinder {
+                        center_a: [c[0] - 0.5 * thick, c[1], c[2]],
+                        center_b: [c[0] + 0.5 * thick, c[1], c[2]],
+                        radius: rad,
+                    },
+                    PartRole::AxialFan {
+                        axis: [1.0, 0.0, 0.0],
+                        max_pressure_pa: 85.0,
+                        max_flow_m3s: 0.035,
+                        rpm: 3600.0,
+                        supply_temp_c: None,
+                    },
+                );
+                actions.push(UiAction::RebuildSolver);
+            }
+            if ui.button(if ko { "+ CO₂ 발생원" } else { "+ CO₂ Source" }).clicked() {
+                let c = [
+                    0.5 * (project.domain.min[0] + project.domain.max[0]),
+                    0.5 * (project.domain.min[1] + project.domain.max[1]),
+                    project.domain.min[2] + project.domain.size()[2] * 0.4,
+                ];
+                let r = (project.domain.size()[0] * 0.08).max(0.015);
+                project.domain.species_enabled = true;
+                project.add_part(
+                    if ko { "CO₂ 발생 구역" } else { "CO₂ Source Zone" },
+                    PartShape::Box {
+                        min: [c[0] - r, c[1] - r, c[2] - r],
+                        max: [c[0] + r, c[1] + r, c[2] + r],
+                    },
+                    PartRole::SpeciesSource {
+                        emission_rate_ppm_m3s: 150.0,
                     },
                 );
                 actions.push(UiAction::RebuildSolver);
@@ -908,7 +954,7 @@ fn draw_step_boundary_heat(
                     .corner_radius(CornerRadius::same(6))
                     .inner_margin(Margin::same(8))
                     .show(ui, |ui| {
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label(if ko { "역할" } else { "Role" });
                             let cur_is_heat = matches!(
                                 part.role,
@@ -932,6 +978,9 @@ fn draw_step_boundary_heat(
                                 }
                             );
                             let cur_is_fan = matches!(part.role, PartRole::SupplyFan { .. });
+                            let cur_is_axial = matches!(part.role, PartRole::AxialFan { .. });
+                            let cur_is_liquid = matches!(part.role, PartRole::LiquidRegion { .. });
+                            let cur_is_species = matches!(part.role, PartRole::SpeciesSource { .. });
                             let cur_mat = part
                                 .role
                                 .solid_material()
@@ -971,12 +1020,45 @@ fn draw_step_boundary_heat(
                                 dirty = true;
                             }
                             if ui
-                                .selectable_label(cur_is_fan, if ko { "팬/급기" } else { "Fan" })
+                                .selectable_label(cur_is_fan, if ko { "급기구" } else { "Supply" })
                                 .clicked()
                             {
                                 part.role = PartRole::SupplyFan {
                                     velocity: [2.0, 0.0, 0.0],
                                     supply_temp_c: 20.0,
+                                };
+                                dirty = true;
+                            }
+                            if ui
+                                .selectable_label(cur_is_axial, if ko { "축류팬" } else { "Axial" })
+                                .clicked()
+                            {
+                                part.role = PartRole::AxialFan {
+                                    axis: [1.0, 0.0, 0.0],
+                                    max_pressure_pa: 85.0,
+                                    max_flow_m3s: 0.035,
+                                    rpm: 3600.0,
+                                    supply_temp_c: None,
+                                };
+                                dirty = true;
+                            }
+                            if ui
+                                .selectable_label(cur_is_liquid, if ko { "액체(VOF)" } else { "Liquid" })
+                                .clicked()
+                            {
+                                project.domain.multiphase_vof = true;
+                                part.role = PartRole::LiquidRegion {
+                                    initial_temp_c: 20.0,
+                                };
+                                dirty = true;
+                            }
+                            if ui
+                                .selectable_label(cur_is_species, if ko { "CO₂원" } else { "CO₂" })
+                                .clicked()
+                            {
+                                project.domain.species_enabled = true;
+                                part.role = PartRole::SpeciesSource {
+                                    emission_rate_ppm_m3s: 150.0,
                                 };
                                 dirty = true;
                             }
@@ -1003,6 +1085,15 @@ fn draw_step_boundary_heat(
                                             }
                                         }
                                     });
+                                ui.label(
+                                    RichText::new(format!(
+                                        "k = {:.1} W/m·K  |  방사율 ε = {:.2}",
+                                        cur_m.thermal_conductivity, cur_m.emissivity
+                                    ))
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(pal.text_muted),
+                                );
 
                                 match thermal {
                                     PartThermalMode::HeatPower { watts } => {
@@ -1067,6 +1158,65 @@ fn draw_step_boundary_heat(
                                     ui.label(if ko { "급기 온도" } else { "Supply T" });
                                     dirty |= ui
                                         .add(egui::DragValue::new(supply_temp_c).speed(0.5).suffix(" °C"))
+                                        .changed();
+                                });
+                            }
+                            PartRole::AxialFan {
+                                max_pressure_pa,
+                                max_flow_m3s,
+                                rpm,
+                                ..
+                            } => {
+                                ui.horizontal(|ui| {
+                                    ui.label("RPM:");
+                                    dirty |= ui
+                                        .add(egui::DragValue::new(rpm).speed(50.0).range(0.0..=30_000.0))
+                                        .changed();
+                                    ui.label("ΔP_max:");
+                                    dirty |= ui
+                                        .add(egui::DragValue::new(max_pressure_pa).speed(2.0).range(0.0..=5000.0).suffix(" Pa"))
+                                        .changed();
+                                });
+                                ui.horizontal(|ui| {
+                                    let mut cfm = *max_flow_m3s * 2118.88;
+                                    ui.label(if ko { "최대 풍량 Q_max" } else { "Max Flow" });
+                                    if ui
+                                        .add(egui::DragValue::new(&mut cfm).speed(1.0).range(1.0..=5000.0).suffix(" CFM"))
+                                        .changed()
+                                    {
+                                        *max_flow_m3s = cfm / 2118.88;
+                                        dirty = true;
+                                    }
+                                });
+                            }
+                            PartRole::PorousFilter { loss_coeff } => {
+                                ui.horizontal(|ui| {
+                                    ui.label(if ko { "저항 계수 K" } else { "Loss K" });
+                                    dirty |= ui
+                                        .add(egui::DragValue::new(loss_coeff).speed(1.0).range(0.0..=500.0).suffix(" /m"))
+                                        .changed();
+                                });
+                            }
+                            PartRole::LiquidRegion { initial_temp_c } => {
+                                ui.horizontal(|ui| {
+                                    ui.label(if ko { "초기 수온" } else { "Liquid T" });
+                                    dirty |= ui
+                                        .add(egui::DragValue::new(initial_temp_c).speed(0.5).suffix(" °C"))
+                                        .changed();
+                                });
+                            }
+                            PartRole::SpeciesSource {
+                                emission_rate_ppm_m3s,
+                            } => {
+                                ui.horizontal(|ui| {
+                                    ui.label(if ko { "CO₂ 발생률" } else { "Emission" });
+                                    dirty |= ui
+                                        .add(
+                                            egui::DragValue::new(emission_rate_ppm_m3s)
+                                                .speed(5.0)
+                                                .range(0.0..=10_000.0)
+                                                .suffix(" ppm·m³/s"),
+                                        )
                                         .changed();
                                 });
                             }
@@ -1159,6 +1309,95 @@ fn draw_step_physics(
         }
     });
 
+    ui.add_space(6.0);
+    card(ui, pal, if ko { "☀ 표면 복사 열전달 (Stefan-Boltzmann)" } else { "☀ Surface Thermal Radiation" }, Some("radiation"), state, |ui, _| {
+        dirty |= ui
+            .checkbox(
+                &mut project.domain.radiation_enabled,
+                if ko { "표면 복사 냉각 활성화 (ε·σ·T⁴)" } else { "Enable Stefan-Boltzmann Radiation" },
+            )
+            .changed();
+        if project.domain.radiation_enabled {
+            ui.horizontal(|ui| {
+                ui.label(if ko { "외벽 복사 기준 온도" } else { "Radiative Ambient" });
+                dirty |= ui
+                    .add(
+                        egui::DragValue::new(&mut project.domain.radiation_ambient_c)
+                            .speed(0.5)
+                            .range(-50.0..=300.0)
+                            .suffix(" °C"),
+                    )
+                    .changed();
+            });
+            ui.label(
+                RichText::new(if ko {
+                    "고체 재질별 방사율(ε)이 자동 적용됩니다 (흑색 아노다이징 Al: 0.85)."
+                } else {
+                    "Per-material emissivity ε applies automatically (black anodized Al: 0.85)."
+                })
+                .size(11.0)
+                .color(pal.text_muted),
+            );
+        }
+    });
+
+    ui.add_space(6.0);
+    card(ui, pal, if ko { "🌊 자유표면 다상 유동 (VOF + CSF)" } else { "🌊 Multiphase Free-Surface (VOF)" }, Some("vof"), state, |ui, _| {
+        dirty |= ui
+            .checkbox(
+                &mut project.domain.multiphase_vof,
+                if ko { "물-공기 자유표면 VOF 추적 활성화" } else { "Enable Water-Air VOF Tracking" },
+            )
+            .changed();
+        if project.domain.multiphase_vof {
+            ui.horizontal(|ui| {
+                ui.label(if ko { "액체 밀도 ρ_L" } else { "Liquid ρ_L" });
+                dirty |= ui
+                    .add(
+                        egui::DragValue::new(&mut project.domain.vof_liquid_density)
+                            .speed(10.0)
+                            .range(100.0..=5000.0)
+                            .suffix(" kg/m³"),
+                    )
+                    .changed();
+            });
+            ui.horizontal(|ui| {
+                ui.label(if ko { "표면장력 σ (CSF)" } else { "Surface Tension σ" });
+                dirty |= ui
+                    .add(
+                        egui::DragValue::new(&mut project.domain.vof_surface_tension)
+                            .speed(0.002)
+                            .range(0.0..=0.5)
+                            .suffix(" N/m"),
+                    )
+                    .changed();
+            });
+        }
+    });
+
+    ui.add_space(6.0);
+    card(ui, pal, if ko { "💨 가스 / CO₂ 확산 해석 (Species)" } else { "💨 CO₂ / Passive Species Transport" }, Some("species"), state, |ui, _| {
+        dirty |= ui
+            .checkbox(
+                &mut project.domain.species_enabled,
+                if ko { "실내 CO₂·연기 확산 추적 활성화" } else { "Enable CO₂ / Species Transport" },
+            )
+            .changed();
+        if project.domain.species_enabled {
+            ui.horizontal(|ui| {
+                ui.label(if ko { "외기 기준 농도" } else { "Ambient Conc." });
+                dirty |= ui
+                    .add(
+                        egui::DragValue::new(&mut project.domain.species_ambient_ppm)
+                            .speed(10.0)
+                            .range(0.0..=5000.0)
+                            .suffix(" ppm"),
+                    )
+                    .changed();
+            });
+        }
+    });
+
     if dirty {
         actions.push(UiAction::RebuildSolver);
     }
@@ -1238,7 +1477,7 @@ fn draw_step_results(
     ui: &mut egui::Ui,
     pal: Palette,
     state: &mut UiState,
-    _project: &Project,
+    project: &Project,
     summary: &SimulationSummary,
     actions: &mut Vec<UiAction>,
     ko: bool,
@@ -1281,6 +1520,21 @@ fn draw_step_results(
                 row(if ko { "유체 평균 온도" } else { "Mean Fluid T" }, format!("{:.2} °C", summary.mean_fluid_temp_c));
                 if let Some(rt) = summary.thermal_resistance_k_w {
                     row(if ko { "시스템 열저항 Rθ" } else { "Thermal Res. Rθ" }, format!("{:.4} K/W", rt));
+                }
+                if project.domain.radiation_enabled {
+                    row(if ko { "표면 복사 방열 Q_rad" } else { "Radiation Q_rad" }, format!("{:.2} W", summary.radiation_heat_watts));
+                }
+                if summary.fan_flow_cfm > 0.05 {
+                    row(if ko { "축류팬 작동 풍량" } else { "Axial Fan Flow" }, format!("{:.1} CFM", summary.fan_flow_cfm));
+                }
+                if project.domain.multiphase_vof {
+                    row(if ko { "VOF 액체 체적" } else { "VOF Liquid Vol" }, format!("{:.3} L", summary.liquid_volume_liters));
+                }
+                if project.domain.species_enabled {
+                    row(
+                        if ko { "CO₂ 평균 / 최고" } else { "CO₂ Mean / Peak" },
+                        format!("{:.0} / {:.0} ppm", summary.mean_species_ppm, summary.peak_species_ppm),
+                    );
                 }
                 row("Nusselt (Nu)", format!("{:.2}", summary.nusselt_number));
                 row("Reynolds (Re)", format!("{:.0}", summary.reynolds_number));

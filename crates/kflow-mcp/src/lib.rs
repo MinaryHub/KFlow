@@ -127,6 +127,10 @@ pub fn execute_on_parts(
                 "fluid_id": project.domain.fluid_id,
                 "ambient_temp_c": project.domain.ambient_temp_c,
                 "buoyancy_enabled": project.domain.buoyancy_enabled,
+                "radiation_enabled": project.domain.radiation_enabled,
+                "radiation_ambient_c": project.domain.radiation_ambient_c,
+                "multiphase_vof": project.domain.multiphase_vof,
+                "species_enabled": project.domain.species_enabled,
                 "grid_dims": dims,
                 "cell_size_mm": dx * 1000.0,
                 "backend": engine.backend_label(),
@@ -154,6 +158,13 @@ pub fn execute_on_parts(
                 .and_then(Value::as_str)
                 .unwrap_or("cpu_heatsink");
             *project = preset_by_id(id);
+            if project.domain.multiphase_vof {
+                view.field = FieldKind::LiquidFraction;
+                view.colormap = ColormapKind::Turbo;
+            } else {
+                view.field = FieldKind::Temperature;
+                view.colormap = ColormapKind::Thermal;
+            }
             camera.fit_bounds(project.domain.min, project.domain.max);
             *engine = SimulationEngine::new(project, None);
             Ok(json!({
@@ -257,6 +268,24 @@ pub fn execute_on_parts(
             }
             if let Some(b) = params.get("buoyancy_enabled").and_then(Value::as_bool) {
                 project.domain.buoyancy_enabled = b;
+            }
+            if let Some(r) = params.get("radiation_enabled").and_then(Value::as_bool) {
+                project.domain.radiation_enabled = r;
+            }
+            if let Some(rt) = params.get("radiation_ambient_c").and_then(Value::as_f64) {
+                project.domain.radiation_ambient_c = rt as f32;
+            }
+            if let Some(vof) = params.get("multiphase_vof").and_then(Value::as_bool) {
+                project.domain.multiphase_vof = vof;
+            }
+            if let Some(sig) = params.get("vof_surface_tension").and_then(Value::as_f64) {
+                project.domain.vof_surface_tension = (sig as f32).max(0.0);
+            }
+            if let Some(sp) = params.get("species_enabled").and_then(Value::as_bool) {
+                project.domain.species_enabled = sp;
+            }
+            if let Some(sa) = params.get("species_ambient_ppm").and_then(Value::as_f64) {
+                project.domain.species_ambient_ppm = (sa as f32).max(0.0);
             }
             if let Some(gp) = params.get("grid_preset").and_then(Value::as_str) {
                 project.domain.grid_preset = match gp {
@@ -422,7 +451,41 @@ pub fn execute_on_parts(
                             .and_then(Value::as_f64)
                             .unwrap_or(20.0) as f32,
                     },
+                    "axial_fan" => PartRole::AxialFan {
+                        axis: parse_vec3(params.get("axis"), [1.0, 0.0, 0.0]),
+                        max_pressure_pa: params
+                            .get("max_pressure_pa")
+                            .and_then(Value::as_f64)
+                            .unwrap_or(85.0) as f32,
+                        max_flow_m3s: params
+                            .get("max_flow_m3s")
+                            .and_then(Value::as_f64)
+                            .unwrap_or(0.035) as f32,
+                        rpm: params.get("rpm").and_then(Value::as_f64).unwrap_or(3600.0) as f32,
+                        supply_temp_c: params
+                            .get("temperature_c")
+                            .and_then(Value::as_f64)
+                            .map(|v| v as f32),
+                    },
                     "exhaust_vent" => PartRole::ExhaustVent { gauge_pa: 0.0 },
+                    "porous_filter" => PartRole::PorousFilter {
+                        loss_coeff: params
+                            .get("loss_coeff")
+                            .and_then(Value::as_f64)
+                            .unwrap_or(20.0) as f32,
+                    },
+                    "liquid_region" => PartRole::LiquidRegion {
+                        initial_temp_c: params
+                            .get("temperature_c")
+                            .and_then(Value::as_f64)
+                            .unwrap_or(20.0) as f32,
+                    },
+                    "species_source" => PartRole::SpeciesSource {
+                        emission_rate_ppm_m3s: params
+                            .get("emission_rate_ppm_m3s")
+                            .and_then(Value::as_f64)
+                            .unwrap_or(120.0) as f32,
+                    },
                     _ => PartRole::Solid {
                         material_id: mat_id,
                         thermal: PartThermalMode::Conduction,
@@ -480,6 +543,8 @@ pub fn execute_on_parts(
                     "q_criterion" => FieldKind::QCriterion,
                     "eddy_viscosity" => FieldKind::TurbulentViscosity,
                     "air_age" => FieldKind::AirAge,
+                    "liquid_alpha" => FieldKind::LiquidFraction,
+                    "species_ppm" => FieldKind::SpeciesConc,
                     _ => FieldKind::Temperature,
                 };
             }
@@ -598,25 +663,25 @@ pub fn tools_schema() -> Value {
     json!([
         {
             "name": "get_status",
-            "description": "Inspects the active KFlow simulation project: domain bounds, grid dimensions, fluid, total heat Watts, steps completed, compute backend (GPU/CPU), and scene parts.",
+            "description": "Inspects the active KFlow simulation project: domain bounds, grid dimensions, fluid, multiphysics flags (buoyancy/radiation/VOF/species), total heat Watts, steps completed, compute backend (GPU/CPU), and scene parts.",
             "inputSchema": { "type": "object", "properties": {} },
             "annotations": { "readOnlyHint": true }
         },
         {
             "name": "list_presets",
-            "description": "Lists all 6 built-in CFD & Conjugate Heat Transfer presets (CPU heatsink, PCB natural convection, indoor room HVAC, liquid coldplate, 3D wind tunnel, Rayleigh-Benard).",
+            "description": "Lists all 8 built-in multiphysics CFD & CHT presets (CPU heatsink, PCB natural convection, indoor room HVAC + CO2, liquid coldplate, 3D wind tunnel, Rayleigh-Benard, rotating axial fan server, 3D VOF dam break).",
             "inputSchema": { "type": "object", "properties": {} },
             "annotations": { "readOnlyHint": true }
         },
         {
             "name": "load_preset",
-            "description": "Loads a ready-to-run CFD/thermal preset by ID.",
+            "description": "Loads a ready-to-run CFD/multiphysics preset by ID.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "preset_id": {
                         "type": "string",
-                        "enum": ["cpu_heatsink", "pcb_enclosure", "room_hvac", "liquid_coldplate", "wind_tunnel", "rayleigh_benard"]
+                        "enum": ["cpu_heatsink", "pcb_enclosure", "room_hvac", "liquid_coldplate", "wind_tunnel", "rayleigh_benard", "axial_fan_server", "dam_break_tank"]
                     }
                 },
                 "required": ["preset_id"]
@@ -624,7 +689,7 @@ pub fn tools_schema() -> Value {
         },
         {
             "name": "list_materials",
-            "description": "Lists working fluids (air, water, glycol, dielectric immersion fluid, mineral oil, helium) and CHT solids (aluminum, copper, silicon die, FR-4 PCB, AlN ceramic, steel, ABS).",
+            "description": "Lists working fluids (air, water, glycol, dielectric immersion fluid, mineral oil, helium) and CHT solids with emissivity (aluminum, black-anodized aluminum, copper, silicon die, FR-4 PCB, AlN ceramic, steel, ABS).",
             "inputSchema": { "type": "object", "properties": {} },
             "annotations": { "readOnlyHint": true }
         },
@@ -672,13 +737,19 @@ pub fn tools_schema() -> Value {
         },
         {
             "name": "configure_domain",
-            "description": "Updates fluid material, ambient temperature, grid resolution (`fast`/`standard`/`fine`/`ultra`), Boussinesq buoyancy, turbulence model (`les`/`laminar`), or GPU/CPU backend.",
+            "description": "Updates fluid material, ambient temperature, grid resolution (`fast`/`standard`/`fine`/`ultra`), buoyancy, surface radiation (Stefan-Boltzmann), multiphase VOF free-surface, CO2 species transport, turbulence model, or GPU/CPU backend.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "fluid_id": { "type": "string" },
                     "ambient_temp_c": { "type": "number" },
                     "buoyancy_enabled": { "type": "boolean" },
+                    "radiation_enabled": { "type": "boolean" },
+                    "radiation_ambient_c": { "type": "number" },
+                    "multiphase_vof": { "type": "boolean" },
+                    "vof_surface_tension": { "type": "number" },
+                    "species_enabled": { "type": "boolean" },
+                    "species_ambient_ppm": { "type": "number" },
                     "grid_preset": { "type": "string", "enum": ["fast", "standard", "fine", "ultra"] },
                     "turbulence": { "type": "string", "enum": ["les", "laminar"] },
                     "backend": { "type": "string", "enum": ["gpu", "cpu"] },
@@ -702,7 +773,7 @@ pub fn tools_schema() -> Value {
         },
         {
             "name": "add_box_part",
-            "description": "Adds a 3D box component (chip, heatsink fin, baffle) to the CFD scene.",
+            "description": "Adds a 3D box component (chip, heatsink fin, baffle, fan, liquid zone, or CO2 source) to the CFD scene.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -717,7 +788,7 @@ pub fn tools_schema() -> Value {
         },
         {
             "name": "configure_part",
-            "description": "Configures thermal/flow role (`conduction`, `heat_power`, `fixed_temperature`, `adiabatic`, `supply_fan`, `exhaust_vent`) and solid material on a part.",
+            "description": "Configures thermal/flow role (`conduction`, `heat_power`, `fixed_temperature`, `adiabatic`, `supply_fan`, `axial_fan`, `exhaust_vent`, `porous_filter`, `liquid_region`, `species_source`) and solid material on a part.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -725,16 +796,22 @@ pub fn tools_schema() -> Value {
                     "name": { "type": "string" },
                     "visible": { "type": "boolean" },
                     "material_id": { "type": "string" },
-                    "role": { "type": "string", "enum": ["conduction", "heat_power", "fixed_temperature", "adiabatic", "supply_fan", "exhaust_vent"] },
+                    "role": { "type": "string", "enum": ["conduction", "heat_power", "fixed_temperature", "adiabatic", "supply_fan", "axial_fan", "exhaust_vent", "porous_filter", "liquid_region", "species_source"] },
                     "watts": { "type": "number" },
                     "temperature_c": { "type": "number" },
-                    "velocity": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }
+                    "velocity": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "axis": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "max_pressure_pa": { "type": "number" },
+                    "max_flow_m3s": { "type": "number" },
+                    "rpm": { "type": "number" },
+                    "loss_coeff": { "type": "number" },
+                    "emission_rate_ppm_m3s": { "type": "number" }
                 }
             }
         },
         {
             "name": "run_simulation",
-            "description": "Advances the 3D coupled Lattice Boltzmann + Conjugate Heat Transfer solver for `steps` iterations and returns residuals & full engineering summary.",
+            "description": "Advances the 3D coupled Lattice Boltzmann + Multiphysics (CHT/Radiation/AxialFan/VOF/Species) solver for `steps` iterations and returns residuals & full engineering summary.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -745,18 +822,18 @@ pub fn tools_schema() -> Value {
         },
         {
             "name": "reset_simulation",
-            "description": "Resets flow and temperature fields to initial conditions.",
+            "description": "Resets flow, temperature, VOF, and species fields to initial conditions.",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
             "name": "get_summary",
-            "description": "Returns peak/mean temperatures, thermal resistance R_theta [K/W], Nusselt/Reynolds/Rayleigh numbers, static pressure drop [Pa], drag/lift Cd/Cl, ACH, air age, per-part verdicts, and plain-language advice.",
+            "description": "Returns peak/mean temperatures, radiation watts, axial fan CFM, thermal resistance R_theta, Nu/Re/Ra, ΔP, Cd/Cl, ACH, CO2 ppm, VOF liquid volume, per-part verdicts, and plain-language advice.",
             "inputSchema": { "type": "object", "properties": {} },
             "annotations": { "readOnlyHint": true }
         },
         {
             "name": "probe_point",
-            "description": "Samples local velocity `[ux, uy, uz]`, speed, gauge pressure, temperature, and air age at `[x, y, z]` metres.",
+            "description": "Samples local velocity, speed, gauge pressure, temperature, air age, VOF liquid fraction, and CO2 species ppm at `[x, y, z]` metres.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -772,7 +849,7 @@ pub fn tools_schema() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "field": { "type": "string", "enum": ["temperature", "velocity", "pressure", "vorticity", "q_criterion", "eddy_viscosity", "air_age"] },
+                    "field": { "type": "string", "enum": ["temperature", "velocity", "pressure", "vorticity", "q_criterion", "eddy_viscosity", "air_age", "liquid_alpha", "species_ppm"] },
                     "colormap": { "type": "string", "enum": ["thermal", "turbo", "viridis", "coolwarm"] },
                     "slice_axis": { "type": "string", "enum": ["x", "y", "z"] },
                     "slice_pos": { "type": "number", "minimum": 0.0, "maximum": 1.0 },

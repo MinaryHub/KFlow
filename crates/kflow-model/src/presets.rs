@@ -60,6 +60,22 @@ pub fn list_presets() -> Vec<PresetInfo> {
             category: ScenarioCategory::ExternalWindTunnel,
         },
         PresetInfo {
+            id: "axial_fan_server",
+            title_ko: "1U 서버 회전 축류팬 (P-Q + 스월) · 복사 방열",
+            title_en: "1U Server Axial Fan (P-Q + Swirl) & Radiation",
+            subtitle_ko: "4200 RPM 축류팬(P-Q 곡선·선회류) + 흑색 아노다이징 방열판 복사(ε=0.85) + 95 W CPU",
+            subtitle_en: "4200 RPM P-Q axial fan with helical swirl + black anodized heatsink radiation + 95 W CPU",
+            category: ScenarioCategory::ElectronicsCooling,
+        },
+        PresetInfo {
+            id: "dam_break_tank",
+            title_ko: "3D 댐 붕괴 · 수조 자유표면 수류 (VOF 다상)",
+            title_en: "3D Dam-Break & Tank Free-Surface Sloshing (VOF)",
+            subtitle_ko: "물–공기 2상 자유표면(VOF α) 중력 붕괴, 장애물 충격파 및 표면장력(CSF) 시뮬레이션",
+            subtitle_en: "Water-air VOF free-surface gravity collapse, obstacle splash & CSF surface tension",
+            category: ScenarioCategory::MultiphaseFreeSurface,
+        },
+        PresetInfo {
             id: "rayleigh_benard",
             title_ko: "Rayleigh-Bénard 자연대류 플룸 벤치마크",
             title_en: "Rayleigh-Bénard Thermal Plume Benchmark",
@@ -76,6 +92,8 @@ pub fn preset_by_id(id: &str) -> Project {
         "room_hvac" => build_room_hvac(),
         "liquid_coldplate" => build_liquid_coldplate(),
         "wind_tunnel" => build_wind_tunnel(),
+        "axial_fan_server" => build_axial_fan_server(),
+        "dam_break_tank" => build_dam_break_tank(),
         "rayleigh_benard" => build_rayleigh_benard(),
         _ => build_cpu_heatsink(),
     }
@@ -100,6 +118,8 @@ fn build_cpu_heatsink() -> Project {
             turbulence: TurbulenceModel::SmagorinskyLes,
             smagorinsky_cs: 0.14,
             turbulent_prandtl: 0.85,
+            radiation_enabled: true,
+            radiation_ambient_c: 25.0,
             backend_pref: SolverBackendPref::AutoGpu,
             boundaries: DomainBoundaries {
                 min_x: FaceBoundary::VelocityInlet {
@@ -115,6 +135,7 @@ fn build_cpu_heatsink() -> Project {
                 min_z: FaceBoundary::NoSlipAdiabatic,
                 max_z: FaceBoundary::NoSlipAdiabatic,
             },
+            ..DomainConfig::default()
         },
         parts: Vec::new(),
         next_part_id: 1,
@@ -213,6 +234,8 @@ fn build_pcb_enclosure() -> Project {
             turbulence: TurbulenceModel::SmagorinskyLes,
             smagorinsky_cs: 0.13,
             turbulent_prandtl: 0.85,
+            radiation_enabled: true,
+            radiation_ambient_c: 24.0,
             backend_pref: SolverBackendPref::AutoGpu,
             boundaries: DomainBoundaries {
                 min_x: FaceBoundary::NoSlipIsothermal { temperature_c: 24.0 },
@@ -222,6 +245,7 @@ fn build_pcb_enclosure() -> Project {
                 min_z: FaceBoundary::NaturalVent { ambient_temp_c: 24.0 },
                 max_z: FaceBoundary::NaturalVent { ambient_temp_c: 24.0 },
             },
+            ..DomainConfig::default()
         },
         parts: Vec::new(),
         next_part_id: 1,
@@ -325,6 +349,10 @@ fn build_room_hvac() -> Project {
             turbulence: TurbulenceModel::SmagorinskyLes,
             smagorinsky_cs: 0.16,
             turbulent_prandtl: 0.85,
+            radiation_enabled: true,
+            radiation_ambient_c: 24.0,
+            species_enabled: true,
+            species_ambient_ppm: 420.0,
             backend_pref: SolverBackendPref::AutoGpu,
             boundaries: DomainBoundaries {
                 min_x: FaceBoundary::NoSlipAdiabatic,
@@ -334,6 +362,7 @@ fn build_room_hvac() -> Project {
                 min_z: FaceBoundary::NoSlipAdiabatic,
                 max_z: FaceBoundary::NoSlipAdiabatic,
             },
+            ..DomainConfig::default()
         },
         parts: Vec::new(),
         next_part_id: 1,
@@ -417,6 +446,18 @@ fn build_room_hvac() -> Project {
         },
     );
 
+    // Occupant CO2 breathing zone (~18 L/h CO2 = 5.0 ppm*m3/s equivalent source)
+    proj.add_part(
+        "재실자 호흡 CO₂ 발생 구역",
+        PartShape::Sphere {
+            center: [1.52, 1.50, 1.24],
+            radius: 0.18,
+        },
+        PartRole::SpeciesSource {
+            emission_rate_ppm_m3s: 6.0,
+        },
+    );
+
     proj
 }
 
@@ -454,6 +495,7 @@ fn build_liquid_coldplate() -> Project {
                 min_z: FaceBoundary::NoSlipAdiabatic,
                 max_z: FaceBoundary::NoSlipAdiabatic,
             },
+            ..DomainConfig::default()
         },
         parts: Vec::new(),
         next_part_id: 1,
@@ -545,6 +587,7 @@ fn build_wind_tunnel() -> Project {
                 min_z: FaceBoundary::NoSlipAdiabatic,
                 max_z: FaceBoundary::FreeSlipSymmetry,
             },
+            ..DomainConfig::default()
         },
         parts: Vec::new(),
         next_part_id: 1,
@@ -603,6 +646,204 @@ fn build_wind_tunnel() -> Project {
     proj
 }
 
+fn build_axial_fan_server() -> Project {
+    let mut proj = Project {
+        format_version: 1,
+        name: "1U 서버 회전 축류팬 (P-Q + 스월) · 복사 방열".into(),
+        description: "4200 RPM 축류팬의 P-Q 성능 곡선·선회류(Swirl)와 흑색 아노다이징 방열판(ε=0.85) 복사 열전달을 결합한 95 W 1U 서버 냉각 해석".into(),
+        preset_id: Some("axial_fan_server".into()),
+        category: ScenarioCategory::ElectronicsCooling,
+        domain: DomainConfig {
+            min: [0.0, -0.055, 0.0],
+            max: [0.18, 0.055, 0.048],
+            grid_preset: GridPreset::Standard,
+            custom_cells: [72, 44, 22],
+            fluid_id: "air_20c".into(),
+            ambient_temp_c: 26.0,
+            gravity: [0.0, 0.0, -9.81],
+            buoyancy_enabled: true,
+            turbulence: TurbulenceModel::SmagorinskyLes,
+            smagorinsky_cs: 0.14,
+            turbulent_prandtl: 0.85,
+            radiation_enabled: true,
+            radiation_ambient_c: 26.0,
+            backend_pref: SolverBackendPref::AutoGpu,
+            boundaries: DomainBoundaries {
+                min_x: FaceBoundary::NaturalVent { ambient_temp_c: 26.0 },
+                max_x: FaceBoundary::PressureOutlet {
+                    gauge_pa: 0.0,
+                    backflow_temp_c: 26.0,
+                },
+                min_y: FaceBoundary::NoSlipAdiabatic,
+                max_y: FaceBoundary::NoSlipAdiabatic,
+                min_z: FaceBoundary::NoSlipAdiabatic,
+                max_z: FaceBoundary::NoSlipAdiabatic,
+            },
+            ..DomainConfig::default()
+        },
+        parts: Vec::new(),
+        next_part_id: 1,
+    };
+
+    // 40 mm 1U Server Axial Fan (4200 RPM, 95 Pa shut-off, 0.012 m3/s ~ 25 CFM free delivery)
+    proj.add_part(
+        "40mm 서버 축류팬 (4200 RPM · P-Q)",
+        PartShape::Cylinder {
+            center_a: [0.016, 0.0, 0.024],
+            center_b: [0.032, 0.0, 0.024],
+            radius: 0.019,
+        },
+        PartRole::AxialFan {
+            axis: [1.0, 0.0, 0.0],
+            max_pressure_pa: 95.0,
+            max_flow_m3s: 0.012,
+            rpm: 4200.0,
+            supply_temp_c: Some(26.0),
+        },
+    );
+
+    // 1U Fan Wall Shroud Baffles (prevent pressure short-circuiting around fan frame)
+    proj.add_part(
+        "팬 격벽 좌측 슈라우드",
+        PartShape::Box {
+            min: [0.018, -0.055, 0.0],
+            max: [0.030, -0.020, 0.048],
+        },
+        PartRole::Solid {
+            material_id: "abs_plastic".into(),
+            thermal: PartThermalMode::Adiabatic,
+        },
+    );
+    proj.add_part(
+        "팬 격벽 우측 슈라우드",
+        PartShape::Box {
+            min: [0.018, 0.020, 0.0],
+            max: [0.030, 0.055, 0.048],
+        },
+        PartRole::Solid {
+            material_id: "abs_plastic".into(),
+            thermal: PartThermalMode::Adiabatic,
+        },
+    );
+
+    // Inlet Dust Filter Mesh (Porous Resistance)
+    proj.add_part(
+        "전면 먼지 필터 (다공성 저항)",
+        PartShape::Box {
+            min: [0.005, -0.048, 0.004],
+            max: [0.011, 0.048, 0.044],
+        },
+        PartRole::PorousFilter { loss_coeff: 18.0 },
+    );
+
+    // 95 W Server Processor Die
+    proj.add_part(
+        "서버 CPU 다이 (95 W)",
+        PartShape::Box {
+            min: [0.078, -0.016, 0.003],
+            max: [0.118, 0.016, 0.007],
+        },
+        PartRole::Solid {
+            material_id: "silicon_die".into(),
+            thermal: PartThermalMode::HeatPower { watts: 95.0 },
+        },
+    );
+
+    // Black Anodized Aluminum Base & 7 High-Emissivity Radiation Fins (ε = 0.85)
+    proj.add_part(
+        "흑색 아노다이징 베이스 (ε=0.85)",
+        PartShape::Box {
+            min: [0.062, -0.036, 0.007],
+            max: [0.138, 0.036, 0.011],
+        },
+        PartRole::Solid {
+            material_id: "al_6061_anodized".into(),
+            thermal: PartThermalMode::Conduction,
+        },
+    );
+    for i in 0..7 {
+        let yc = -0.032 + (i as f32) * (0.064 / 6.0);
+        proj.add_part(
+            format!("흑색 아노다이징 방열핀 #{}", i + 1),
+            PartShape::Box {
+                min: [0.062, yc - 0.0018, 0.011],
+                max: [0.138, yc + 0.0018, 0.038],
+            },
+            PartRole::Solid {
+                material_id: "al_6061_anodized".into(),
+                thermal: PartThermalMode::Conduction,
+            },
+        );
+    }
+
+    proj
+}
+
+fn build_dam_break_tank() -> Project {
+    let mut proj = Project {
+        format_version: 1,
+        name: "3D 댐 붕괴 · 수조 자유표면 수류 (VOF 다상)".into(),
+        description: "좌측 물기둥(α=1.0)이 중력으로 붕괴하며 우측 수조 내 장애물 기둥과 충돌하는 3D 자유표면(VOF + CSF 표면장력) 시뮬레이션".into(),
+        preset_id: Some("dam_break_tank".into()),
+        category: ScenarioCategory::MultiphaseFreeSurface,
+        domain: DomainConfig {
+            min: [0.0, 0.0, 0.0],
+            max: [0.60, 0.24, 0.36],
+            grid_preset: GridPreset::Standard,
+            custom_cells: [60, 24, 36],
+            fluid_id: "air_20c".into(),
+            ambient_temp_c: 20.0,
+            gravity: [0.0, 0.0, -9.81],
+            buoyancy_enabled: false,
+            turbulence: TurbulenceModel::SmagorinskyLes,
+            smagorinsky_cs: 0.14,
+            turbulent_prandtl: 0.85,
+            multiphase_vof: true,
+            vof_liquid_density: 997.0,
+            vof_surface_tension: 0.0728,
+            backend_pref: SolverBackendPref::AutoGpu,
+            boundaries: DomainBoundaries {
+                min_x: FaceBoundary::NoSlipAdiabatic,
+                max_x: FaceBoundary::NoSlipAdiabatic,
+                min_y: FaceBoundary::NoSlipAdiabatic,
+                max_y: FaceBoundary::NoSlipAdiabatic,
+                min_z: FaceBoundary::NoSlipAdiabatic,
+                max_z: FaceBoundary::NaturalVent { ambient_temp_c: 20.0 },
+            },
+            ..DomainConfig::default()
+        },
+        parts: Vec::new(),
+        next_part_id: 1,
+    };
+
+    // Initial Water Column on the West Side (`x in [0.02, 0.22], z in [0.01, 0.25]`)
+    proj.add_part(
+        "초기 물기둥 (VOF 액체 수조)",
+        PartShape::Box {
+            min: [0.015, 0.015, 0.015],
+            max: [0.22, 0.225, 0.26],
+        },
+        PartRole::LiquidRegion {
+            initial_temp_c: 18.0,
+        },
+    );
+
+    // Submerged Concrete Pier / Baffle Obstacle inside the tank
+    proj.add_part(
+        "수조 중앙 교각 장애물",
+        PartShape::Box {
+            min: [0.35, 0.075, 0.0],
+            max: [0.41, 0.165, 0.14],
+        },
+        PartRole::Solid {
+            material_id: "concrete_wall".into(),
+            thermal: PartThermalMode::Adiabatic,
+        },
+    );
+
+    proj
+}
+
 fn build_rayleigh_benard() -> Project {
     let mut proj = Project {
         format_version: 1,
@@ -633,6 +874,7 @@ fn build_rayleigh_benard() -> Project {
                     temperature_c: 20.0,
                 },
             },
+            ..DomainConfig::default()
         },
         parts: Vec::new(),
         next_part_id: 1,

@@ -7,8 +7,8 @@ use glam::Vec3;
 use kflow_model::{find_solid, Language, PartRole, PartThermalMode, Project, ScenarioCategory};
 use serde::{Deserialize, Serialize};
 
-use crate::lbm_cpu::MacroFields;
-use crate::voxel::{VoxelGrid, CELL_INLET, CELL_OUTLET, CELL_SOLID};
+use crate::lbm_cpu::{MacroFields, SIGMA_SB};
+use crate::voxel::{VoxelGrid, CELL_FAN_DISK, CELL_INLET, CELL_OUTLET, CELL_SOLID};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum FieldKind {
@@ -20,10 +20,12 @@ pub enum FieldKind {
     QCriterion,
     TurbulentViscosity,
     AirAge,
+    LiquidFraction,
+    SpeciesConc,
 }
 
 impl FieldKind {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 9] = [
         Self::Temperature,
         Self::VelocityMag,
         Self::Pressure,
@@ -31,6 +33,8 @@ impl FieldKind {
         Self::QCriterion,
         Self::TurbulentViscosity,
         Self::AirAge,
+        Self::LiquidFraction,
+        Self::SpeciesConc,
     ];
 
     pub fn label(self, ko: bool) -> &'static str {
@@ -49,6 +53,10 @@ impl FieldKind {
             (Self::TurbulentViscosity, false) => "Eddy Viscosity νt/ν",
             (Self::AirAge, true) => "공기 연령 τ (s)",
             (Self::AirAge, false) => "Mean Air Age (s)",
+            (Self::LiquidFraction, true) => "액체 체적률 α (VOF)",
+            (Self::LiquidFraction, false) => "Liquid Fraction α (VOF)",
+            (Self::SpeciesConc, true) => "CO₂ / 가스 농도 (ppm)",
+            (Self::SpeciesConc, false) => "CO₂ / Species (ppm)",
         }
     }
 
@@ -61,6 +69,8 @@ impl FieldKind {
             Self::QCriterion => "1/s²",
             Self::TurbulentViscosity => "×ν",
             Self::AirAge => "s",
+            Self::LiquidFraction => "α",
+            Self::SpeciesConc => "ppm",
         }
     }
 }
@@ -164,6 +174,8 @@ pub fn compute_scalar_field(
                         fields.eddy_viscosity[idx] / nu_phys.max(1e-12)
                     }
                     FieldKind::AirAge => fields.air_age_s[idx],
+                    FieldKind::LiquidFraction => fields.liquid_alpha[idx],
+                    FieldKind::SpeciesConc => fields.species_ppm[idx],
                     FieldKind::Vorticity | FieldKind::QCriterion => {
                         if grid.cell_type[idx] == CELL_SOLID {
                             0.0
@@ -232,12 +244,17 @@ pub fn compute_scalar_field(
             hi = hi.max(v);
         }
     }
-    if !lo.is_finite() || !hi.is_finite() {
+    if kind == FieldKind::LiquidFraction {
         lo = 0.0;
         hi = 1.0;
-    }
-    if (hi - lo).abs() < 1e-6 {
-        hi = lo + 1.0;
+    } else {
+        if !lo.is_finite() || !hi.is_finite() {
+            lo = 0.0;
+            hi = 1.0;
+        }
+        if (hi - lo).abs() < 1e-6 {
+            hi = lo + 1.0;
+        }
     }
     (out, lo, hi)
 }
@@ -252,6 +269,8 @@ pub struct PointProbe {
     pub pressure_pa: f32,
     pub temperature_c: f32,
     pub air_age_s: f32,
+    pub liquid_alpha: f32,
+    pub species_ppm: f32,
 }
 
 pub fn probe_at_point(pos: [f32; 3], grid: &VoxelGrid, fields: &MacroFields) -> PointProbe {
@@ -267,6 +286,8 @@ pub fn probe_at_point(pos: [f32; 3], grid: &VoxelGrid, fields: &MacroFields) -> 
     let temp = sample_trilinear_f32(&fields.temperature_c, grid.dims, fx, fy, fz);
     let p = sample_trilinear_f32(&fields.pressure_pa, grid.dims, fx, fy, fz);
     let age = sample_trilinear_f32(&fields.air_age_s, grid.dims, fx, fy, fz);
+    let alpha = sample_trilinear_f32(&fields.liquid_alpha, grid.dims, fx, fy, fz);
+    let species = sample_trilinear_f32(&fields.species_ppm, grid.dims, fx, fy, fz);
     PointProbe {
         position: pos,
         cell_indices: [ix, iy, iz],
@@ -276,6 +297,8 @@ pub fn probe_at_point(pos: [f32; 3], grid: &VoxelGrid, fields: &MacroFields) -> 
         pressure_pa: p,
         temperature_c: temp,
         air_age_s: age,
+        liquid_alpha: alpha,
+        species_ppm: species,
     }
 }
 
@@ -336,7 +359,7 @@ pub struct ColoredMesh {
     pub indices: Vec<u32>,
 }
 
-/// Integrates 3D streamlines using 4th-order Runge-Kutta (`RK4`) from inlets, fans, and buoyant plumes.
+/// Integrates 3D streamlines using 4th-order Runge-Kutta (`RK4`) from inlets, axial fans, and buoyant plumes.
 pub fn trace_streamlines(
     grid: &VoxelGrid,
     fields: &MacroFields,
@@ -352,13 +375,14 @@ pub fn trace_streamlines(
     );
 
     let mut seeds = Vec::new();
-    // Collect inlet/supply-fan seeds first
+    // Collect inlet, supply-fan, and rotating axial-fan disk seeds first
     let stride = ((nx.max(ny).max(nz)) / 8).max(2);
     for iz in (1..nz.saturating_sub(1)).step_by(stride) {
         for iy in (1..ny.saturating_sub(1)).step_by(stride) {
             for ix in 0..nx {
                 let idx = grid.idx(ix, iy, iz);
-                if grid.cell_type[idx] == CELL_INLET {
+                let ct = grid.cell_type[idx];
+                if ct == CELL_INLET || ct == CELL_FAN_DISK {
                     let c = grid.cell_center(ix, iy, iz);
                     let v = Vec3::from_array(grid.prescribed_vel[idx]);
                     let nudge = v.normalize_or_zero() * (dx * 1.1);
@@ -661,6 +685,16 @@ pub struct SimulationSummary {
     pub max_temp_c: f32,
     pub hottest_part_name: Option<String>,
     pub total_heat_watts: f32,
+    /// Net surface-to-ambient thermal radiation heat loss [W] (Stefan-Boltzmann)
+    pub radiation_heat_watts: f32,
+    /// Operating volumetric airflow through rotating axial fan disks [CFM]
+    pub fan_flow_cfm: f32,
+    /// Total VOF liquid volume [L] (`sum(alpha * dx³) * 1000`)
+    pub liquid_volume_liters: f32,
+    /// Peak passive scalar species / CO₂ concentration in fluid [ppm]
+    pub peak_species_ppm: f32,
+    /// Volume-averaged passive scalar species / CO₂ concentration in fluid [ppm]
+    pub mean_species_ppm: f32,
     /// Junction-to-ambient thermal resistance `R_theta = (T_max - T_amb) / Q` [K/W]
     pub thermal_resistance_k_w: Option<f32>,
     /// Effective convective heat transfer coefficient `h` [W/(m²·K)]
@@ -702,6 +736,9 @@ pub fn summarize_simulation(
     let mut sum_vel = 0.0f64;
     let mut sum_fl_temp = 0.0f64;
     let mut sum_age = 0.0f64;
+    let mut sum_alpha = 0.0f64;
+    let mut sum_species = 0.0f64;
+    let mut peak_species = project.domain.species_ambient_ppm;
     let mut fl_count = 0usize;
     let mut min_t = f32::INFINITY;
     let mut max_t = f32::NEG_INFINITY;
@@ -725,6 +762,10 @@ pub fn summarize_simulation(
             sum_vel += sp as f64;
             sum_fl_temp += t as f64;
             sum_age += fields.air_age_s[i] as f64;
+            sum_alpha += fields.liquid_alpha[i].clamp(0.0, 1.0) as f64;
+            let sp_ppm = fields.species_ppm[i];
+            sum_species += sp_ppm as f64;
+            peak_species = peak_species.max(sp_ppm);
             fl_count += 1;
         }
         if ct == CELL_INLET {
@@ -758,6 +799,15 @@ pub fn summarize_simulation(
     } else {
         0.0
     };
+    let liquid_volume_liters = (sum_alpha * (dx as f64).powi(3) * 1000.0) as f32;
+    let mean_species_ppm = if fl_count > 0 && project.domain.species_enabled {
+        (sum_species / fl_count as f64) as f32
+    } else {
+        project.domain.species_ambient_ppm
+    };
+    if !project.domain.species_enabled {
+        peak_species = project.domain.species_ambient_ppm;
+    }
 
     let mut stagnant_cnt = 0usize;
     let stag_thresh = (mean_vel * 0.12).max(0.015);
@@ -776,11 +826,15 @@ pub fn summarize_simulation(
         0.0
     };
 
-    // Per-part thermal summaries
+    // Per-part thermal summaries, Stefan-Boltzmann surface radiation integral, and Axial Fan operating CFM
     let mut part_sum_t = vec![0.0f64; project.parts.len()];
     let mut part_max_t = vec![f32::NEG_INFINITY; project.parts.len()];
     let mut part_cnt = vec![0usize; project.parts.len()];
+    let mut fan_uax_vol = vec![0.0f64; project.parts.len()];
     let mut solid_wet_area = 0.0f32;
+    let mut rad_watts = 0.0f64;
+    let t_rad_k = (project.domain.radiation_ambient_c + 273.15).clamp(50.0, 2500.0) as f64;
+    let t_rad_k4 = t_rad_k.powi(4);
     let [nx, ny, nz] = grid.dims;
 
     for iz in 0..nz {
@@ -788,13 +842,23 @@ pub fn summarize_simulation(
             for ix in 0..nx {
                 let idx = grid.idx(ix, iy, iz);
                 let pi = grid.part_index[idx] as usize;
+                let ct = grid.cell_type[idx];
                 if pi < project.parts.len() {
                     let t = fields.temperature_c[idx];
                     part_sum_t[pi] += t as f64;
                     part_max_t[pi] = part_max_t[pi].max(t);
                     part_cnt[pi] += 1;
 
-                    if grid.cell_type[idx] == CELL_SOLID {
+                    if ct == CELL_FAN_DISK {
+                        let ax = grid.prescribed_vel[idx];
+                        let v = fields.velocity[idx];
+                        let u_ax = (v[0] * ax[0] + v[1] * ax[1] + v[2] * ax[2]) as f64;
+                        fan_uax_vol[pi] += u_ax * (dx as f64).powi(3);
+                    }
+
+                    if ct == CELL_SOLID {
+                        let eps = grid.emissivity[idx] as f64;
+                        let t_s_k4 = ((t as f64 + 273.15).clamp(150.0, 2500.0)).powi(4);
                         for (ox, oy, oz) in [
                             (-1i32, 0, 0),
                             (1, 0, 0),
@@ -814,6 +878,10 @@ pub fn summarize_simulation(
                                 let nb = grid.idx(nxi as usize, nyi as usize, nzi as usize);
                                 if grid.cell_type[nb] != CELL_SOLID {
                                     solid_wet_area += dx * dx;
+                                    if project.domain.radiation_enabled && eps > 0.0 {
+                                        rad_watts +=
+                                            eps * (SIGMA_SB as f64) * (dx as f64 * dx as f64) * (t_s_k4 - t_rad_k4);
+                                    }
                                 }
                             }
                         }
@@ -821,6 +889,35 @@ pub fn summarize_simulation(
                 }
             }
         }
+    }
+
+    let mut fan_vol_flow_m3s = 0.0f64;
+    for (pi, part) in project.parts.iter().enumerate() {
+        if let PartRole::AxialFan { axis, .. } = &part.role {
+            let ax = Vec3::from_array(*axis).normalize_or(Vec3::X);
+            let disk_len = match &part.shape {
+                kflow_model::PartShape::Cylinder {
+                    center_a, center_b, ..
+                } => (Vec3::from_array(*center_b) - Vec3::from_array(*center_a))
+                    .dot(ax)
+                    .abs()
+                    .max(dx) as f64,
+                _ => {
+                    let (blo, bhi) = part.shape.bounds();
+                    let span = Vec3::new(
+                        (bhi[0] - blo[0]).max(dx),
+                        (bhi[1] - blo[1]).max(dx),
+                        (bhi[2] - blo[2]).max(dx),
+                    );
+                    (span.x * ax.x.abs() + span.y * ax.y.abs() + span.z * ax.z.abs()).max(dx) as f64
+                }
+            };
+            fan_vol_flow_m3s += (fan_uax_vol[pi] / disk_len).max(0.0);
+        }
+    }
+    let fan_flow_cfm = (fan_vol_flow_m3s * 2118.88) as f32;
+    if inlet_vol_flow < 1e-9 && fan_vol_flow_m3s > 0.0 {
+        inlet_vol_flow = fan_vol_flow_m3s;
     }
 
     let mut part_summaries = Vec::new();
@@ -945,10 +1042,23 @@ pub fn summarize_simulation(
         0.0
     };
 
-    if project.category == ScenarioCategory::IndoorHvac && dead_zone_pct > 45.0 && overall_verdict == SafetyVerdict::Safe {
+    if project.category == ScenarioCategory::IndoorHvac
+        && dead_zone_pct > 45.0
+        && overall_verdict == SafetyVerdict::Safe
+    {
         overall_verdict = SafetyVerdict::Caution;
     }
+    if project.domain.species_enabled {
+        if mean_species_ppm > 1500.0 || peak_species > 2500.0 {
+            overall_verdict = SafetyVerdict::Critical;
+        } else if (mean_species_ppm > 1000.0 || peak_species > 1200.0)
+            && overall_verdict == SafetyVerdict::Safe
+        {
+            overall_verdict = SafetyVerdict::Caution;
+        }
+    }
 
+    let rad_w_f32 = rad_watts as f32;
     let (headline_ko, headline_en, advice_ko, advice_en) = build_plain_advice(
         project,
         overall_verdict,
@@ -958,6 +1068,11 @@ pub fn summarize_simulation(
         dp,
         dead_zone_pct,
         ach,
+        rad_w_f32,
+        fan_flow_cfm,
+        liquid_volume_liters,
+        peak_species,
+        mean_species_ppm,
         &hottest_part_name,
     );
 
@@ -973,6 +1088,11 @@ pub fn summarize_simulation(
         max_temp_c: max_t,
         hottest_part_name,
         total_heat_watts: total_q,
+        radiation_heat_watts: rad_w_f32,
+        fan_flow_cfm,
+        liquid_volume_liters,
+        peak_species_ppm: peak_species,
+        mean_species_ppm,
         thermal_resistance_k_w: r_theta,
         convective_h_w_m2k: conv_h,
         nusselt_number: nu,
@@ -1005,36 +1125,52 @@ fn build_plain_advice(
     dp: f32,
     dead_zone_pct: f32,
     ach: f32,
+    rad_watts: f32,
+    fan_cfm: f32,
+    liquid_liters: f32,
+    peak_species_ppm: f32,
+    mean_species_ppm: f32,
     hottest: &Option<String>,
 ) -> (String, String, Vec<String>, Vec<String>) {
     let part_ko = hottest.as_deref().unwrap_or("핵심 부품");
     let part_en = hottest.as_deref().unwrap_or("Peak component");
 
-    let (head_ko, head_en) = match verdict {
-        SafetyVerdict::Safe => (
+    let (head_ko, head_en) = if project.domain.multiphase_vof {
+        (
             format!(
-                "최고 온도 {max_t:.1} °C ({part_ko}) — 허용 한도 이내에서 안정적으로 냉각·유동 중입니다."
+                "자유표면 VOF 다상 유동 해석 중 — 수체 총 부피 {liquid_liters:.2} L (질량 보존), 최대 유속을 실시간 추적합니다."
             ),
             format!(
-                "Peak temperature {max_t:.1} °C ({part_en}) — safely within thermal & flow limits."
+                "Multiphase VOF free-surface tracking active — conserved liquid volume {liquid_liters:.2} L."
             ),
-        ),
-        SafetyVerdict::Caution => (
-            format!(
-                "최고 온도 {max_t:.1} °C ({part_ko}) — 주의 구간에 근접해 방열 여유 확보가 권장됩니다."
+        )
+    } else {
+        match verdict {
+            SafetyVerdict::Safe => (
+                format!(
+                    "최고 온도 {max_t:.1} °C ({part_ko}) — 허용 한도 이내에서 안정적으로 냉각·유동 중입니다."
+                ),
+                format!(
+                    "Peak temperature {max_t:.1} °C ({part_en}) — safely within thermal & flow limits."
+                ),
             ),
-            format!(
-                "Peak temperature {max_t:.1} °C ({part_en}) — approaching caution threshold; margin improvement advised."
+            SafetyVerdict::Caution => (
+                format!(
+                    "최고 온도 {max_t:.1} °C ({part_ko}) — 주의 구간에 근접해 방열·환기 여유 확보가 권장됩니다."
+                ),
+                format!(
+                    "Peak temperature {max_t:.1} °C ({part_en}) — approaching caution threshold; margin improvement advised."
+                ),
             ),
-        ),
-        SafetyVerdict::Critical => (
-            format!(
-                "최고 온도 {max_t:.1} °C ({part_ko}) — 허용 온도를 초과했거나 심각한 열 정체가 발생했습니다!"
+            SafetyVerdict::Critical => (
+                format!(
+                    "최고 온도 {max_t:.1} °C ({part_ko}) — 허용 한도를 초과했거나 심각한 열·공기 정체가 발생했습니다!"
+                ),
+                format!(
+                    "Peak temperature {max_t:.1} °C ({part_en}) — exceeds safe thermal or IAQ operating limit!"
+                ),
             ),
-            format!(
-                "Peak temperature {max_t:.1} °C ({part_en}) — exceeds safe operating temperature limit!"
-            ),
-        ),
+        }
     };
 
     let mut adv_ko = Vec::new();
@@ -1048,7 +1184,41 @@ fn build_plain_advice(
             "Junction-to-ambient thermal resistance Rθ = {rt:.3} K/W. Increasing airflow velocity by 1.5× typically reduces convective resistance by ~18–22%."
         ));
     }
-    if dead_zone_pct > 25.0 {
+    if project.domain.radiation_enabled && rad_watts.abs() > 0.05 {
+        adv_ko.push(format!(
+            "표면 복사 방열량 Q_rad = {rad_watts:.2} W (Stefan-Boltzmann). 흑색 아노다이징(ε = 0.85) 적용 시 자연대류 구간의 방열 성능이 크게 향상됩니다."
+        ));
+        adv_en.push(format!(
+            "Surface thermal radiation Q_rad = {rad_watts:.2} W (Stefan-Boltzmann). Black anodizing (ε = 0.85) markedly improves passive cooling."
+        ));
+    }
+    if fan_cfm > 0.1 {
+        adv_ko.push(format!(
+            "회전 축류팬 작동 풍량 Q = {fan_cfm:.1} CFM (P-Q 곡선 + 블레이드 스월 반영). 필터 손실이나 핀 간격이 변하면 작동 풍량이 자동 재계산됩니다."
+        ));
+        adv_en.push(format!(
+            "Rotating axial fan operating flow Q = {fan_cfm:.1} CFM (P-Q curve + helical swirl coupled to system impedance)."
+        ));
+    }
+    if project.domain.species_enabled {
+        let iaq_ko = if mean_species_ppm <= 1000.0 {
+            "ASHRAE 권장 기준(1000 ppm 이하) 양호"
+        } else {
+            "환기량 증대 필요 (1000 ppm 초과)"
+        };
+        let iaq_en = if mean_species_ppm <= 1000.0 {
+            "within ASHRAE 1000 ppm guideline"
+        } else {
+            "exceeds 1000 ppm guideline — increase fresh-air supply"
+        };
+        adv_ko.push(format!(
+            "실내 CO₂ 농도 평균 {mean_species_ppm:.0} ppm / 최고 {peak_species_ppm:.0} ppm — {iaq_ko}."
+        ));
+        adv_en.push(format!(
+            "Indoor CO₂ concentration mean {mean_species_ppm:.0} ppm / peak {peak_species_ppm:.0} ppm — {iaq_en}."
+        ));
+    }
+    if dead_zone_pct > 25.0 && !project.domain.multiphase_vof {
         adv_ko.push(format!(
             "유동 정체 구역(Dead-zone)이 전체 유체 체적의 {dead_zone_pct:.0}%를 차지합니다. 배기구 위치 조정이나 가이드 베인(Kreate에서 배플 모델링) 추가가 효과적입니다."
         ));
@@ -1084,9 +1254,9 @@ fn build_plain_advice(
 pub fn export_vtk(grid: &VoxelGrid, fields: &MacroFields) -> String {
     let [nx, ny, nz] = grid.dims;
     let total = nx * ny * nz;
-    let mut s = String::with_capacity(total * 48);
+    let mut s = String::with_capacity(total * 64);
     let _ = writeln!(s, "# vtk DataFile Version 3.0");
-    let _ = writeln!(s, "KFlow 3D CFD & Conjugate Heat Transfer");
+    let _ = writeln!(s, "KFlow 3D Multiphysics CFD & Conjugate Heat Transfer");
     let _ = writeln!(s, "ASCII");
     let _ = writeln!(s, "DATASET STRUCTURED_POINTS");
     let _ = writeln!(s, "DIMENSIONS {} {} {}", nx, ny, nz);
@@ -1112,6 +1282,18 @@ pub fn export_vtk(grid: &VoxelGrid, fields: &MacroFields) -> String {
         let _ = writeln!(s, "{p:.4}");
     }
 
+    let _ = writeln!(s, "SCALARS liquid_alpha float 1");
+    let _ = writeln!(s, "LOOKUP_TABLE default");
+    for &a in &fields.liquid_alpha {
+        let _ = writeln!(s, "{a:.4}");
+    }
+
+    let _ = writeln!(s, "SCALARS species_ppm float 1");
+    let _ = writeln!(s, "LOOKUP_TABLE default");
+    for &c in &fields.species_ppm {
+        let _ = writeln!(s, "{c:.2}");
+    }
+
     let _ = writeln!(s, "SCALARS cell_type int 1");
     let _ = writeln!(s, "LOOKUP_TABLE default");
     for &c in &grid.cell_type {
@@ -1133,7 +1315,9 @@ pub fn export_slice_csv(
     index: usize,
 ) -> String {
     let [nx, ny, nz] = grid.dims;
-    let mut csv = String::from("x_m,y_m,z_m,cell_type,ux_m_s,uy_m_s,uz_m_s,speed_m_s,pressure_Pa,temperature_C,air_age_s\n");
+    let mut csv = String::from(
+        "x_m,y_m,z_m,cell_type,ux_m_s,uy_m_s,uz_m_s,speed_m_s,pressure_Pa,temperature_C,air_age_s,liquid_alpha,species_ppm\n",
+    );
 
     let emit = |ix: usize, iy: usize, iz: usize, out: &mut String| {
         let idx = grid.idx(ix, iy, iz);
@@ -1142,7 +1326,7 @@ pub fn export_slice_csv(
         let sp = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
         let _ = writeln!(
             out,
-            "{:.5},{:.5},{:.5},{},{:.5},{:.5},{:.5},{:.5},{:.3},{:.3},{:.3}",
+            "{:.5},{:.5},{:.5},{},{:.5},{:.5},{:.5},{:.5},{:.3},{:.3},{:.3},{:.4},{:.2}",
             c[0],
             c[1],
             c[2],
@@ -1154,6 +1338,8 @@ pub fn export_slice_csv(
             fields.pressure_pa[idx],
             fields.temperature_c[idx],
             fields.air_age_s[idx],
+            fields.liquid_alpha[idx],
+            fields.species_ppm[idx],
         );
     };
 
@@ -1213,33 +1399,129 @@ pub fn export_markdown_report(project: &Project, sum: &SimulationSummary, lang: 
     let ko = lang.is_ko();
     let mut md = String::new();
     if ko {
-        let _ = writeln!(md, "# KFlow 열·유동 해석 보고서 — {}", project.name);
-        let _ = writeln!(md, "\n> **종합 판정**: **{}** — {}\n", sum.overall_verdict.label(true), sum.headline_ko);
+        let _ = writeln!(md, "# KFlow 다중물리 열·유동 해석 보고서 — {}", project.name);
+        let _ = writeln!(
+            md,
+            "\n> **종합 판정**: **{}** — {}\n",
+            sum.overall_verdict.label(true),
+            sum.headline_ko
+        );
         let _ = writeln!(md, "## 1. 해석 조건 요약");
         let _ = writeln!(md, "- **해석 분류**: {}", project.category.label(true));
-        let _ = writeln!(md, "- **작동 유체**: {} (주변 온도 {:.1} °C)", project.domain.fluid().name_ko, project.domain.ambient_temp_c);
-        let _ = writeln!(md, "- **격자 해상도**: `{} × {} × {}` (셀 간격 `{:.2} mm`), 가속 엔진: `{}` ({} 스텝)", sum.grid_dims[0], sum.grid_dims[1], sum.grid_dims[2], sum.cell_size_mm, sum.backend_name, sum.steps);
+        let _ = writeln!(
+            md,
+            "- **작동 유체**: {} (주변 온도 {:.1} °C)",
+            project.domain.fluid().name_ko,
+            project.domain.ambient_temp_c
+        );
+        let _ = writeln!(
+            md,
+            "- **활성 물리 모델**: 부력({}) · 표면 복사({}) · 다상 VOF({}) · CO₂ 확산({})",
+            if project.domain.buoyancy_enabled { "ON" } else { "OFF" },
+            if project.domain.radiation_enabled { "ON" } else { "OFF" },
+            if project.domain.multiphase_vof { "ON" } else { "OFF" },
+            if project.domain.species_enabled { "ON" } else { "OFF" },
+        );
+        let _ = writeln!(
+            md,
+            "- **격자 해상도**: `{} × {} × {}` (셀 간격 `{:.2} mm`), 가속 엔진: `{}` ({} 스텝)",
+            sum.grid_dims[0],
+            sum.grid_dims[1],
+            sum.grid_dims[2],
+            sum.cell_size_mm,
+            sum.backend_name,
+            sum.steps
+        );
         let _ = writeln!(md, "- **총 발열량**: `{:.2} W`\n", sum.total_heat_watts);
 
         let _ = writeln!(md, "## 2. 핵심 공학 지표");
         let _ = writeln!(md, "| 지표 | 값 | 비고 |");
         let _ = writeln!(md, "|---|---:|---|");
-        let _ = writeln!(md, "| 최고 온도 $T_{{\\max}}$ | {:.2} °C | {} |", sum.max_temp_c, sum.hottest_part_name.as_deref().unwrap_or("-"));
-        let _ = writeln!(md, "| 유체 평균 온도 $T_{{\\text{{fluid}}}}$ | {:.2} °C | 최저 {:.2} °C |", sum.mean_fluid_temp_c, sum.min_temp_c);
+        let _ = writeln!(
+            md,
+            "| 최고 온도 $T_{{\\max}}$ | {:.2} °C | {} |",
+            sum.max_temp_c,
+            sum.hottest_part_name.as_deref().unwrap_or("-")
+        );
+        let _ = writeln!(
+            md,
+            "| 유체 평균 온도 $T_{{\\text{{fluid}}}}$ | {:.2} °C | 최저 {:.2} °C |",
+            sum.mean_fluid_temp_c, sum.min_temp_c
+        );
         if let Some(rt) = sum.thermal_resistance_k_w {
-            let _ = writeln!(md, "| 시스템 열저항 $R_\\theta$ | {:.4} K/W | $(T_{{\\max}} - T_{{\\text{{amb}}}}) / Q$ |", rt);
+            let _ = writeln!(
+                md,
+                "| 시스템 열저항 $R_\\theta$ | {:.4} K/W | $(T_{{\\max}} - T_{{\\text{{amb}}}}) / Q$ |",
+                rt
+            );
         }
-        let _ = writeln!(md, "| 평균 Nusselt 수 $Nu$ | {:.2} | Pr = {:.2}, Re = {:.0}, Ra = {:.2e} |", sum.nusselt_number, sum.prandtl_number, sum.reynolds_number, sum.rayleigh_number);
-        let _ = writeln!(md, "| 최대 / 평균 유속 | {:.2} / {:.2} m/s | 정체 구역 비율 {:.1}% |", sum.max_velocity_m_s, sum.mean_velocity_m_s, sum.dead_zone_pct);
-        let _ = writeln!(md, "| 정압 강하 $\\Delta P$ | {:.2} Pa | 공력 $C_d = {:.3}, C_l = {:.3}$ |", sum.pressure_drop_pa, sum.drag_coeff_cd, sum.lift_coeff_cl);
-        let _ = writeln!(md, "| 환기 횟수 / 공기 연령 | {:.2} ACH / {:.1} s | 실내 공조 지표 |\n", sum.air_changes_per_hour, sum.mean_air_age_s);
+        if project.domain.radiation_enabled {
+            let _ = writeln!(
+                md,
+                "| 표면 복사 방열량 $Q_{{\\text{{rad}}}}$ | {:.2} W | Stefan-Boltzmann 복사 냉각 |",
+                sum.radiation_heat_watts
+            );
+        }
+        if sum.fan_flow_cfm > 0.05 {
+            let _ = writeln!(
+                md,
+                "| 축류팬 작동 풍량 $Q_{{\\text{{fan}}}}$ | {:.1} CFM | P-Q 곡선 + 회전 스월 |",
+                sum.fan_flow_cfm
+            );
+        }
+        if project.domain.multiphase_vof {
+            let _ = writeln!(
+                md,
+                "| VOF 액체 총 부피 | {:.3} L | 자유표면 다상 유동 |",
+                sum.liquid_volume_liters
+            );
+        }
+        if project.domain.species_enabled {
+            let _ = writeln!(
+                md,
+                "| CO₂ 농도 (평균 / 최고) | {:.0} / {:.0} ppm | 실내 공기질 (IAQ) |",
+                sum.mean_species_ppm, sum.peak_species_ppm
+            );
+        }
+        let _ = writeln!(
+            md,
+            "| 평균 Nusselt 수 $Nu$ | {:.2} | Pr = {:.2}, Re = {:.0}, Ra = {:.2e} |",
+            sum.nusselt_number, sum.prandtl_number, sum.reynolds_number, sum.rayleigh_number
+        );
+        let _ = writeln!(
+            md,
+            "| 최대 / 평균 유속 | {:.2} / {:.2} m/s | 정체 구역 비율 {:.1}% |",
+            sum.max_velocity_m_s, sum.mean_velocity_m_s, sum.dead_zone_pct
+        );
+        let _ = writeln!(
+            md,
+            "| 정압 강하 $\\Delta P$ | {:.2} Pa | 공력 $C_d = {:.3}, C_l = {:.3}$ |",
+            sum.pressure_drop_pa, sum.drag_coeff_cd, sum.lift_coeff_cl
+        );
+        let _ = writeln!(
+            md,
+            "| 환기 횟수 / 공기 연령 | {:.2} ACH / {:.1} s | 실내 공조 지표 |\n",
+            sum.air_changes_per_hour, sum.mean_air_age_s
+        );
 
         if !sum.part_summaries.is_empty() {
             let _ = writeln!(md, "## 3. 부품별 열 안전 판정");
-            let _ = writeln!(md, "| 부품명 | 발열량 (W) | 평균 온도 (°C) | 최고 온도 (°C) | 허용 한계 (°C) | 판정 |");
+            let _ = writeln!(
+                md,
+                "| 부품명 | 발열량 (W) | 평균 온도 (°C) | 최고 온도 (°C) | 허용 한계 (°C) | 판정 |"
+            );
             let _ = writeln!(md, "|---|---:|---:|---:|---:|---|");
             for p in &sum.part_summaries {
-                let _ = writeln!(md, "| {} | {:.1} | {:.1} | {:.1} | {:.0} | {} |", p.name, p.heat_watts, p.mean_temp_c, p.max_temp_c, p.max_limit_c, p.verdict.label(true));
+                let _ = writeln!(
+                    md,
+                    "| {} | {:.1} | {:.1} | {:.1} | {:.0} | {} |",
+                    p.name,
+                    p.heat_watts,
+                    p.mean_temp_c,
+                    p.max_temp_c,
+                    p.max_limit_c,
+                    p.verdict.label(true)
+                );
             }
             let _ = writeln!(md);
         }
@@ -1250,10 +1532,36 @@ pub fn export_markdown_report(project: &Project, sum: &SimulationSummary, lang: 
         }
         let _ = writeln!(md, "\n---\n*본 해석 결과는 초기 설계 검토를 돕는 수치 시뮬레이션 참고 자료이며, 실제 제작 및 안전 인증 여부는 자격을 갖춘 엔지니어가 최종 판단해야 합니다.*");
     } else {
-        let _ = writeln!(md, "# KFlow CFD & Thermal Analysis Report — {}", project.name);
-        let _ = writeln!(md, "\n> **Verdict**: **{}** — {}\n", sum.overall_verdict.label(false), sum.headline_en);
-        let _ = writeln!(md, "- **Grid**: `{} × {} × {}` (`{:.2} mm`), Backend: `{}` ({} steps)", sum.grid_dims[0], sum.grid_dims[1], sum.grid_dims[2], sum.cell_size_mm, sum.backend_name, sum.steps);
-        let _ = writeln!(md, "- **Peak Temp**: `{:.2} °C`, **Max Speed**: `{:.2} m/s`, **ΔP**: `{:.2} Pa`, **Nu**: `{:.2}`\n", sum.max_temp_c, sum.max_velocity_m_s, sum.pressure_drop_pa, sum.nusselt_number);
+        let _ = writeln!(
+            md,
+            "# KFlow Multiphysics CFD & Thermal Analysis Report — {}",
+            project.name
+        );
+        let _ = writeln!(
+            md,
+            "\n> **Verdict**: **{}** — {}\n",
+            sum.overall_verdict.label(false),
+            sum.headline_en
+        );
+        let _ = writeln!(
+            md,
+            "- **Grid**: `{} × {} × {}` (`{:.2} mm`), Backend: `{}` ({} steps)",
+            sum.grid_dims[0],
+            sum.grid_dims[1],
+            sum.grid_dims[2],
+            sum.cell_size_mm,
+            sum.backend_name,
+            sum.steps
+        );
+        let _ = writeln!(
+            md,
+            "- **Peak Temp**: `{:.2} °C`, **Q_rad**: `{:.2} W`, **Fan**: `{:.1} CFM`, **CO₂**: `{:.0} ppm`, **VOF Vol**: `{:.2} L`\n",
+            sum.max_temp_c,
+            sum.radiation_heat_watts,
+            sum.fan_flow_cfm,
+            sum.peak_species_ppm,
+            sum.liquid_volume_liters
+        );
         for tip in &sum.advice_en {
             let _ = writeln!(md, "- {tip}");
         }

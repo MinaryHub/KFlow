@@ -58,12 +58,19 @@ pub struct SolidMaterial {
     pub thermal_conductivity: f32,
     /// Specific heat c_p [J/(kg·K)]
     pub specific_heat: f32,
+    /// Surface thermal emissivity ε ∈ [0, 1] for Stefan-Boltzmann radiation
+    #[serde(default = "default_emissivity")]
+    pub emissivity: f32,
     /// Recommended continuous operating temperature limit [°C]
     pub warning_temp_c: f32,
     /// Critical maximum safe temperature [°C]
     pub max_temp_c: f32,
     /// Display RGB color `[0..1]` for 3D CAD rendering
     pub color_rgb: [f32; 3],
+}
+
+fn default_emissivity() -> f32 {
+    0.80
 }
 
 impl SolidMaterial {
@@ -177,9 +184,22 @@ pub fn builtin_solids() -> Vec<SolidMaterial> {
             density: 2700.0,
             thermal_conductivity: 167.0,
             specific_heat: 896.0,
+            emissivity: 0.25,
             warning_temp_c: 100.0,
             max_temp_c: 150.0,
             color_rgb: [0.76, 0.79, 0.84],
+        },
+        SolidMaterial {
+            id: "al_6061_anodized".into(),
+            name_ko: "흑색 아노다이징 알루미늄 (고방사 방열판, ε=0.85)".into(),
+            name_en: "Black Anodized Aluminum (High-Emissivity, ε=0.85)".into(),
+            density: 2700.0,
+            thermal_conductivity: 167.0,
+            specific_heat: 896.0,
+            emissivity: 0.85,
+            warning_temp_c: 100.0,
+            max_temp_c: 150.0,
+            color_rgb: [0.20, 0.23, 0.27],
         },
         SolidMaterial {
             id: "copper_c11000".into(),
@@ -188,6 +208,7 @@ pub fn builtin_solids() -> Vec<SolidMaterial> {
             density: 8940.0,
             thermal_conductivity: 391.0,
             specific_heat: 385.0,
+            emissivity: 0.12,
             warning_temp_c: 120.0,
             max_temp_c: 200.0,
             color_rgb: [0.84, 0.52, 0.34],
@@ -199,6 +220,7 @@ pub fn builtin_solids() -> Vec<SolidMaterial> {
             density: 2330.0,
             thermal_conductivity: 130.0,
             specific_heat: 700.0,
+            emissivity: 0.72,
             warning_temp_c: 75.0,
             max_temp_c: 95.0,
             color_rgb: [0.24, 0.28, 0.34],
@@ -210,6 +232,7 @@ pub fn builtin_solids() -> Vec<SolidMaterial> {
             density: 1850.0,
             thermal_conductivity: 0.85,
             specific_heat: 1100.0,
+            emissivity: 0.88,
             warning_temp_c: 85.0,
             max_temp_c: 105.0,
             color_rgb: [0.16, 0.44, 0.30],
@@ -221,6 +244,7 @@ pub fn builtin_solids() -> Vec<SolidMaterial> {
             density: 3260.0,
             thermal_conductivity: 170.0,
             specific_heat: 740.0,
+            emissivity: 0.90,
             warning_temp_c: 200.0,
             max_temp_c: 350.0,
             color_rgb: [0.88, 0.87, 0.83],
@@ -232,6 +256,7 @@ pub fn builtin_solids() -> Vec<SolidMaterial> {
             density: 8000.0,
             thermal_conductivity: 16.2,
             specific_heat: 500.0,
+            emissivity: 0.35,
             warning_temp_c: 250.0,
             max_temp_c: 400.0,
             color_rgb: [0.62, 0.65, 0.69],
@@ -243,6 +268,7 @@ pub fn builtin_solids() -> Vec<SolidMaterial> {
             density: 1050.0,
             thermal_conductivity: 0.22,
             specific_heat: 1400.0,
+            emissivity: 0.92,
             warning_temp_c: 65.0,
             max_temp_c: 80.0,
             color_rgb: [0.35, 0.38, 0.42],
@@ -254,6 +280,7 @@ pub fn builtin_solids() -> Vec<SolidMaterial> {
             density: 2100.0,
             thermal_conductivity: 1.35,
             specific_heat: 880.0,
+            emissivity: 0.91,
             warning_temp_c: 50.0,
             max_temp_c: 80.0,
             color_rgb: [0.72, 0.71, 0.68],
@@ -265,6 +292,7 @@ pub fn builtin_solids() -> Vec<SolidMaterial> {
             density: 985.0,
             thermal_conductivity: 0.55,
             specific_heat: 3500.0,
+            emissivity: 0.95,
             warning_temp_c: 38.0,
             max_temp_c: 45.0,
             color_rgb: [0.78, 0.58, 0.44],

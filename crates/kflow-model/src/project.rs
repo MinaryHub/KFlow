@@ -15,6 +15,7 @@ pub enum ScenarioCategory {
     IndoorHvac,
     ExternalWindTunnel,
     InternalPipe,
+    MultiphaseFreeSurface,
 }
 
 impl ScenarioCategory {
@@ -28,6 +29,8 @@ impl ScenarioCategory {
             (Self::ExternalWindTunnel, false) => "External Wind Tunnel",
             (Self::InternalPipe, true) => "내부 배관 · 열교환 채널",
             (Self::InternalPipe, false) => "Internal Pipe & Channel",
+            (Self::MultiphaseFreeSurface, true) => "다상 유동 · 자유표면 수류 (VOF)",
+            (Self::MultiphaseFreeSurface, false) => "Multiphase Free-Surface (VOF)",
         }
     }
 }
@@ -212,6 +215,22 @@ impl DomainBoundaries {
     }
 }
 
+fn default_rad_temp() -> f32 {
+    24.0
+}
+fn default_vof_density() -> f32 {
+    997.0
+}
+fn default_vof_sigma() -> f32 {
+    0.0728
+}
+fn default_species_ppm() -> f32 {
+    420.0
+}
+fn default_species_diff() -> f32 {
+    1.6e-5
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DomainConfig {
     /// Minimum corner `[x, y, z]` in world metres (Z is up, matching Kreate).
@@ -232,6 +251,30 @@ pub struct DomainConfig {
     pub smagorinsky_cs: f32,
     /// Turbulent Prandtl number `Pr_t` (typical 0.85).
     pub turbulent_prandtl: f32,
+    /// Enables Stefan-Boltzmann surface-to-ambient thermal radiation on solid-fluid interfaces.
+    #[serde(default)]
+    pub radiation_enabled: bool,
+    /// Far-field / enclosure radiation sink temperature `T_rad` [°C].
+    #[serde(default = "default_rad_temp")]
+    pub radiation_ambient_c: f32,
+    /// Enables 3D Volume-of-Fluid (VOF) two-phase free-surface liquid tracking (`α ∈ [0, 1]`).
+    #[serde(default)]
+    pub multiphase_vof: bool,
+    /// Heavy liquid phase density `ρ_liquid` [kg/m³] for VOF (default water 997 kg/m³).
+    #[serde(default = "default_vof_density")]
+    pub vof_liquid_density: f32,
+    /// Interfacial surface tension `σ` [N/m] for CSF capillary force (water–air 0.0728 N/m).
+    #[serde(default = "default_vof_sigma")]
+    pub vof_surface_tension: f32,
+    /// Enables 3D passive scalar species transport (CO₂ ppm / cleanroom smoke dispersion).
+    #[serde(default)]
+    pub species_enabled: bool,
+    /// Fresh-air / inlet background concentration [ppm] (outdoor CO₂ ~ 420 ppm).
+    #[serde(default = "default_species_ppm")]
+    pub species_ambient_ppm: f32,
+    /// Molecular diffusivity `D_m` [m²/s] (CO₂ in air ≈ 1.6e-5 m²/s).
+    #[serde(default = "default_species_diff")]
+    pub species_diffusivity: f32,
     pub backend_pref: SolverBackendPref,
     pub boundaries: DomainBoundaries,
 }
@@ -250,6 +293,14 @@ impl Default for DomainConfig {
             turbulence: TurbulenceModel::SmagorinskyLes,
             smagorinsky_cs: 0.14,
             turbulent_prandtl: 0.85,
+            radiation_enabled: false,
+            radiation_ambient_c: 24.0,
+            multiphase_vof: false,
+            vof_liquid_density: 997.0,
+            vof_surface_tension: 0.0728,
+            species_enabled: false,
+            species_ambient_ppm: 420.0,
+            species_diffusivity: 1.6e-5,
             backend_pref: SolverBackendPref::AutoGpu,
             boundaries: DomainBoundaries::default(),
         }
@@ -307,15 +358,32 @@ pub enum PartRole {
         material_id: String,
         thermal: PartThermalMode,
     },
-    /// Internal momentum & fresh-air supply (fan / HVAC diffuser).
+    /// Internal momentum & fresh-air supply (fixed-velocity HVAC diffuser / blower).
     SupplyFan {
         velocity: [f32; 3],
         supply_temp_c: f32,
+    },
+    /// Rotating Axial Fan / Impeller Actuator Disk with P-Q performance curve (`ΔP_max`, `Q_max`) and RPM swirl.
+    AxialFan {
+        /// Unit flow thrust axis `[ax, ay, az]`
+        axis: [f32; 3],
+        /// Shut-off static pressure `ΔP_max` [Pa] at Q = 0
+        max_pressure_pa: f32,
+        /// Free-delivery volumetric flow rate `Q_max` [m³/s] at ΔP = 0
+        max_flow_m3s: f32,
+        /// Impeller rotational speed [RPM] generating helical downstream swirl
+        rpm: f32,
+        /// Optional conditioned supply temperature [°C] (None = recirculating fan)
+        supply_temp_c: Option<f32>,
     },
     /// Internal pressure sink / return exhaust grille.
     ExhaustVent { gauge_pa: f32 },
     /// Porous medium (filter, perforated grill) with Darcy-Forchheimer loss coefficient `loss_coeff` [1/m].
     PorousFilter { loss_coeff: f32 },
+    /// Initial liquid volume (`α = 1.0`) for 3D VOF free-surface / dam-break / sloshing simulation.
+    LiquidRegion { initial_temp_c: f32 },
+    /// Volumetric gas/contaminant emitter (e.g. CO₂ exhalation or smoke source, `ppm·m³/s`).
+    SpeciesSource { emission_rate_ppm_m3s: f32 },
 }
 
 impl PartRole {
@@ -365,9 +433,20 @@ impl PartRole {
                 let speed =
                     (velocity[0].powi(2) + velocity[1].powi(2) + velocity[2].powi(2)).sqrt();
                 if ko {
-                    format!("급기 팬/디퓨저 ({speed:.2} m/s, {supply_temp_c:.1} °C)")
+                    format!("급기 디퓨저 ({speed:.2} m/s, {supply_temp_c:.1} °C)")
                 } else {
-                    format!("Supply Fan ({speed:.2} m/s, {supply_temp_c:.1} °C)")
+                    format!("Supply Diffuser ({speed:.2} m/s, {supply_temp_c:.1} °C)")
+                }
+            }
+            Self::AxialFan {
+                max_pressure_pa,
+                rpm,
+                ..
+            } => {
+                if ko {
+                    format!("회전 축류팬 ({rpm:.0} RPM · ΔPmax {max_pressure_pa:.0} Pa)")
+                } else {
+                    format!("Axial Fan ({rpm:.0} RPM · {max_pressure_pa:.0} Pa)")
                 }
             }
             Self::ExhaustVent { .. } => {
@@ -382,6 +461,22 @@ impl PartRole {
                     format!("다공성 필터/망 (K={loss_coeff:.1})")
                 } else {
                     format!("Porous Filter (K={loss_coeff:.1})")
+                }
+            }
+            Self::LiquidRegion { initial_temp_c } => {
+                if ko {
+                    format!("초기 액체 수조 영역 (VOF α=1, {initial_temp_c:.1} °C)")
+                } else {
+                    format!("VOF Liquid Volume (α=1, {initial_temp_c:.1} °C)")
+                }
+            }
+            Self::SpeciesSource {
+                emission_rate_ppm_m3s,
+            } => {
+                if ko {
+                    format!("CO₂/가스 발생원 ({emission_rate_ppm_m3s:.1} ppm·m³/s)")
+                } else {
+                    format!("Species Emitter ({emission_rate_ppm_m3s:.1} ppm·m³/s)")
                 }
             }
         }
@@ -533,8 +628,11 @@ impl ScenePart {
                 }
             }
             PartRole::SupplyFan { .. } => [0.18, 0.72, 0.82],
+            PartRole::AxialFan { .. } => [0.16, 0.62, 0.90],
             PartRole::ExhaustVent { .. } => [0.46, 0.76, 0.44],
             PartRole::PorousFilter { .. } => [0.68, 0.64, 0.46],
+            PartRole::LiquidRegion { .. } => [0.14, 0.56, 0.92],
+            PartRole::SpeciesSource { .. } => [0.88, 0.66, 0.20],
         }
     }
 }

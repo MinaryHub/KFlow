@@ -290,10 +290,34 @@ pub fn build_scene_geometry(
     // 1. CAD / Scene Parts
     for part in project.parts.iter().filter(|p| p.visible) {
         let selected = settings.selected_part_id == Some(part.id);
+
+        // When VOF is active, render `LiquidRegion` only as an initial-state outline; the live 3D water surface is rendered dynamically below.
+        if matches!(
+            part.role,
+            kflow_model::PartRole::LiquidRegion { .. } | kflow_model::PartRole::SpeciesSource { .. }
+        ) {
+            let (blo, bhi) = part.shape.bounds();
+            let col = if selected {
+                [0.98, 0.74, 0.18, 1.0]
+            } else if matches!(part.role, kflow_model::PartRole::LiquidRegion { .. }) {
+                [0.18, 0.62, 0.96, 0.45]
+            } else {
+                [0.54, 0.86, 0.36, 0.55]
+            };
+            push_box_wireframe(&mut line_verts, blo, bhi, col);
+            continue;
+        }
+
         let (pos_list, nrm_list, idx_list) = tessellate_part_shape(&part.shape);
         let translucent = settings.part_mode == PartShadeMode::TranslucentXray
             || !matches!(part.role, kflow_model::PartRole::Solid { .. });
-        let alpha = if translucent { 0.34 } else { 1.0 };
+        let alpha = if matches!(part.role, kflow_model::PartRole::AxialFan { .. }) {
+            0.48
+        } else if translucent {
+            0.34
+        } else {
+            1.0
+        };
 
         let target_v = if translucent {
             &mut alpha_verts
@@ -436,7 +460,18 @@ pub fn build_scene_geometry(
         );
     }
 
-    // 4. Optional 3D Iso-Surface (e.g. thermal plume / vortex core)
+    // 4. Live Dynamic 3D VOF Free-Surface Water Iso-Mesh (always visible when multiphase_vof is on)
+    if project.domain.multiphase_vof {
+        let water_mesh = extract_isosurface_mesh(
+            &fields.liquid_alpha,
+            grid,
+            0.5,
+            [0.12, 0.54, 0.94, 0.72],
+        );
+        append_colored_mesh(&mut alpha_verts, &mut alpha_indices, &water_mesh, 0);
+    }
+
+    // 5. Optional 3D Iso-Surface (e.g. thermal plume / vortex core / CO2 cloud)
     if settings.show_isosurface {
         let thresh = f_min + settings.iso_level_norm.clamp(0.05, 0.95) * f_span;
         let rgb = settings

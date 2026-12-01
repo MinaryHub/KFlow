@@ -7,7 +7,11 @@
 use kflow_model::{FaceBoundary, Project, TurbulenceModel};
 use rayon::prelude::*;
 
-use crate::voxel::{VoxelGrid, CELL_FLUID, CELL_INLET, CELL_OUTLET, CELL_POROUS, CELL_SOLID};
+use crate::voxel::{
+    VoxelGrid, CELL_FAN_DISK, CELL_FLUID, CELL_INLET, CELL_OUTLET, CELL_POROUS, CELL_SOLID,
+};
+
+pub const SIGMA_SB: f32 = 5.670_374e-8;
 
 pub const Q: usize = 19;
 
@@ -74,6 +78,14 @@ pub struct LatticeScaling {
     pub buoyancy_enabled: bool,
     /// Enable convective boundary-layer wall enhancement when `Re_dx > 2`.
     pub wall_bl_enhancement: bool,
+    pub radiation_enabled: bool,
+    pub radiation_ambient_k: f32,
+    pub multiphase_vof: bool,
+    pub vof_liquid_density: f32,
+    pub vof_surface_tension: f32,
+    pub species_enabled: bool,
+    pub species_ambient_ppm: f32,
+    pub species_diffusivity: f32,
 }
 
 impl LatticeScaling {
@@ -81,38 +93,46 @@ impl LatticeScaling {
         let fluid = project.domain.fluid();
         let dx = grid.dx;
 
-        // Estimate characteristic physical velocity from inlets/fans or natural-convection plume.
-        let mut u_max_inlet = 0.0f32;
+        // Estimate characteristic physical velocity from inlets, rotating axial fans, VOF wave speed, or buoyancy plume.
+        let mut u_max_forced = 0.0f32;
         for (i, &ct) in grid.cell_type.iter().enumerate() {
             if ct == CELL_INLET {
                 let v = grid.prescribed_vel[i];
                 let sp = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-                u_max_inlet = u_max_inlet.max(sp);
+                u_max_forced = u_max_forced.max(sp);
+            } else if ct == CELL_FAN_DISK {
+                u_max_forced = u_max_forced.max(grid.fan_pq[i][1] * 0.55);
             }
         }
 
         let size = project.domain.size();
         let char_len = size[0].max(size[1]).max(size[2]).max(1e-3);
-        let u_char = if u_max_inlet > 1e-3 {
-            u_max_inlet
+        let g_mag = (project.domain.gravity[0].powi(2)
+            + project.domain.gravity[1].powi(2)
+            + project.domain.gravity[2].powi(2))
+        .sqrt()
+        .max(0.1);
+
+        let u_char = if project.domain.multiphase_vof {
+            // Shallow-water gravity wave speed `sqrt(g * H)` keeps VOF dam-break cleanly in incompressible LBM regime.
+            let h_est = size[2].max(0.05);
+            (1.15 * (g_mag * h_est).sqrt()).max(u_max_forced).clamp(0.4, 8.0)
+        } else if u_max_forced > 1e-3 {
+            u_max_forced
         } else if project.domain.buoyancy_enabled {
-            let g_mag = (project.domain.gravity[0].powi(2)
-                + project.domain.gravity[1].powi(2)
-                + project.domain.gravity[2].powi(2))
-            .sqrt()
-            .max(0.1);
-            // Plume velocity estimate `0.5 * sqrt(g * beta * dT * H)` with dT ~ 25 K.
             (0.5 * (g_mag * fluid.thermal_expansion * 25.0 * char_len).sqrt()).clamp(0.08, 2.5)
         } else {
             1.0
         };
 
-        // Keep lattice Mach number safely incompressible (`u_lb_char = 0.065` => Ma = 0.11).
-        let target_u_lb = 0.065f32;
+        let target_u_lb = if project.domain.multiphase_vof {
+            0.135f32
+        } else {
+            0.065f32
+        };
         let vel_scale = (u_char / target_u_lb).max(fluid.kinematic_viscosity / (dx * 0.14));
         let dt = dx / vel_scale;
         let nu_lb = fluid.kinematic_viscosity * dt / (dx * dx);
-        // Baseline relaxation time clamped to `[0.508, 1.4]` — Regularized LBM + LES keeps `0.508` rock-solid!
         let tau0 = (0.5 + 3.0 * nu_lb).clamp(0.508, 1.45);
 
         let cs_les = match project.domain.turbulence {
@@ -138,6 +158,14 @@ impl LatticeScaling {
             gravity_phys: project.domain.gravity,
             buoyancy_enabled: project.domain.buoyancy_enabled,
             wall_bl_enhancement: true,
+            radiation_enabled: project.domain.radiation_enabled,
+            radiation_ambient_k: (project.domain.radiation_ambient_c + 273.15).clamp(50.0, 2500.0),
+            multiphase_vof: project.domain.multiphase_vof,
+            vof_liquid_density: project.domain.vof_liquid_density.max(10.0),
+            vof_surface_tension: project.domain.vof_surface_tension.max(0.0),
+            species_enabled: project.domain.species_enabled,
+            species_ambient_ppm: project.domain.species_ambient_ppm.max(0.0),
+            species_diffusivity: project.domain.species_diffusivity.max(1e-7),
         }
     }
 }
@@ -164,6 +192,10 @@ pub struct MacroFields {
     pub eddy_viscosity: Vec<f32>,
     /// Mean age of air `tau_age` [s]
     pub air_age_s: Vec<f32>,
+    /// VOF liquid volume fraction `α ∈ [0, 1]` (1 = water/liquid, 0 = air)
+    pub liquid_alpha: Vec<f32>,
+    /// Passive scalar species concentration [ppm] (e.g. CO₂ / smoke)
+    pub species_ppm: Vec<f32>,
     /// Integrated aerodynamic force `[Fx, Fy, Fz]` [N] on interior solid parts
     pub aero_force_n: [f32; 3],
 }
@@ -192,7 +224,7 @@ impl CpuSolver {
         let mut temperature_c = vec![t_amb; total];
 
         for i in 0..total {
-            if grid.fixed_temp_mask[i] != 0 {
+            if grid.fixed_temp_mask[i] != 0 || grid.initial_alpha[i] > 0.5 {
                 temperature_c[i] = grid.prescribed_temp_c[i];
             }
             let u_phys = if grid.cell_type[i] == CELL_INLET {
@@ -222,6 +254,9 @@ impl CpuSolver {
             matches!(b.max_z, FaceBoundary::FreeSlipSymmetry),
         ];
 
+        let liquid_alpha = grid.initial_alpha.clone();
+        let species_ppm = vec![scaling.species_ambient_ppm; total];
+
         Self {
             f_next: f_curr.clone(),
             f_curr,
@@ -236,6 +271,8 @@ impl CpuSolver {
                 temperature_c,
                 eddy_viscosity: vec![0.0; total],
                 air_age_s: vec![0.0; total],
+                liquid_alpha,
+                species_ppm,
                 aero_force_n: [0.0; 3],
             },
             grid,
@@ -249,16 +286,21 @@ impl CpuSolver {
         self.scaling.wall_bl_enhancement = enabled;
     }
 
-    /// Advances `n_steps` of coupled D3Q19 fluid LBM + CHT energy + air-age, returning
-    /// `(velocity_l2_residual, thermal_max_delta_c)`.
+    /// Advances `n_steps` of coupled D3Q19 fluid LBM + Rotating Fan + VOF + CHT/Radiation + Species + Air-Age.
     pub fn step_n(&mut self, n_steps: usize, thermal_substeps: usize) -> (f32, f32) {
         let mut vel_res = 0.0f32;
         let mut th_res = 0.0f32;
         let t_iters = thermal_substeps.max(2);
         for _ in 0..n_steps.max(1) {
             vel_res = self.step_fluid_once();
+            if self.scaling.multiphase_vof {
+                step_vof_field(&self.grid, &self.scaling, &mut self.fields, 2);
+            }
             for _ in 0..t_iters {
                 th_res = self.step_thermal_once(0.85);
+            }
+            if self.scaling.species_enabled {
+                step_species_field(&self.grid, &self.scaling, &mut self.fields, 2);
             }
             self.step_air_age_once(0.80);
             self.step_count += 1;
@@ -281,6 +323,7 @@ impl CpuSolver {
         let f_curr = &self.f_curr;
         let grid = &self.grid;
         let temp_c = &self.fields.temperature_c;
+        let alpha_field = &self.fields.liquid_alpha;
         let sym = self.sym_faces;
 
         // Pull-streaming + Regularized Collision + Guo Forcing + Momentum Exchange in parallel!
@@ -373,7 +416,8 @@ impl CpuSolver {
                         let nz_i = iz as i32 + CZ[k];
                         if nx_i >= 0 && nx_i < nx as i32 && ny_i >= 0 && ny_i < ny as i32 && nz_i >= 0 && nz_i < nz as i32 {
                             let nb = (nz_i as usize * ny + ny_i as usize) * nx + nx_i as usize;
-                            if grid.cell_type[nb] == CELL_FLUID {
+                            let nb_ct = grid.cell_type[nb];
+                            if nb_ct == CELL_FLUID || nb_ct == CELL_POROUS || nb_ct == CELL_FAN_DISK {
                                 let rho_nb: f32 = f_curr[nb].iter().sum();
                                 rho = rho_nb.clamp(0.85, 1.15);
                                 break;
@@ -398,7 +442,8 @@ impl CpuSolver {
                         let nz_i = iz as i32 + CZ[k];
                         if nx_i >= 0 && nx_i < nx as i32 && ny_i >= 0 && ny_i < ny as i32 && nz_i >= 0 && nz_i < nz as i32 {
                             let nb = (nz_i as usize * ny + ny_i as usize) * nx + nx_i as usize;
-                            if grid.cell_type[nb] == CELL_FLUID {
+                            let nb_ct = grid.cell_type[nb];
+                            if nb_ct == CELL_FLUID || nb_ct == CELL_POROUS || nb_ct == CELL_FAN_DISK {
                                 u_nb = [
                                     (old_vel[nb][0] * inv_vs).clamp(-0.18, 0.18),
                                     (old_vel[nb][1] * inv_vs).clamp(-0.18, 0.18),
@@ -421,7 +466,7 @@ impl CpuSolver {
                     return (0.0, 0.0, f_aero);
                 }
 
-                // 3. Macroscopic moments + Boussinesq buoyancy & porous resistance force
+                // 3. Macroscopic moments + Boussinesq buoyancy, Axial Fan P-Q/Swirl, VOF Gravity/CSF & Porous Drag
                 let mut rho = 0.0f32;
                 let mut mx = 0.0f32;
                 let mut my = 0.0f32;
@@ -434,6 +479,7 @@ impl CpuSolver {
                     mz += fk * CZ[k] as f32;
                 }
                 rho = rho.clamp(0.75, 1.25);
+                let inv_rho = 1.0 / rho;
 
                 // Boussinesq acceleration `a = -beta * (T - T_amb) * g`
                 let mut fx = 0.0f32;
@@ -447,7 +493,108 @@ impl CpuSolver {
                     fz += factor * sc.gravity_phys[2];
                 }
 
-                let inv_rho = 1.0 / rho;
+                // Rotating Axial Fan / Impeller Actuator Disk (Quadratic P-Q curve + helical swirl)
+                if ct == CELL_FAN_DISK {
+                    let ax = grid.prescribed_vel[idx];
+                    let [a_max, u_max] = grid.fan_pq[idx];
+                    let v_sw = grid.fan_swirl_vel[idx];
+                    let u_pre = [
+                        mx * inv_rho * sc.vel_scale,
+                        my * inv_rho * sc.vel_scale,
+                        mz * inv_rho * sc.vel_scale,
+                    ];
+                    let u_ax = u_pre[0] * ax[0] + u_pre[1] * ax[1] + u_pre[2] * ax[2];
+                    let ratio = u_ax / u_max.max(0.1);
+                    let pq_factor = (1.0 - ratio * ratio.abs()).clamp(-0.5, 1.0);
+                    let a_ax = a_max * pq_factor;
+
+                    let u_tx = u_pre[0] - ax[0] * u_ax;
+                    let u_ty = u_pre[1] - ax[1] * u_ax;
+                    let u_tz = u_pre[2] - ax[2] * u_ax;
+                    let inv_tau_sw = 1.0 / (4.0 * sc.dt).max(1e-5);
+
+                    let a_fan_x = ax[0] * a_ax + (v_sw[0] - u_tx) * inv_tau_sw;
+                    let a_fan_y = ax[1] * a_ax + (v_sw[1] - u_ty) * inv_tau_sw;
+                    let a_fan_z = ax[2] * a_ax + (v_sw[2] - u_tz) * inv_tau_sw;
+
+                    let mut dfx = rho * a_fan_x * accel_to_lb;
+                    let mut dfy = rho * a_fan_y * accel_to_lb;
+                    let mut dfz = rho * a_fan_z * accel_to_lb;
+                    let df_mag = (dfx * dfx + dfy * dfy + dfz * dfz).sqrt();
+                    if df_mag > 0.045 {
+                        let s = 0.045 / df_mag;
+                        dfx *= s;
+                        dfy *= s;
+                        dfz *= s;
+                    }
+                    fx += dfx;
+                    fy += dfy;
+                    fz += dfz;
+                }
+
+                // Multiphase Free-Surface VOF Hydrostatic Gravity (Atwood-compensated) + Brackbill CSF Surface Tension
+                if sc.multiphase_vof {
+                    let a = alpha_field[idx].clamp(0.0, 1.0);
+                    if a > 0.005 {
+                        let mut g_fx = 1.85 * rho * a * sc.gravity_phys[0] * accel_to_lb;
+                        let mut g_fy = 1.85 * rho * a * sc.gravity_phys[1] * accel_to_lb;
+                        let mut g_fz = 1.85 * rho * a * sc.gravity_phys[2] * accel_to_lb;
+                        let g_mag = (g_fx * g_fx + g_fy * g_fy + g_fz * g_fz).sqrt();
+                        if g_mag > 0.035 {
+                            let s = 0.035 / g_mag;
+                            g_fx *= s;
+                            g_fy *= s;
+                            g_fz *= s;
+                        }
+                        fx += g_fx;
+                        fy += g_fy;
+                        fz += g_fz;
+                    }
+                    if sc.vof_surface_tension > 0.0
+                        && a > 0.02
+                        && a < 0.98
+                        && ix > 0
+                        && ix + 1 < nx
+                        && iy > 0
+                        && iy + 1 < ny
+                        && iz > 0
+                        && iz + 1 < nz
+                    {
+                        let inv_2dx = 0.5 / sc.dx;
+                        let gx_a = (alpha_field[idx + 1] - alpha_field[idx - 1]) * inv_2dx;
+                        let gy_a = (alpha_field[idx + nx] - alpha_field[idx - nx]) * inv_2dx;
+                        let gz_a = (alpha_field[idx + slice] - alpha_field[idx - slice]) * inv_2dx;
+                        // Discrete Laplacian proxy for smooth interface curvature `kappa ≈ -div(grad(alpha)/|grad(alpha)|)`
+                        let g_norm = (gx_a * gx_a + gy_a * gy_a + gz_a * gz_a).sqrt();
+                        if g_norm > 1e-4 {
+                            let lap_a = (alpha_field[idx + 1]
+                                + alpha_field[idx - 1]
+                                + alpha_field[idx + nx]
+                                + alpha_field[idx - nx]
+                                + alpha_field[idx + slice]
+                                + alpha_field[idx - slice]
+                                - 6.0 * a)
+                                / (sc.dx * sc.dx);
+                            let kappa = (-lap_a / g_norm).clamp(-2.0 / sc.dx, 2.0 / sc.dx);
+                            let rho_mix = sc.rho_phys + a * (sc.vof_liquid_density - sc.rho_phys);
+                            let pref = rho * (sc.vof_surface_tension / rho_mix.max(1.0)) * kappa * accel_to_lb;
+                            let mut cfx = pref * gx_a;
+                            let mut cfy = pref * gy_a;
+                            let mut cfz = pref * gz_a;
+                            let c_mag = (cfx * cfx + cfy * cfy + cfz * cfz).sqrt();
+                            if c_mag > 0.008 {
+                                let s = 0.008 / c_mag;
+                                cfx *= s;
+                                cfy *= s;
+                                cfz *= s;
+                            }
+                            fx += cfx;
+                            fy += cfy;
+                            fz += cfz;
+                        }
+                    }
+                }
+
                 let mut ux = (mx + 0.5 * fx) * inv_rho;
                 let mut uy = (my + 0.5 * fy) * inv_rho;
                 let mut uz = (mz + 0.5 * fz) * inv_rho;
@@ -578,6 +725,8 @@ impl CpuSolver {
         let pr_cbrt = self.scaling.prandtl.cbrt();
         let inv_nu = 1.0 / self.scaling.nu_phys.max(1e-12);
         let bl_enhance = self.scaling.wall_bl_enhancement;
+        let rad_enabled = self.scaling.radiation_enabled;
+        let t_rad_k = self.scaling.radiation_ambient_k;
         // Over-relaxation for 2-color Red-Black Gauss-Seidel accelerates elliptic CHT diffusion ~8x.
         let omega = (relax * 1.65).clamp(0.5, 1.55);
 
@@ -707,6 +856,22 @@ impl CpuSolver {
                         sum_a_nb += a_nb;
                         sum_a_t += a_nb * t_curr[nb];
                         net_f += f_face;
+
+                        // Surface-to-ambient Stefan-Boltzmann thermal radiation (Newton-tangent linearized)
+                        if rad_enabled && ct == CELL_SOLID && ct_nb != CELL_SOLID {
+                            let eps = grid.emissivity[idx];
+                            if eps > 0.0 {
+                                let t_s_k = (t_curr[idx] + 273.15).clamp(150.0, 2500.0);
+                                let t_s2 = t_s_k * t_s_k;
+                                let t_r2 = t_rad_k * t_rad_k;
+                                let h_rad = 4.0 * eps * SIGMA_SB * t_s2 * t_s_k;
+                                let q0 = eps * SIGMA_SB * (t_s2 * t_s2 - t_r2 * t_r2);
+                                let t_eff_c = t_curr[idx] - q0 / h_rad.max(1e-12);
+                                let a_rad = h_rad * area;
+                                sum_a_nb += a_rad;
+                                sum_a_t += a_rad * t_eff_c;
+                            }
+                        }
                     }
 
                     let source_w = grid.heat_source_w_m3[idx] * vol;
@@ -823,3 +988,252 @@ impl CpuSolver {
         std::mem::swap(&mut self.fields.air_age_s, &mut self.age_next);
     }
 }
+
+/// Conservative MULES-style flux-limited 3D Volume-of-Fluid (VOF) advection with
+/// algebraic interface compression. Guarantees strict boundedness `α ∈ [0, 1]` and
+/// exact liquid volume conservation across closed solid tank walls.
+pub fn step_vof_field(
+    grid: &VoxelGrid,
+    scaling: &LatticeScaling,
+    fields: &mut MacroFields,
+    substeps: usize,
+) {
+    let [nx, ny, nz] = grid.dims;
+    let total = nx * ny * nz;
+    if total == 0 || fields.liquid_alpha.len() != total {
+        return;
+    }
+    let slice = nx * ny;
+    let steps = substeps.max(1);
+    let dt_sub = scaling.dt / (steps as f32);
+    let dt_over_dx = dt_sub / scaling.dx.max(1e-6);
+
+    let mut out_sum = vec![0.0f32; total];
+    let mut in_sum = vec![0.0f32; total];
+    let mut lam_out = vec![1.0f32; total];
+    let mut lam_in = vec![1.0f32; total];
+
+    let face_transfer = |a: usize, b: usize, axis: usize, alpha: &[f32]| -> (usize, usize, f32) {
+        let u_n = 0.5 * (fields.velocity[a][axis] + fields.velocity[b][axis]);
+        let co = (u_n * dt_over_dx).clamp(-0.45, 0.45);
+        let (donor, acceptor, c_abs) = if co >= 0.0 {
+            (a, b, co)
+        } else {
+            (b, a, -co)
+        };
+        let a_d = alpha[donor];
+        let a_a = alpha[acceptor];
+        // Algebraic interface compression sharpens the free surface without oscillations
+        let a_f = (a_d + 0.60 * a_d * (1.0 - a_d) * (a_a - a_d)).clamp(0.0, 1.0);
+        (donor, acceptor, c_abs * a_f)
+    };
+
+    for _ in 0..steps {
+        out_sum.fill(0.0);
+        in_sum.fill(0.0);
+
+        // Pass 1: Accumulate raw outgoing & incoming face fluxes on all interior fluid-fluid faces
+        for iz in 0..nz {
+            let z_off = iz * slice;
+            for iy in 0..ny {
+                let yz_off = z_off + iy * nx;
+                for ix in 0..nx {
+                    let a = yz_off + ix;
+                    if grid.cell_type[a] == CELL_SOLID {
+                        continue;
+                    }
+                    if ix + 1 < nx {
+                        let b = a + 1;
+                        if grid.cell_type[b] != CELL_SOLID {
+                            let (d, ac, df) = face_transfer(a, b, 0, &fields.liquid_alpha);
+                            out_sum[d] += df;
+                            in_sum[ac] += df;
+                        }
+                    }
+                    if iy + 1 < ny {
+                        let b = a + nx;
+                        if grid.cell_type[b] != CELL_SOLID {
+                            let (d, ac, df) = face_transfer(a, b, 1, &fields.liquid_alpha);
+                            out_sum[d] += df;
+                            in_sum[ac] += df;
+                        }
+                    }
+                    if iz + 1 < nz {
+                        let b = a + slice;
+                        if grid.cell_type[b] != CELL_SOLID {
+                            let (d, ac, df) = face_transfer(a, b, 2, &fields.liquid_alpha);
+                            out_sum[d] += df;
+                            in_sum[ac] += df;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Pass 2: Compute MULES flux limiters guaranteeing `0 <= alpha_new <= 1`
+        for i in 0..total {
+            let a = fields.liquid_alpha[i].clamp(0.0, 1.0);
+            lam_out[i] = if out_sum[i] > 1e-12 {
+                (a / out_sum[i]).min(1.0)
+            } else {
+                1.0
+            };
+            lam_in[i] = if in_sum[i] > 1e-12 {
+                ((1.0 - a) / in_sum[i]).min(1.0)
+            } else {
+                1.0
+            };
+        }
+
+        // Pass 3: Apply symmetrically limited conservative face fluxes
+        let mut next = fields.liquid_alpha.clone();
+        for iz in 0..nz {
+            let z_off = iz * slice;
+            for iy in 0..ny {
+                let yz_off = z_off + iy * nx;
+                for ix in 0..nx {
+                    let a = yz_off + ix;
+                    if grid.cell_type[a] == CELL_SOLID {
+                        next[a] = 0.0;
+                        continue;
+                    }
+                    if ix + 1 < nx {
+                        let b = a + 1;
+                        if grid.cell_type[b] != CELL_SOLID {
+                            let (d, ac, df) = face_transfer(a, b, 0, &fields.liquid_alpha);
+                            let fl = df * lam_out[d].min(lam_in[ac]);
+                            next[d] -= fl;
+                            next[ac] += fl;
+                        }
+                    }
+                    if iy + 1 < ny {
+                        let b = a + nx;
+                        if grid.cell_type[b] != CELL_SOLID {
+                            let (d, ac, df) = face_transfer(a, b, 1, &fields.liquid_alpha);
+                            let fl = df * lam_out[d].min(lam_in[ac]);
+                            next[d] -= fl;
+                            next[ac] += fl;
+                        }
+                    }
+                    if iz + 1 < nz {
+                        let b = a + slice;
+                        if grid.cell_type[b] != CELL_SOLID {
+                            let (d, ac, df) = face_transfer(a, b, 2, &fields.liquid_alpha);
+                            let fl = df * lam_out[d].min(lam_in[ac]);
+                            next[d] -= fl;
+                            next[ac] += fl;
+                        }
+                    }
+                }
+            }
+        }
+
+        for a in &mut next {
+            *a = a.clamp(0.0, 1.0);
+        }
+        fields.liquid_alpha = next;
+    }
+}
+
+/// Patankar Power-Law Finite-Volume 3D passive scalar species / CO₂ advection-diffusion solver
+/// with turbulent Schmidt number `Sc_t = 0.7`, fresh-air Dirichlet inlets, and volumetric sources.
+pub fn step_species_field(
+    grid: &VoxelGrid,
+    scaling: &LatticeScaling,
+    fields: &mut MacroFields,
+    sweeps: usize,
+) {
+    let [nx, ny, nz] = grid.dims;
+    let total = nx * ny * nz;
+    if total == 0 || fields.species_ppm.len() != total {
+        return;
+    }
+    let slice = nx * ny;
+    let dx = scaling.dx;
+    let area = dx * dx;
+    let vol = dx * dx * dx;
+    let d0 = scaling.species_diffusivity;
+    let c_amb = scaling.species_ambient_ppm;
+    let relax = 0.85f32;
+    let mut next = fields.species_ppm.clone();
+
+    for _ in 0..sweeps.max(1) {
+        let vel = &fields.velocity;
+        let nut = &fields.eddy_viscosity;
+        let c_curr = &fields.species_ppm;
+
+        next.par_iter_mut().enumerate().for_each(|(idx, c_out)| {
+            let ct = grid.cell_type[idx];
+            if ct == CELL_SOLID || ct == CELL_INLET {
+                *c_out = c_amb;
+                return;
+            }
+            let iz = idx / slice;
+            let rem = idx - iz * slice;
+            let iy = rem / nx;
+            let ix = rem - iy * nx;
+
+            let d_eff_p = d0 + nut[idx] / 0.7;
+            let neighbors: [(i32, i32, i32, usize, f32); 6] = [
+                (-1, 0, 0, 0, -1.0),
+                (1, 0, 0, 0, 1.0),
+                (0, -1, 0, 1, -1.0),
+                (0, 1, 0, 1, 1.0),
+                (0, 0, -1, 2, -1.0),
+                (0, 0, 1, 2, 1.0),
+            ];
+
+            let mut sum_a = 0.0f32;
+            let mut sum_ac = 0.0f32;
+            let mut net_f = 0.0f32;
+
+            for (ox, oy, oz, axis, sign) in neighbors {
+                let (nx_i, ny_i, nz_i) = (ix as i32 + ox, iy as i32 + oy, iz as i32 + oz);
+                if nx_i < 0
+                    || nx_i >= nx as i32
+                    || ny_i < 0
+                    || ny_i >= ny as i32
+                    || nz_i < 0
+                    || nz_i >= nz as i32
+                {
+                    continue;
+                }
+                let nb = (nz_i as usize * ny + ny_i as usize) * nx + nx_i as usize;
+                if grid.cell_type[nb] == CELL_SOLID {
+                    continue;
+                }
+                let d_eff_nb = d0 + nut[nb] / 0.7;
+                let d_face = 0.5 * (d_eff_p + d_eff_nb) * area / dx;
+                let u_f = 0.5 * (vel[idx][axis] + vel[nb][axis]) * sign;
+                let f_face = u_f * area;
+                let pe = if d_face > 1e-15 {
+                    (f_face / d_face).abs()
+                } else {
+                    1e6
+                };
+                let w = if pe < 10.0 {
+                    (1.0 - 0.1 * pe).powi(5)
+                } else {
+                    0.0
+                };
+                let a_nb = d_face * w + (-f_face).max(0.0);
+                sum_a += a_nb;
+                sum_ac += a_nb * c_curr[nb];
+                net_f += f_face;
+            }
+
+            let source = grid.species_source_ppm_s[idx] * vol;
+            let a_p = sum_a + net_f.max(0.0);
+            if a_p > 1e-15 {
+                let c_target =
+                    ((sum_ac + net_f.max(0.0) * c_curr[idx] + source) / a_p).clamp(0.0, 50_000.0);
+                *c_out = ((1.0 - relax) * c_curr[idx] + relax * c_target).clamp(0.0, 50_000.0);
+            } else {
+                *c_out = c_curr[idx];
+            }
+        });
+
+        std::mem::swap(&mut fields.species_ppm, &mut next);
+    }
+}
+

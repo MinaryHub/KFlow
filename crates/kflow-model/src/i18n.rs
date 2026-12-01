@@ -75,6 +75,38 @@ pub fn help_topic(key: &str, lang: Language) -> HelpTopic {
                 "Ratio of convective to pure conductive heat transfer across the fluid (Nu = h·L / k_f). Higher Nu means stronger convective cooling."
             },
         },
+        "radiation" => HelpTopic {
+            title: if ko { "표면 복사 열전달 (Stefan-Boltzmann)" } else { "Surface Thermal Radiation" },
+            body: if ko {
+                "고온 부품 표면에서 적외선 복사로 주변에 방출되는 열(q = ε·σ·(T⁴ - T_rad⁴))을 Newton 접선 선형화로 안정적으로 계산합니다. 팬이 없는 자연대류 함체에서는 전체 방열의 20~40%를 복사가 담당하며, 흑색 아노다이징(ε=0.85) 효과가 즉시 반영됩니다."
+            } else {
+                "Computes infrared surface radiation q = ε·σ·(T⁴ - T_rad⁴) via unconditionally stable Newton-tangent linearization. Critical for fanless electronics and black-anodized heatsinks."
+            },
+        },
+        "axial_fan" => HelpTopic {
+            title: if ko { "회전 축류팬 (P-Q 곡선 + 선회 스월)" } else { "Rotating Axial Fan (P-Q + Swirl)" },
+            body: if ko {
+                "단순 고정 유속과 달리, 시스템 배압(방열핀·필터 저항)에 따라 팬의 실제 유량이 P-Q 곡선(ΔP = ΔP_max·(1 - (Q/Q_max)²)) 위에서 자동 결정되며 RPM에 비례한 3D 나선형 스월(Swirl)을 주입합니다."
+            } else {
+                "Actuator-disk fan model whose flow rate responds dynamically to downstream back-pressure along its P-Q curve while injecting helical RPM swirl."
+            },
+        },
+        "vof" => HelpTopic {
+            title: if ko { "자유표면 다상 유동 (VOF + 표면장력)" } else { "Free-Surface Multiphase (VOF)" },
+            body: if ko {
+                "물과 공기처럼 섞이지 않는 2개 유체의 경계면(액체 체적률 α ∈ [0, 1])을 추적합니다. 중력에 의한 댐 붕괴, 수조 슬로싱, 장애물 충격파와 CSF 표면장력을 3D로 시뮬레이션합니다."
+            } else {
+                "Volume-of-Fluid (VOF) interface tracking (α ∈ [0, 1]) for gravity-driven dam breaks, tank sloshing, open channels, and CSF capillary surface tension."
+            },
+        },
+        "species" => HelpTopic {
+            title: if ko { "가스·오염물질 확산 (CO₂ / 클린룸)" } else { "Species & CO₂ Dispersion" },
+            body: if ko {
+                "유동장 내 CO₂(ppm)나 연기·미세입자의 이류·난류 확산을 계산합니다. 실내 공조에서 800 ppm 이하(쾌적), 1200 ppm 초과(환기 부족)를 정량 판정합니다."
+            } else {
+                "Solves 3D advection-diffusion of CO₂ (ppm) or airborne contaminants with turbulent Schmidt number Sc_t = 0.7 for IAQ and cleanroom verification."
+            },
+        },
         _ => HelpTopic {
             title: if ko { "도움말" } else { "Help" },
             body: if ko {

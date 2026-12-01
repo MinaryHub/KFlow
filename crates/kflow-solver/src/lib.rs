@@ -10,7 +10,7 @@ use std::sync::Arc;
 use kflow_model::{Project, SolverBackendPref};
 use serde::{Deserialize, Serialize};
 
-pub use lbm_cpu::{CpuSolver, LatticeScaling, MacroFields};
+pub use lbm_cpu::{CpuSolver, LatticeScaling, MacroFields, SIGMA_SB};
 pub use lbm_gpu::GpuSolver;
 pub use post::{
     compute_scalar_field, export_colored_mesh_obj, export_markdown_report, export_slice_csv,
@@ -18,7 +18,9 @@ pub use post::{
     summarize_simulation, trace_streamlines, ColormapKind, ColoredMesh, FieldKind,
     PartThermalSummary, PointProbe, SafetyVerdict, SimulationSummary, StreamlinePoint,
 };
-pub use voxel::{VoxelGrid, CELL_FLUID, CELL_INLET, CELL_OUTLET, CELL_POROUS, CELL_SOLID};
+pub use voxel::{
+    VoxelGrid, CELL_FAN_DISK, CELL_FLUID, CELL_INLET, CELL_OUTLET, CELL_POROUS, CELL_SOLID,
+};
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct ResidualPoint {

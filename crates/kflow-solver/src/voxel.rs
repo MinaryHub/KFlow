@@ -15,28 +15,39 @@ pub const CELL_SOLID: u8 = 1;
 pub const CELL_INLET: u8 = 2;
 pub const CELL_OUTLET: u8 = 3;
 pub const CELL_POROUS: u8 = 4;
+pub const CELL_FAN_DISK: u8 = 5;
 
 #[derive(Clone, Debug)]
 pub struct VoxelGrid {
     pub dims: [usize; 3],
     pub origin: [f32; 3],
     pub dx: f32,
-    /// Cell classification (`CELL_FLUID`, `CELL_SOLID`, `CELL_INLET`, `CELL_OUTLET`, `CELL_POROUS`).
+    /// Cell classification (`CELL_FLUID`, `CELL_SOLID`, `CELL_INLET`, `CELL_OUTLET`, `CELL_POROUS`, `CELL_FAN_DISK`).
     pub cell_type: Vec<u8>,
     /// Index into `Project::parts` (`u16::MAX` if domain/background fluid or boundary).
     pub part_index: Vec<u16>,
     /// Solid or fluid base thermal conductivity `k` [W/(m·K)].
     pub conductivity: Vec<f32>,
+    /// Surface thermal emissivity `ε ∈ [0, 1]` on solid cells for Stefan-Boltzmann radiation.
+    pub emissivity: Vec<f32>,
     /// Volumetric heat source `q'''` [W/m³].
     pub heat_source_w_m3: Vec<f32>,
     /// Fixed temperature flag (`1` if Dirichlet fixed temperature, `0` if free).
     pub fixed_temp_mask: Vec<u8>,
     /// Prescribed temperature [°C] where `fixed_temp_mask == 1` or at inlets.
     pub prescribed_temp_c: Vec<f32>,
-    /// Prescribed velocity `[ux, uy, uz]` [m/s] for `CELL_INLET` / internal fans.
+    /// Prescribed velocity `[ux, uy, uz]` [m/s] for `CELL_INLET`, or unit thrust axis for `CELL_FAN_DISK`.
     pub prescribed_vel: Vec<[f32; 3]>,
-    /// Porous resistance `K` [1/m] for `CELL_POROUS`.
+    /// Porous resistance `K` [1/m] for `CELL_POROUS`, or `[a_max, u_max]` for `CELL_FAN_DISK`.
     pub porous_loss: Vec<f32>,
+    /// Per-cell axial fan P-Q parameters `[a_max_m_s2, u_max_m_s]` for `CELL_FAN_DISK`.
+    pub fan_pq: Vec<[f32; 2]>,
+    /// Per-cell tangential swirl target velocity `[vx, vy, vz]` [m/s] for `CELL_FAN_DISK`.
+    pub fan_swirl_vel: Vec<[f32; 3]>,
+    /// Initial VOF liquid volume fraction `α ∈ [0, 1]` (`1.0` inside `LiquidRegion`).
+    pub initial_alpha: Vec<f32>,
+    /// Volumetric species / CO₂ source `[ppm / s]` inside `SpeciesSource` zones.
+    pub species_source_ppm_s: Vec<f32>,
 }
 
 impl VoxelGrid {
@@ -68,18 +79,22 @@ impl VoxelGrid {
             cell_type: vec![CELL_FLUID; total],
             part_index: vec![u16::MAX; total],
             conductivity: vec![fluid.thermal_conductivity; total],
+            emissivity: vec![0.0; total],
             heat_source_w_m3: vec![0.0; total],
             fixed_temp_mask: vec![0; total],
             prescribed_temp_c: vec![t_amb; total],
             prescribed_vel: vec![[0.0; 3]; total],
             porous_loss: vec![0.0; total],
+            fan_pq: vec![[0.0; 2]; total],
+            fan_swirl_vel: vec![[0.0; 3]; total],
+            initial_alpha: vec![0.0; total],
+            species_source_ppm_s: vec![0.0; total],
         };
 
         // 1. Apply outer domain boundary conditions on the 6 faces.
         apply_domain_boundaries(&mut grid, &project.domain);
 
-        // 2. Voxelize each visible scene part in order (later parts override earlier ones,
-        // allowing e.g. a silicon die or fan embedded on/inside a board or wall).
+        // 2. Voxelize each visible scene part in order.
         for (p_idx, part) in project.parts.iter().enumerate() {
             if !part.visible {
                 continue;
@@ -90,6 +105,17 @@ impl VoxelGrid {
                 continue;
             }
             let total_part_vol = (voxel_count as f32) * dx * dx * dx;
+            let (blo, bhi) = part.shape.bounds();
+            let part_center = Vec3::new(
+                0.5 * (blo[0] + bhi[0]),
+                0.5 * (blo[1] + bhi[1]),
+                0.5 * (blo[2] + bhi[2]),
+            );
+            let part_span = Vec3::new(
+                (bhi[0] - blo[0]).max(dx),
+                (bhi[1] - blo[1]).max(dx),
+                (bhi[2] - blo[2]).max(dx),
+            );
 
             for (i, &inside) in mask.iter().enumerate() {
                 if !inside {
@@ -113,14 +139,15 @@ impl VoxelGrid {
                                 grid.prescribed_vel[i] = [0.0; 3];
                                 grid.porous_loss[i] = 0.0;
                                 grid.conductivity[i] = 1e-6;
+                                grid.emissivity[i] = 0.0;
                                 grid.heat_source_w_m3[i] = 0.0;
                                 grid.fixed_temp_mask[i] = 0;
                             }
                             PartThermalMode::Conduction => {
                                 if existing_is_heat || existing_is_fixed {
-                                    // Keep heat source / Dirichlet temperature intact on shared boundary voxel
                                     grid.conductivity[i] =
                                         grid.conductivity[i].max(mat.thermal_conductivity);
+                                    grid.emissivity[i] = grid.emissivity[i].max(mat.emissivity);
                                     continue;
                                 }
                                 grid.part_index[i] = p_idx.min(u16::MAX as usize - 1) as u16;
@@ -128,6 +155,7 @@ impl VoxelGrid {
                                 grid.prescribed_vel[i] = [0.0; 3];
                                 grid.porous_loss[i] = 0.0;
                                 grid.conductivity[i] = mat.thermal_conductivity;
+                                grid.emissivity[i] = mat.emissivity;
                                 grid.heat_source_w_m3[i] = 0.0;
                                 grid.fixed_temp_mask[i] = 0;
                             }
@@ -137,6 +165,7 @@ impl VoxelGrid {
                                 grid.prescribed_vel[i] = [0.0; 3];
                                 grid.porous_loss[i] = 0.0;
                                 grid.conductivity[i] = mat.thermal_conductivity;
+                                grid.emissivity[i] = mat.emissivity;
                                 grid.heat_source_w_m3[i] += watts / total_part_vol.max(1e-12);
                                 grid.fixed_temp_mask[i] = 0;
                             }
@@ -146,6 +175,7 @@ impl VoxelGrid {
                                 grid.prescribed_vel[i] = [0.0; 3];
                                 grid.porous_loss[i] = 0.0;
                                 grid.conductivity[i] = mat.thermal_conductivity;
+                                grid.emissivity[i] = mat.emissivity;
                                 grid.heat_source_w_m3[i] = 0.0;
                                 grid.fixed_temp_mask[i] = 1;
                                 grid.prescribed_temp_c[i] = *temperature_c;
@@ -164,6 +194,53 @@ impl VoxelGrid {
                         grid.prescribed_temp_c[i] = *supply_temp_c;
                         grid.prescribed_vel[i] = *velocity;
                     }
+                    PartRole::AxialFan {
+                        axis,
+                        max_pressure_pa,
+                        max_flow_m3s,
+                        rpm,
+                        supply_temp_c,
+                    } => {
+                        let iz = i / (nx * ny);
+                        let rem = i - iz * (nx * ny);
+                        let iy = rem / nx;
+                        let ix = rem - iy * nx;
+                        let cell_pos = Vec3::from_array(grid.cell_center(ix, iy, iz));
+
+                        let ax_unit = Vec3::from_array(*axis).normalize_or(Vec3::X);
+                        let disk_len = match &part.shape {
+                            PartShape::Cylinder {
+                                center_a, center_b, ..
+                            } => (Vec3::from_array(*center_b) - Vec3::from_array(*center_a))
+                                .dot(ax_unit)
+                                .abs()
+                                .max(dx),
+                            _ => (part_span.x * ax_unit.x.abs()
+                                + part_span.y * ax_unit.y.abs()
+                                + part_span.z * ax_unit.z.abs())
+                            .max(dx),
+                        };
+                        let disk_area = (total_part_vol / disk_len).max(dx * dx);
+                        let u_max = (max_flow_m3s / disk_area).clamp(0.2, 60.0);
+                        let a_max = (max_pressure_pa / (fluid.density * disk_len)).max(0.0);
+
+                        // Tangential swirl velocity from blade rotation `omega × r_perp` (slip factor 0.26)
+                        let omega_rad_s = rpm * std::f32::consts::TAU / 60.0;
+                        let rel = cell_pos - part_center;
+                        let r_perp = rel - ax_unit * rel.dot(ax_unit);
+                        let swirl = (ax_unit * omega_rad_s).cross(r_perp) * 0.26;
+
+                        grid.part_index[i] = p_idx.min(u16::MAX as usize - 1) as u16;
+                        grid.cell_type[i] = CELL_FAN_DISK;
+                        grid.conductivity[i] = fluid.thermal_conductivity;
+                        grid.prescribed_vel[i] = ax_unit.to_array();
+                        grid.fan_pq[i] = [a_max, u_max];
+                        grid.fan_swirl_vel[i] = swirl.to_array();
+                        if let Some(tc) = supply_temp_c {
+                            grid.fixed_temp_mask[i] = 1;
+                            grid.prescribed_temp_c[i] = *tc;
+                        }
+                    }
                     PartRole::ExhaustVent { .. } => {
                         grid.part_index[i] = p_idx.min(u16::MAX as usize - 1) as u16;
                         grid.cell_type[i] = CELL_OUTLET;
@@ -177,6 +254,20 @@ impl VoxelGrid {
                         grid.cell_type[i] = CELL_POROUS;
                         grid.conductivity[i] = fluid.thermal_conductivity;
                         grid.porous_loss[i] = *loss_coeff;
+                    }
+                    PartRole::LiquidRegion { initial_temp_c } => {
+                        if grid.cell_type[i] != CELL_SOLID {
+                            grid.initial_alpha[i] = 1.0;
+                            grid.prescribed_temp_c[i] = *initial_temp_c;
+                        }
+                    }
+                    PartRole::SpeciesSource {
+                        emission_rate_ppm_m3s,
+                    } => {
+                        if grid.cell_type[i] != CELL_SOLID {
+                            grid.species_source_ppm_s[i] +=
+                                emission_rate_ppm_m3s / total_part_vol.max(1e-12);
+                        }
                     }
                 }
             }

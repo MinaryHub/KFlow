@@ -25,21 +25,28 @@ struct Params {
     gx: f32,
     gy: f32,
     gz: f32,
-    flags: u32, // bit 0: buoyancy, bit 1: wall_bl_enhancement, bits 8..15: relax_pct
+    flags: u32, // bit 0: buoyancy, bit 1: wall_bl, bit 2: radiation, bit 3: multiphase_vof
+
+    rad_ambient_k: f32,
+    vof_liquid_density: f32,
+    vof_surface_tension: f32,
+    _pad0: f32,
 }
 
 @group(0) @binding(0) var<uniform> params: Params;
 @group(0) @binding(1) var<storage, read> cell_info: array<u32>; // low 8: cell_type, bit 8: fixed_temp
-@group(0) @binding(2) var<storage, read> cell_props: array<vec4<f32>>; // x: cond, y: q_w_m3, z: presc_temp, w: porous
-@group(0) @binding(3) var<storage, read> presc_vel: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> cell_props: array<vec4<f32>>; // x: cond, y: q_w_m3, z: presc_temp, w: porous_loss or fan u_max
+@group(0) @binding(3) var<storage, read> presc_vel: array<vec4<f32>>; // xyz: inlet vel or fan axis, w: emissivity (solid) or fan a_max (fan)
 @group(0) @binding(4) var<storage, read> f_src: array<f32>;
 @group(0) @binding(5) var<storage, read_write> f_dst: array<f32>;
 @group(0) @binding(6) var<storage, read_write> macro_vel_p: array<vec4<f32>>; // xyz: vel [m/s], w: p [Pa]
 @group(0) @binding(7) var<storage, read> temp_src: array<f32>;
 @group(0) @binding(8) var<storage, read_write> temp_dst: array<f32>;
 @group(0) @binding(9) var<storage, read_write> nut_buf: array<f32>;
+@group(0) @binding(10) var<storage, read> fan_swirl_alpha: array<vec4<f32>>; // xyz: fan swirl [m/s], w: VOF liquid alpha
 
 const Q: u32 = 19u;
+const SIGMA_SB: f32 = 5.670374e-8;
 
 fn dir_c(k: u32) -> vec3<i32> {
     switch k {
@@ -190,7 +197,8 @@ fn lbm_step(@builtin(global_invocation_id) gid: vec3<u32>) {
             let nzi = i32(gid.z) + c.z;
             if nxi >= 0 && nxi < i32(params.nx) && nyi >= 0 && nyi < i32(params.ny) && nzi >= 0 && nzi < i32(params.nz) {
                 let nb = cell_idx(u32(nxi), u32(nyi), u32(nzi));
-                if (cell_info[nb] & 0xffu) == 0u {
+                let nb_ct = cell_info[nb] & 0xffu;
+                if nb_ct == 0u || nb_ct == 4u || nb_ct == 5u {
                     var sum_r = 0.0;
                     for (var q: u32 = 0u; q < Q; q = q + 1u) {
                         sum_r = sum_r + f_src[nb * Q + q];
@@ -218,7 +226,8 @@ fn lbm_step(@builtin(global_invocation_id) gid: vec3<u32>) {
             let nzi = i32(gid.z) + c.z;
             if nxi >= 0 && nxi < i32(params.nx) && nyi >= 0 && nyi < i32(params.ny) && nzi >= 0 && nzi < i32(params.nz) {
                 let nb = cell_idx(u32(nxi), u32(nyi), u32(nzi));
-                if (cell_info[nb] & 0xffu) == 0u {
+                let nb_ct = cell_info[nb] & 0xffu;
+                if nb_ct == 0u || nb_ct == 4u || nb_ct == 5u {
                     u_nb = clamp(macro_vel_p[nb].xyz * inv_vs, vec3<f32>(-0.18), vec3<f32>(0.18));
                     break;
                 }
@@ -241,15 +250,83 @@ fn lbm_step(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     rho = clamp(rho, 0.75, 1.25);
 
+    let inv_rho = 1.0 / rho;
+    let accel_to_lb = (params.dt * params.dt) / params.dx;
+
     var force = vec3<f32>(0.0);
     if (params.flags & 1u) != 0u {
-        let accel_to_lb = (params.dt * params.dt) / params.dx;
         let dt_temp = clamp(temp_src[idx] - params.ambient_temp_c, -200.0, 400.0);
         let factor = -rho * params.beta * dt_temp * accel_to_lb;
-        force = factor * vec3<f32>(params.gx, params.gy, params.gz);
+        force = force + factor * vec3<f32>(params.gx, params.gy, params.gz);
     }
 
-    let inv_rho = 1.0 / rho;
+    // CELL_FAN_DISK == 5: Quadratic P-Q axial thrust + rotating blade helical swirl
+    if ct == 5u {
+        let pv = presc_vel[idx];
+        let ax = pv.xyz;
+        let a_max = pv.w;
+        let u_max = max(cell_props[idx].w, 0.1);
+        let v_sw = fan_swirl_alpha[idx].xyz;
+        let u_pre = (mom * inv_rho) * params.vel_scale;
+        let u_ax = dot(u_pre, ax);
+        let ratio = u_ax / u_max;
+        let pq_factor = clamp(1.0 - ratio * abs(ratio), -0.5, 1.0);
+        let a_ax = a_max * pq_factor;
+        let u_tang = u_pre - ax * u_ax;
+        let inv_tau_sw = 1.0 / max(4.0 * params.dt, 1e-5);
+        let a_fan = ax * a_ax + (v_sw - u_tang) * inv_tau_sw;
+        var df = rho * a_fan * accel_to_lb;
+        let df_len = length(df);
+        if df_len > 0.045 {
+            df = df * (0.045 / df_len);
+        }
+        force = force + df;
+    }
+
+    // Multiphase VOF hydrostatic gravity (Atwood-compensated for single-density LBM) + Brackbill CSF
+    if (params.flags & 8u) != 0u {
+        let a_val = clamp(fan_swirl_alpha[idx].w, 0.0, 1.0);
+        if a_val > 0.005 {
+            var gf = 1.85 * rho * a_val * vec3<f32>(params.gx, params.gy, params.gz) * accel_to_lb;
+            let g_len = length(gf);
+            if g_len > 0.035 {
+                gf = gf * (0.035 / g_len);
+            }
+            force = force + gf;
+        }
+        if params.vof_surface_tension > 0.0
+            && a_val > 0.02
+            && a_val < 0.98
+            && gid.x > 0u
+            && gid.x + 1u < params.nx
+            && gid.y > 0u
+            && gid.y + 1u < params.ny
+            && gid.z > 0u
+            && gid.z + 1u < params.nz
+        {
+            let a_xp = fan_swirl_alpha[cell_idx(gid.x + 1u, gid.y, gid.z)].w;
+            let a_xm = fan_swirl_alpha[cell_idx(gid.x - 1u, gid.y, gid.z)].w;
+            let a_yp = fan_swirl_alpha[cell_idx(gid.x, gid.y + 1u, gid.z)].w;
+            let a_ym = fan_swirl_alpha[cell_idx(gid.x, gid.y - 1u, gid.z)].w;
+            let a_zp = fan_swirl_alpha[cell_idx(gid.x, gid.y, gid.z + 1u)].w;
+            let a_zm = fan_swirl_alpha[cell_idx(gid.x, gid.y, gid.z - 1u)].w;
+            let inv_2dx = 0.5 / params.dx;
+            let grad_a = vec3<f32>(a_xp - a_xm, a_yp - a_ym, a_zp - a_zm) * inv_2dx;
+            let g_norm = length(grad_a);
+            if g_norm > 1e-4 {
+                let lap_a = (a_xp + a_xm + a_yp + a_ym + a_zp + a_zm - 6.0 * a_val) / (params.dx * params.dx);
+                let kappa = clamp(-lap_a / g_norm, -2.0 / params.dx, 2.0 / params.dx);
+                let rho_mix = max(params.rho_phys + a_val * (params.vof_liquid_density - params.rho_phys), 1.0);
+                var cf = rho * (params.vof_surface_tension / rho_mix) * kappa * accel_to_lb * grad_a;
+                let c_len = length(cf);
+                if c_len > 0.008 {
+                    cf = cf * (0.008 / c_len);
+                }
+                force = force + cf;
+            }
+        }
+    }
+
     var u = (mom + 0.5 * force) * inv_rho;
     if ct == 4u {
         let damp = 1.0 / (1.0 + 0.5 * cell_props[idx].w * params.dx);
@@ -337,6 +414,10 @@ fn thermal_cell(gid: vec3<u32>, color: u32) {
     let pr_cbrt = pow(params.prandtl, 1.0 / 3.0);
     let inv_nu = 1.0 / max(params.nu_phys, 1e-12);
     let bl_enhance = (params.flags & 2u) != 0u;
+    let rad_enabled = (params.flags & 4u) != 0u;
+    let t_rad_k = params.rad_ambient_k;
+    let eps_solid = presc_vel[idx].w;
+    let t_old = temp_src[idx];
 
     var k_p = props.x;
     if ct != 1u {
@@ -417,11 +498,22 @@ fn thermal_cell(gid: vec3<u32>, color: u32) {
         sum_a_nb = sum_a_nb + a_nb;
         sum_a_t = sum_a_t + a_nb * temp_src[nb];
         net_f = net_f + f_face;
+
+        if rad_enabled && ct == 1u && ct_nb != 1u && eps_solid > 0.0 {
+            let t_s_k = clamp(t_old + 273.15, 150.0, 2500.0);
+            let t_s2 = t_s_k * t_s_k;
+            let t_r2 = t_rad_k * t_rad_k;
+            let h_rad = 4.0 * eps_solid * SIGMA_SB * t_s2 * t_s_k;
+            let q0 = eps_solid * SIGMA_SB * (t_s2 * t_s2 - t_r2 * t_r2);
+            let t_eff_c = t_old - q0 / max(h_rad, 1e-12);
+            let a_rad = h_rad * area;
+            sum_a_nb = sum_a_nb + a_rad;
+            sum_a_t = sum_a_t + a_rad * t_eff_c;
+        }
     }
 
     let source_w = props.y * vol;
     let a_p = sum_a_nb + max(net_f, 0.0);
-    let t_old = temp_src[idx];
     if a_p > 1e-15 {
         let t_target = clamp((sum_a_t + max(net_f, 0.0) * t_old + source_w) / a_p, -100.0, 1200.0);
         let cell_omega = select(0.85, 1.4025, ct == 1u);
