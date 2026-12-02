@@ -1,7 +1,8 @@
 //! Native cross-platform winit + wgpu + egui application loop for Windows, macOS, Linux, and Android.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::Instant;
 
 use kflow_kreate::{
@@ -15,8 +16,11 @@ use kflow_render::{
     ViewportRenderer, ViewportSettings,
 };
 use kflow_solver::{
-    export_colored_mesh_obj, export_markdown_report, export_slice_csv, export_sweep_csv,
-    export_vtk, probe_at_point, run_parametric_sweep, SimulationEngine, SimulationSummary,
+    export_colored_mesh_obj, export_grid_study_csv, export_markdown_report,
+    export_probe_history_csv, export_slice_csv, export_sweep_csv, export_vtk,
+    load_checkpoint_file, probe_at_point, run_grid_independence_study,
+    run_parametric_sweep_with_progress, save_checkpoint_file, GridStudyRow, SimulationEngine,
+    SimulationSummary, SweepRow,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -30,6 +34,20 @@ use crate::ui::{draw_shell, UiAction, UiState};
 #[derive(Debug)]
 pub enum UserWake {
     BridgeRequest,
+    WorkerUpdate,
+}
+
+enum WorkerMessage {
+    SweepProgress(usize, usize),
+    SweepDone {
+        rows: Vec<SweepRow>,
+        cancelled: bool,
+    },
+    GridProgress(usize, usize),
+    GridDone {
+        rows: Vec<GridStudyRow>,
+        cancelled: bool,
+    },
 }
 
 struct ViewportTarget {
@@ -108,7 +126,7 @@ struct GfxState {
 }
 
 pub struct KFlowApp {
-    _proxy: EventLoopProxy<UserWake>,
+    proxy: EventLoopProxy<UserWake>,
     egui_ctx: egui::Context,
     palette: Palette,
     gfx: Option<GfxState>,
@@ -126,6 +144,8 @@ pub struct KFlowApp {
     bridge: Option<BridgeServer>,
     kreate_session: Option<KreateSessionLink>,
     initial_file: Option<PathBuf>,
+    worker_rx: Option<mpsc::Receiver<WorkerMessage>>,
+    worker_cancel: Arc<AtomicBool>,
 }
 
 impl KFlowApp {
@@ -153,7 +173,7 @@ impl KFlowApp {
         };
 
         Self {
-            _proxy: proxy,
+            proxy,
             egui_ctx,
             palette,
             gfx: None,
@@ -171,6 +191,8 @@ impl KFlowApp {
             bridge,
             kreate_session: None,
             initial_file,
+            worker_rx: None,
+            worker_cancel: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -202,14 +224,27 @@ impl KFlowApp {
             .map(str::to_ascii_lowercase)
             .unwrap_or_default();
         if ext == "kflow" || ext == "json" {
-            match Project::load_file(path) {
-                Ok(proj) => {
+            match load_checkpoint_file(path) {
+                Ok((proj, ckpt)) => {
                     self.push_undo_snapshot(prev);
                     self.project = proj;
                     self.camera
                         .fit_bounds(self.project.domain.min, self.project.domain.max);
                     self.rebuild_solver();
-                    self.ui_state.status_banner = format!("프로젝트 열기 완료: {}", path.display());
+                    if let Some(c) = ckpt {
+                        let step = c.step_count;
+                        self.engine.restore_checkpoint(c);
+                        self.summary = self.engine.summary(&self.project);
+                        self.geom_dirty = true;
+                        self.ui_state.running = false;
+                        self.ui_state.status_banner = format!(
+                            "💾 체크포인트 복원 완료 (Step {step}): {}",
+                            path.display()
+                        );
+                    } else {
+                        self.ui_state.status_banner =
+                            format!("프로젝트 열기 완료: {}", path.display());
+                    }
                 }
                 Err(e) => self.ui_state.status_banner = format!("열기 실패: {e}"),
             }
@@ -304,9 +339,13 @@ impl KFlowApp {
                         .map(|h| PathBuf::from(h).join("Documents/simulation.kflow"));
 
                     if let Some(p) = path_opt {
-                        match self.project.save_file(&p) {
+                        match save_checkpoint_file(&p, &self.project, &self.engine) {
                             Ok(()) => {
-                                self.ui_state.status_banner = format!("저장 완료: {}", p.display())
+                                self.ui_state.status_banner = format!(
+                                    "💾 체크포인트 저장 완료 (Step {}): {}",
+                                    self.engine.step_count(),
+                                    p.display()
+                                );
                             }
                             Err(e) => self.ui_state.status_banner = format!("저장 실패: {e}"),
                         }
@@ -483,6 +522,7 @@ impl KFlowApp {
                 }
                 UiAction::StepOnce(n) => {
                     self.engine.step_n(n, self.ui_state.thermal_substeps);
+                    self.engine.record_probes(&self.project);
                     self.summary = self.engine.summary(&self.project);
                     if let Some(ap) = self.view.active_probe {
                         self.ui_state.last_click_probe =
@@ -544,6 +584,7 @@ impl KFlowApp {
                         }
                         let name = format!("TC-{}", self.project.next_probe_id);
                         self.project.add_probe(&name, pt);
+                        self.engine.record_probes(&self.project);
                         self.summary = self.engine.summary(&self.project);
                         self.geom_dirty = true;
                         self.ui_state.status_banner = format!("📍 센서 고정됨: {name}");
@@ -557,6 +598,7 @@ impl KFlowApp {
                     let c = self.project.domain.center();
                     let name = format!("TC-{}", self.project.next_probe_id);
                     self.project.add_probe(&name, c);
+                    self.engine.record_probes(&self.project);
                     self.summary = self.engine.summary(&self.project);
                     self.geom_dirty = true;
                     self.ui_state.status_banner = format!("📍 중심 센서 추가됨: {name}");
@@ -571,6 +613,9 @@ impl KFlowApp {
                     self.geom_dirty = true;
                 }
                 UiAction::RunParametricSweep => {
+                    if self.worker_rx.is_some() {
+                        continue;
+                    }
                     let values: Vec<f32> = self
                         .ui_state
                         .sweep_values_str
@@ -581,19 +626,68 @@ impl KFlowApp {
                         self.ui_state.status_banner =
                             "스윕 값 형식 오류 (예: 1.0, 2.5, 4.5)".into();
                     } else {
-                        let rows = run_parametric_sweep(
-                            &self.project,
-                            self.ui_state.sweep_param,
-                            &values,
-                            self.ui_state.sweep_steps,
-                            true,
-                        );
+                        let base = self.project.clone();
+                        let param = self.ui_state.sweep_param;
+                        let steps = self.ui_state.sweep_steps;
+                        let total = values.len();
+                        let (tx, rx) = mpsc::channel();
+                        self.worker_cancel.store(false, Ordering::Relaxed);
+                        let cancel = self.worker_cancel.clone();
+                        let proxy = self.proxy.clone();
+                        self.worker_rx = Some(rx);
+                        self.ui_state.worker_busy = Some("sweep");
+                        self.ui_state.worker_progress = Some((0, total));
                         self.ui_state.status_banner = format!(
-                            "⚡ 파라메트릭 스윕 완료 ({}개 설계점)",
-                            rows.len()
+                            "⚡ 파라메트릭 스윕 백그라운드 실행 중… (0/{total})"
                         );
-                        self.ui_state.sweep_results = rows;
+                        std::thread::spawn(move || {
+                            let rows = run_parametric_sweep_with_progress(
+                                &base,
+                                param,
+                                &values,
+                                steps,
+                                true,
+                                &cancel,
+                                |done, tot| {
+                                    let _ = tx.send(WorkerMessage::SweepProgress(done, tot));
+                                    let _ = proxy.send_event(UserWake::WorkerUpdate);
+                                },
+                            );
+                            let cancelled = cancel.load(Ordering::Relaxed);
+                            let _ = tx.send(WorkerMessage::SweepDone { rows, cancelled });
+                            let _ = proxy.send_event(UserWake::WorkerUpdate);
+                        });
                     }
+                }
+                UiAction::RunGridStudy => {
+                    if self.worker_rx.is_some() {
+                        continue;
+                    }
+                    let base = self.project.clone();
+                    let steps = self.ui_state.grid_steps;
+                    let (tx, rx) = mpsc::channel();
+                    self.worker_cancel.store(false, Ordering::Relaxed);
+                    let cancel = self.worker_cancel.clone();
+                    let proxy = self.proxy.clone();
+                    self.worker_rx = Some(rx);
+                    self.ui_state.worker_busy = Some("grid");
+                    self.ui_state.worker_progress = Some((0, 3));
+                    self.ui_state.status_banner =
+                        "🔬 격자 독립성 검증(Fast→Standard→Fine) 백그라운드 실행 중…".into();
+                    std::thread::spawn(move || {
+                        let rows =
+                            run_grid_independence_study(&base, steps, &cancel, |done, tot| {
+                                let _ = tx.send(WorkerMessage::GridProgress(done, tot));
+                                let _ = proxy.send_event(UserWake::WorkerUpdate);
+                            });
+                        let cancelled = cancel.load(Ordering::Relaxed);
+                        let _ = tx.send(WorkerMessage::GridDone { rows, cancelled });
+                        let _ = proxy.send_event(UserWake::WorkerUpdate);
+                    });
+                }
+                UiAction::CancelWorker => {
+                    self.worker_cancel.store(true, Ordering::Relaxed);
+                    self.ui_state.status_banner = "⏹ 백그라운드 작업 취소 요청 중…".into();
                 }
                 UiAction::ExportSweepCsv => {
                     if !self.ui_state.sweep_results.is_empty() {
@@ -601,28 +695,110 @@ impl KFlowApp {
                             self.ui_state.sweep_param,
                             &self.ui_state.sweep_results,
                         );
-                        #[cfg(not(target_os = "android"))]
-                        let path_opt = rfd::FileDialog::new()
-                            .set_file_name("kflow_sweep.csv")
-                            .add_filter("CSV", &["csv"])
-                            .save_file();
-                        #[cfg(target_os = "android")]
-                        let path_opt = std::env::var_os("HOME")
-                            .map(|h| PathBuf::from(h).join("Documents/kflow_sweep.csv"));
-                        if let Some(p) = path_opt {
-                            match std::fs::write(&p, csv) {
-                                Ok(()) => {
-                                    self.ui_state.status_banner =
-                                        format!("스윕 CSV 저장 완료: {}", p.display());
-                                }
-                                Err(e) => {
-                                    self.ui_state.status_banner = format!("저장 실패: {e}");
-                                }
-                            }
-                        }
+                        self.save_csv_dialog("kflow_sweep.csv", &csv, "스윕 CSV");
+                    }
+                }
+                UiAction::ExportGridStudyCsv => {
+                    if !self.ui_state.grid_results.is_empty() {
+                        let csv = export_grid_study_csv(&self.ui_state.grid_results);
+                        self.save_csv_dialog("kflow_grid_study.csv", &csv, "격자 검증 CSV");
+                    }
+                }
+                UiAction::ExportProbeHistoryCsv => {
+                    if !self.engine.probe_history.is_empty() {
+                        let csv =
+                            export_probe_history_csv(&self.project, &self.engine.probe_history);
+                        self.save_csv_dialog("kflow_probe_history.csv", &csv, "센서 시계열 CSV");
+                    }
+                }
+                UiAction::FixMmToMeters => {
+                    if !pushed_undo_this_frame {
+                        self.push_undo_snapshot(pre_ui_snapshot.clone());
+                        pushed_undo_this_frame = true;
+                    }
+                    self.project.scale_all_parts(0.001);
+                    self.project.fit_domain_around_parts(0.6, 1.4, 0.5);
+                    self.camera
+                        .fit_bounds(self.project.domain.min, self.project.domain.max);
+                    self.rebuild_solver();
+                    self.ui_state.status_banner =
+                        "🔧 모든 CAD 부품을 mm → m (×0.001) 단위로 자동 보정했습니다.".into();
+                }
+                UiAction::MarkGeomDirty => {
+                    self.geom_dirty = true;
+                }
+            }
+        }
+    }
+
+    fn save_csv_dialog(&mut self, default_name: &str, csv: &str, label: &str) {
+        #[cfg(not(target_os = "android"))]
+        let path_opt = rfd::FileDialog::new()
+            .set_file_name(default_name)
+            .add_filter("CSV", &["csv"])
+            .save_file();
+        #[cfg(target_os = "android")]
+        let path_opt = std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join(format!("Documents/{default_name}")));
+        if let Some(p) = path_opt {
+            match std::fs::write(&p, csv) {
+                Ok(()) => {
+                    self.ui_state.status_banner = format!("{label} 저장 완료: {}", p.display());
+                }
+                Err(e) => {
+                    self.ui_state.status_banner = format!("저장 실패: {e}");
+                }
+            }
+        }
+    }
+
+    fn poll_worker(&mut self) {
+        let mut finished = false;
+        if let Some(rx) = &self.worker_rx {
+            while let Ok(msg) = rx.try_recv() {
+                match msg {
+                    WorkerMessage::SweepProgress(done, total) => {
+                        self.ui_state.worker_progress = Some((done, total));
+                        self.ui_state.status_banner =
+                            format!("⚡ 파라메트릭 스윕 실행 중… ({done}/{total})");
+                    }
+                    WorkerMessage::SweepDone { rows, cancelled } => {
+                        let n = rows.len();
+                        self.ui_state.sweep_results = rows;
+                        self.ui_state.status_banner = if cancelled {
+                            format!("⏹ 파라메트릭 스윕 취소됨 ({n}개 완료)")
+                        } else {
+                            format!("⚡ 파라메트릭 스윕 완료 ({n}개 설계점)")
+                        };
+                        finished = true;
+                    }
+                    WorkerMessage::GridProgress(done, total) => {
+                        self.ui_state.worker_progress = Some((done, total));
+                        self.ui_state.status_banner =
+                            format!("🔬 격자 독립성 검증 진행 중… ({done}/{total})");
+                    }
+                    WorkerMessage::GridDone { rows, cancelled } => {
+                        let gci_str = rows
+                            .last()
+                            .and_then(|r| r.gci_pct)
+                            .map(|g| format!(" · GCI = {g:.2}%"))
+                            .unwrap_or_default();
+                        let n = rows.len();
+                        self.ui_state.grid_results = rows;
+                        self.ui_state.status_banner = if cancelled {
+                            format!("⏹ 격자 검증 취소됨 ({n}/3 레벨 완료)")
+                        } else {
+                            format!("🔬 격자 독립성 검증 완료 ({n}단계{gci_str})")
+                        };
+                        finished = true;
                     }
                 }
             }
+        }
+        if finished {
+            self.worker_rx = None;
+            self.ui_state.worker_busy = None;
+            self.ui_state.worker_progress = None;
         }
     }
 
@@ -710,12 +886,14 @@ impl KFlowApp {
     }
 
     fn render_frame(&mut self) {
+        self.poll_worker();
         self.poll_kreate_session();
         self.poll_mcp_bridge();
 
         if self.ui_state.running {
             self.engine
                 .step_n(self.ui_state.steps_per_frame, self.ui_state.thermal_substeps);
+            self.engine.record_probes(&self.project);
             self.summary = self.engine.summary(&self.project);
             if let Some(ap) = self.view.active_probe {
                 self.ui_state.last_click_probe =
@@ -755,6 +933,7 @@ impl KFlowApp {
                 &mut self.camera,
                 &self.summary,
                 &self.engine.history,
+                &self.engine.probe_history,
                 gfx.vp_target.egui_id,
                 &mut actions,
             );

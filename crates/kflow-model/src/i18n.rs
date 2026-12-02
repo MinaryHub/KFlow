@@ -147,6 +147,38 @@ pub fn help_topic(key: &str, lang: Language) -> HelpTopic {
                 "Pin 3D virtual thermocouples and anemometers at exact coordinates to monitor local temperature, speed, gauge pressure, and CO₂ live."
             },
         },
+        "anisotropic_pcb" => HelpTopic {
+            title: if ko { "이방성 열전도도 (다층 PCB k_xy / k_z)" } else { "Orthotropic Conductivity (Multilayer PCB)" },
+            body: if ko {
+                "다층 PCB는 구리 배선층 덕분에 면내(X/Y) 열전도도가 20~45 W/m·K로 높은 반면, 에폭시 수지를 통과하는 두께 방향(Z)은 0.3~0.8 W/m·K로 매우 낮습니다. KFlow는 방향별 열전도도(k_x, k_y, k_z)를 CPU·GPU 모두에서 정확히 반영합니다."
+            } else {
+                "Multilayer PCBs conduct strongly in-plane (k_xy ≈ 20–45 W/m·K via copper planes) but poorly through-plane (k_z ≈ 0.3–0.8 W/m·K). KFlow solves orthotropic directional conduction on CPU & GPU."
+            },
+        },
+        "robin_bc" => HelpTopic {
+            title: if ko { "외부 대류 (h_ext) · 열유속 (W/m²) 경계" } else { "External Convection & Heat Flux Boundaries" },
+            body: if ko {
+                "밀폐 함체나 건축 외벽에 외부 자연대류 열전달계수 h(일반 공기 5~15 W/m²K, 강제 공랭 25~80 W/m²K)나 태양 일사 열유속(예: 800 W/m²)을 직접 지정할 수 있습니다."
+            } else {
+                "Assign external convective film coefficient h [W/(m²·K)] (Robin BC) or prescribed surface heat flux q'' [W/m²] (Neumann BC) on any outer wall."
+            },
+        },
+        "grid_study" => HelpTopic {
+            title: if ko { "격자 독립성 검증 (GCI · Grid Study)" } else { "Grid Independence Study (GCI)" },
+            body: if ko {
+                "빠름(Fast) → 표준(Standard) → 정밀(Fine) 3단계 격자로 동일 조건을 자동 해석하여 격자 해상도에 따른 최고 온도·열저항 변화율(GCI %)을 산출합니다. 실무 보고서의 수치 신뢰도 증빙에 활용하세요."
+            } else {
+                "Runs Fast → Standard → Fine grids automatically and computes Grid Convergence Index (GCI %) to verify mesh-independent engineering accuracy."
+            },
+        },
+        "altitude" => HelpTopic {
+            title: if ko { "설치 고도 공기 밀도 보정 (ICAO)" } else { "Altitude Air Density Derating (ICAO)" },
+            body: if ko {
+                "해발 고도가 높아지면 대기압과 공기 밀도가 낮아져(예: 2,000 m에서 약 21% 감소) 공랭 방열 성능이 저하됩니다. 고도를 입력하면 기체 밀도(ρ)와 동점성계수(ν)가 ICAO 표준대기식으로 자동 보정됩니다."
+            } else {
+                "Applies ICAO Standard Atmosphere barometric density derating for gases at elevation (e.g. -21% air density at 2,000 m) for telecom & aerospace cooling."
+            },
+        },
         _ => HelpTopic {
             title: if ko { "도움말" } else { "Help" },
             body: if ko {

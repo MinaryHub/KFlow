@@ -9,6 +9,7 @@
 //! - Offscreen headless PNG export (for `kflow-mcp` `capture_viewport` & CLI verification)
 
 use std::io::Cursor;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3, Vec4};
@@ -54,6 +55,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_scale_max() -> f32 {
+    100.0
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ViewportSettings {
     pub field: FieldKind,
@@ -74,6 +79,12 @@ pub struct ViewportSettings {
     pub show_probes: bool,
     #[serde(default)]
     pub active_probe: Option<[f32; 3]>,
+    #[serde(default)]
+    pub scale_lock: bool,
+    #[serde(default)]
+    pub scale_min: f32,
+    #[serde(default = "default_scale_max")]
+    pub scale_max: f32,
     pub dark_background: bool,
     pub selected_part_id: Option<u64>,
 }
@@ -95,6 +106,9 @@ impl Default for ViewportSettings {
             show_domain_box: true,
             show_probes: true,
             active_probe: None,
+            scale_lock: false,
+            scale_min: 20.0,
+            scale_max: 100.0,
             dark_background: true,
             selected_part_id: None,
         }
@@ -262,6 +276,20 @@ impl OrbitCamera {
             hit.z.clamp(lo[2], hi[2]),
         ])
     }
+
+    /// Projects a 3D world point onto normalized viewport screen coordinates `uv` in `[0..1]²`.
+    /// Returns `None` if the point lies behind the camera or outside the clip frustum.
+    pub fn project_to_uv(&self, world: [f32; 3], aspect: f32) -> Option<[f32; 2]> {
+        let clip = self.view_proj(aspect) * Vec4::new(world[0], world[1], world[2], 1.0);
+        if clip.w <= 1e-5 {
+            return None;
+        }
+        let ndc = clip.truncate() / clip.w;
+        if ndc.z < 0.0 || ndc.z > 1.0 || ndc.x.abs() > 1.05 || ndc.y.abs() > 1.05 {
+            return None;
+        }
+        Some([0.5 * (ndc.x + 1.0), 0.5 * (1.0 - ndc.y)])
+    }
 }
 
 fn ray_aabb(orig: Vec3, dir: Vec3, lo: Vec3, hi: Vec3) -> Option<f32> {
@@ -309,7 +337,10 @@ struct GpuVertex {
     mode: u32,
 }
 
+static NEXT_GEOM_GEN: AtomicU64 = AtomicU64::new(1);
+
 pub struct SceneGeometryBuffers {
+    pub generation: u64,
     opaque_verts: Vec<GpuVertex>,
     opaque_indices: Vec<u32>,
     alpha_verts: Vec<GpuVertex>,
@@ -328,8 +359,23 @@ pub fn build_scene_geometry(
     anim_phase: f32,
 ) -> SceneGeometryBuffers {
     let nu_phys = project.domain.fluid().kinematic_viscosity;
-    let (scalar, f_min, f_max) = compute_scalar_field(settings.field, grid, fields, nu_phys);
-    let (_, t_min, t_max) = compute_scalar_field(FieldKind::Temperature, grid, fields, nu_phys);
+    let (scalar, auto_f_min, auto_f_max) =
+        compute_scalar_field(settings.field, grid, fields, nu_phys);
+    let (_, auto_t_min, auto_t_max) =
+        compute_scalar_field(FieldKind::Temperature, grid, fields, nu_phys);
+    let (f_min, f_max) = if settings.scale_lock && settings.scale_max > settings.scale_min + 1e-4 {
+        (settings.scale_min, settings.scale_max)
+    } else {
+        (auto_f_min, auto_f_max)
+    };
+    let (t_min, t_max) = if settings.scale_lock
+        && settings.field == FieldKind::Temperature
+        && settings.scale_max > settings.scale_min + 1e-4
+    {
+        (settings.scale_min, settings.scale_max)
+    } else {
+        (auto_t_min, auto_t_max)
+    };
     let f_span = (f_max - f_min).abs().max(1e-6);
     let t_span = (t_max - t_min).abs().max(1e-6);
 
@@ -630,6 +676,7 @@ pub fn build_scene_geometry(
     }
 
     SceneGeometryBuffers {
+        generation: NEXT_GEOM_GEN.fetch_add(1, Ordering::Relaxed),
         opaque_verts,
         opaque_indices,
         alpha_verts,
@@ -1059,6 +1106,18 @@ fn push_inlet_arrows(lines: &mut Vec<GpuVertex>, domain: &kflow_model::DomainCon
     }
 }
 
+struct CachedGpuMeshes {
+    generation: u64,
+    op_vb: Option<wgpu::Buffer>,
+    op_ib: Option<wgpu::Buffer>,
+    op_count: u32,
+    al_vb: Option<wgpu::Buffer>,
+    al_ib: Option<wgpu::Buffer>,
+    al_count: u32,
+    ln_vb: Option<wgpu::Buffer>,
+    ln_count: u32,
+}
+
 pub struct ViewportRenderer {
     bg_pipeline: wgpu::RenderPipeline,
     opaque_pipeline: wgpu::RenderPipeline,
@@ -1066,6 +1125,8 @@ pub struct ViewportRenderer {
     line_pipeline: wgpu::RenderPipeline,
     cam_buf: wgpu::Buffer,
     cam_bg: wgpu::BindGroup,
+    cached_depth: Option<((u32, u32), wgpu::Texture, wgpu::TextureView)>,
+    cached_meshes: Option<CachedGpuMeshes>,
 }
 
 impl ViewportRenderer {
@@ -1246,11 +1307,14 @@ impl ViewportRenderer {
             line_pipeline,
             cam_buf,
             cam_bg,
+            cached_depth: None,
+            cached_meshes: None,
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn draw(
-        &self,
+        &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         color_view: &wgpu::TextureView,
@@ -1279,46 +1343,67 @@ impl ViewportRenderer {
         };
         queue.write_buffer(&self.cam_buf, 0, bytemuck::bytes_of(&u_cam));
 
-        let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("kflow vp depth"),
-            size: wgpu::Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: Self::DEPTH_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            view_formats: &[],
-        });
-        let depth_view = depth_tex.create_view(&Default::default());
+        let need_depth = self
+            .cached_depth
+            .as_ref()
+            .is_none_or(|((cw, ch), _, _)| *cw != w || *ch != h);
+        if need_depth {
+            let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("kflow vp depth"),
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: Self::DEPTH_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            });
+            let depth_view = depth_tex.create_view(&Default::default());
+            self.cached_depth = Some(((w, h), depth_tex, depth_view));
+        }
 
-        let mk_vbuf = |v: &[GpuVertex]| {
-            (!v.is_empty()).then(|| {
-                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("vp vbuf"),
-                    contents: bytemuck::cast_slice(v),
-                    usage: wgpu::BufferUsages::VERTEX,
+        let need_upload = self
+            .cached_meshes
+            .as_ref()
+            .is_none_or(|m| m.generation != geom.generation);
+        if need_upload {
+            let mk_vbuf = |v: &[GpuVertex]| {
+                (!v.is_empty()).then(|| {
+                    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("vp vbuf"),
+                        contents: bytemuck::cast_slice(v),
+                        usage: wgpu::BufferUsages::VERTEX,
+                    })
                 })
-            })
-        };
-        let mk_ibuf = |i: &[u32]| {
-            (!i.is_empty()).then(|| {
-                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("vp ibuf"),
-                    contents: bytemuck::cast_slice(i),
-                    usage: wgpu::BufferUsages::INDEX,
+            };
+            let mk_ibuf = |i: &[u32]| {
+                (!i.is_empty()).then(|| {
+                    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("vp ibuf"),
+                        contents: bytemuck::cast_slice(i),
+                        usage: wgpu::BufferUsages::INDEX,
+                    })
                 })
-            })
-        };
+            };
+            self.cached_meshes = Some(CachedGpuMeshes {
+                generation: geom.generation,
+                op_vb: mk_vbuf(&geom.opaque_verts),
+                op_ib: mk_ibuf(&geom.opaque_indices),
+                op_count: geom.opaque_indices.len() as u32,
+                al_vb: mk_vbuf(&geom.alpha_verts),
+                al_ib: mk_ibuf(&geom.alpha_indices),
+                al_count: geom.alpha_indices.len() as u32,
+                ln_vb: mk_vbuf(&geom.line_verts),
+                ln_count: geom.line_verts.len() as u32,
+            });
+        }
 
-        let op_vb = mk_vbuf(&geom.opaque_verts);
-        let op_ib = mk_ibuf(&geom.opaque_indices);
-        let al_vb = mk_vbuf(&geom.alpha_verts);
-        let al_ib = mk_ibuf(&geom.alpha_indices);
-        let ln_vb = mk_vbuf(&geom.line_verts);
+        let depth_view = &self.cached_depth.as_ref().unwrap().2;
+        let meshes = self.cached_meshes.as_ref().unwrap();
 
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("kflow vp draw"),
@@ -1336,7 +1421,7 @@ impl ViewportRenderer {
                     depth_slice: None,
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &depth_view,
+                    view: depth_view,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.0),
                         store: wgpu::StoreOp::Store,
@@ -1352,24 +1437,24 @@ impl ViewportRenderer {
             rpass.set_pipeline(&self.bg_pipeline);
             rpass.draw(0..3, 0..1);
 
-            if let (Some(vb), Some(ib)) = (&op_vb, &op_ib) {
+            if let (Some(vb), Some(ib)) = (&meshes.op_vb, &meshes.op_ib) {
                 rpass.set_pipeline(&self.opaque_pipeline);
                 rpass.set_vertex_buffer(0, vb.slice(..));
                 rpass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
-                rpass.draw_indexed(0..geom.opaque_indices.len() as u32, 0, 0..1);
+                rpass.draw_indexed(0..meshes.op_count, 0, 0..1);
             }
 
-            if let Some(vb) = &ln_vb {
+            if let Some(vb) = &meshes.ln_vb {
                 rpass.set_pipeline(&self.line_pipeline);
                 rpass.set_vertex_buffer(0, vb.slice(..));
-                rpass.draw(0..geom.line_verts.len() as u32, 0..1);
+                rpass.draw(0..meshes.ln_count, 0..1);
             }
 
-            if let (Some(vb), Some(ib)) = (&al_vb, &al_ib) {
+            if let (Some(vb), Some(ib)) = (&meshes.al_vb, &meshes.al_ib) {
                 rpass.set_pipeline(&self.alpha_pipeline);
                 rpass.set_vertex_buffer(0, vb.slice(..));
                 rpass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
-                rpass.draw_indexed(0..geom.alpha_indices.len() as u32, 0, 0..1);
+                rpass.draw_indexed(0..meshes.al_count, 0, 0..1);
             }
         }
         queue.submit(Some(enc.finish()));
@@ -1423,7 +1508,7 @@ pub fn render_png_with_device(
 ) -> Result<Vec<u8>, String> {
     let w = width.clamp(64, 4096);
     let h = height.clamp(64, 4096);
-    let vp = ViewportRenderer::new(device);
+    let mut vp = ViewportRenderer::new(device);
     let geom = build_scene_geometry(project, grid, fields, settings, 0.35);
 
     let tex = device.create_texture(&wgpu::TextureDescriptor {

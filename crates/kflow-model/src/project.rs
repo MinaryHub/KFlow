@@ -7,7 +7,9 @@ use serde::{Deserialize, Serialize};
 use zip::write::SimpleFileOptions;
 use zip::CompressionMethod;
 
-use crate::materials::{find_fluid, find_solid, FluidMaterial, SolidMaterial};
+use crate::materials::{
+    altitude_density_factor, find_fluid, find_solid, FluidMaterial, SolidMaterial,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ScenarioCategory {
@@ -137,6 +139,13 @@ pub enum FaceBoundary {
     NoSlipAdiabatic,
     /// No-slip wall held at a constant temperature [°C].
     NoSlipIsothermal { temperature_c: f32 },
+    /// No-slip wall with external convective cooling `q'' = h_w_m2k * (T_w - ambient_temp_c)` (Robin BC).
+    NoSlipConvection {
+        h_w_m2k: f32,
+        ambient_temp_c: f32,
+    },
+    /// No-slip wall with prescribed inward surface heat flux `flux_w_m2` [W/m²] (e.g. solar load, Neumann BC).
+    NoSlipHeatFlux { flux_w_m2: f32 },
     /// Free-slip symmetry / wind-tunnel side wall (zero normal velocity, zero shear, adiabatic).
     FreeSlipSymmetry,
     /// Natural-convection open vent at ambient pressure and ambient backflow temperature.
@@ -154,6 +163,10 @@ impl FaceBoundary {
             (Self::NoSlipAdiabatic, false) => "Adiabatic No-Slip Wall",
             (Self::NoSlipIsothermal { .. }, true) => "등온 벽면 (고정 온도)",
             (Self::NoSlipIsothermal { .. }, false) => "Isothermal No-Slip Wall",
+            (Self::NoSlipConvection { .. }, true) => "외부 대류 벽면 (h_ext)",
+            (Self::NoSlipConvection { .. }, false) => "External Convection (h)",
+            (Self::NoSlipHeatFlux { .. }, true) => "열유속 벽면 (W/m²)",
+            (Self::NoSlipHeatFlux { .. }, false) => "Heat Flux Wall (W/m²)",
             (Self::FreeSlipSymmetry, true) => "대칭/슬립 벽면 (풍동 외벽)",
             (Self::FreeSlipSymmetry, false) => "Free-Slip / Symmetry",
             (Self::NaturalVent { .. }, true) => "자연 통풍구 (개방 경계)",
@@ -302,6 +315,9 @@ pub struct DomainConfig {
     /// Relative velocity L2 residual tolerance for steady convergence.
     #[serde(default = "default_conv_vel_tol")]
     pub convergence_vel_tol: f32,
+    /// Installation altitude above sea level [m] for ICAO barometric gas density derating.
+    #[serde(default)]
+    pub altitude_m: f32,
     pub backend_pref: SolverBackendPref,
     pub boundaries: DomainBoundaries,
 }
@@ -333,6 +349,7 @@ impl Default for DomainConfig {
             auto_stop_converged: false,
             convergence_temp_tol_c: 0.02,
             convergence_vel_tol: 0.003,
+            altitude_m: 0.0,
             backend_pref: SolverBackendPref::AutoGpu,
             boundaries: DomainBoundaries::default(),
         }
@@ -376,7 +393,15 @@ impl DomainConfig {
     }
 
     pub fn fluid(&self) -> FluidMaterial {
-        find_fluid(&self.fluid_id)
+        let mut f = find_fluid(&self.fluid_id);
+        // Apply ICAO barometric air density derating for gases (`rho < 50 kg/m³`)
+        if self.altitude_m > 1.0 && f.density < 50.0 {
+            let factor = altitude_density_factor(self.altitude_m);
+            f.density *= factor;
+            // Dynamic viscosity μ is pressure-independent, so kinematic viscosity ν = μ / ρ scales as 1 / factor.
+            f.kinematic_viscosity /= factor;
+        }
+        f
     }
 }
 
@@ -700,6 +725,78 @@ impl PartShape {
             }
         }
     }
+
+    /// Uniformly scales coordinates about the world origin (e.g. `0.001` for `mm -> m`).
+    pub fn scale(&mut self, factor: f32) {
+        let f = factor.max(1e-6);
+        match self {
+            Self::Box { min, max } => {
+                for k in 0..3 {
+                    min[k] *= f;
+                    max[k] *= f;
+                }
+            }
+            Self::Cylinder {
+                center_a,
+                center_b,
+                radius,
+            } => {
+                for k in 0..3 {
+                    center_a[k] *= f;
+                    center_b[k] *= f;
+                }
+                *radius *= f;
+            }
+            Self::Sphere { center, radius } => {
+                for k in 0..3 {
+                    center[k] *= f;
+                }
+                *radius *= f;
+            }
+            Self::TriMesh { vertices, .. } => {
+                for v in vertices {
+                    for k in 0..3 {
+                        v[k] *= f;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Rotates the part by +90° around the Z axis passing through its own bounding-box center.
+    pub fn rotate_z_90(&mut self) {
+        let (lo, hi) = self.bounds();
+        let cx = 0.5 * (lo[0] + hi[0]);
+        let cy = 0.5 * (lo[1] + hi[1]);
+        let rot = |p: &mut [f32; 3]| {
+            let dx = p[0] - cx;
+            let dy = p[1] - cy;
+            p[0] = cx - dy;
+            p[1] = cy + dx;
+        };
+        match self {
+            Self::Box { min, max } => {
+                let hx = 0.5 * (max[0] - min[0]);
+                let hy = 0.5 * (max[1] - min[1]);
+                min[0] = cx - hy;
+                max[0] = cx + hy;
+                min[1] = cy - hx;
+                max[1] = cy + hx;
+            }
+            Self::Cylinder {
+                center_a, center_b, ..
+            } => {
+                rot(center_a);
+                rot(center_b);
+            }
+            Self::Sphere { .. } => {}
+            Self::TriMesh { vertices, .. } => {
+                for v in vertices {
+                    rot(v);
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -748,6 +845,21 @@ pub struct MonitorProbe {
     pub position: [f32; 3],
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WarningSeverity {
+    Info,
+    Warning,
+}
+
+/// Pre-flight CAD/grid/boundary diagnostic warning for real-world engineering reliability.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SetupWarning {
+    pub severity: WarningSeverity,
+    pub message_ko: String,
+    pub message_en: String,
+    pub suggest_mm_to_m: bool,
+}
+
 fn default_next_probe_id() -> u64 {
     1
 }
@@ -766,6 +878,8 @@ pub struct Project {
     pub probes: Vec<MonitorProbe>,
     #[serde(default = "default_next_probe_id")]
     pub next_probe_id: u64,
+    #[serde(default)]
+    pub custom_solids: Vec<SolidMaterial>,
 }
 
 impl Default for Project {
@@ -810,6 +924,124 @@ impl Project {
         copy.shape.translate(offset);
         self.parts.push(copy);
         Some(id)
+    }
+
+    /// Returns all built-in solids plus project-specific custom solid materials.
+    pub fn all_solids(&self) -> Vec<SolidMaterial> {
+        let mut list = crate::materials::builtin_solids();
+        list.extend(self.custom_solids.iter().cloned());
+        list
+    }
+
+    /// Resolves a solid material by ID, checking project custom solids before built-ins.
+    pub fn find_solid(&self, id: &str) -> SolidMaterial {
+        if let Some(m) = self.custom_solids.iter().find(|s| s.id == id) {
+            return m.clone();
+        }
+        find_solid(id)
+    }
+
+    /// Scales all parts, probes, and domain bounds uniformly (e.g. `0.001` to fix mm→m CAD imports).
+    pub fn scale_all_parts(&mut self, factor: f32) {
+        let f = factor.max(1e-6);
+        for p in &mut self.parts {
+            p.shape.scale(f);
+        }
+        for pr in &mut self.probes {
+            for k in 0..3 {
+                pr.position[k] *= f;
+            }
+        }
+        for k in 0..3 {
+            self.domain.min[k] *= f;
+            self.domain.max[k] *= f;
+        }
+    }
+
+    /// Pre-flight CAD scale, thin-feature grid resolution, and thermal-escape diagnostics.
+    pub fn diagnose_setup(&self) -> Vec<SetupWarning> {
+        let mut out = Vec::new();
+        let d_size = self.domain.size();
+        let max_dim = d_size[0].max(d_size[1]).max(d_size[2]);
+        let (_, dx) = self.domain.resolved_grid();
+
+        if max_dim > 40.0 {
+            out.push(SetupWarning {
+                severity: WarningSeverity::Warning,
+                message_ko: format!(
+                    "도메인 크기가 {max_dim:.1} m로 매우 큽니다. mm 단위 CAD/STL을 m로 가져왔을 가능성이 높습니다."
+                ),
+                message_en: format!(
+                    "Domain spans {max_dim:.1} m — imported CAD/STL may be in millimetres instead of metres."
+                ),
+                suggest_mm_to_m: true,
+            });
+        }
+
+        // Check for thin solid parts thinner than 0.65 * dx
+        let mut thin_names = Vec::new();
+        for p in self.parts.iter().filter(|p| p.visible) {
+            let (lo, hi) = p.shape.bounds();
+            let min_t = (hi[0] - lo[0]).min(hi[1] - lo[1]).min(hi[2] - lo[2]);
+            if min_t > 1e-6 && min_t < dx * 0.65 {
+                thin_names.push(p.name.clone());
+            }
+        }
+        if !thin_names.is_empty() {
+            let sample = thin_names.iter().take(2).cloned().collect::<Vec<_>>().join(", ");
+            out.push(SetupWarning {
+                severity: WarningSeverity::Info,
+                message_ko: format!(
+                    "격자 간격(Δx = {:.2} mm)보다 얇은 부품 {}개({sample} 등)가 있습니다. '정밀' 격자를 권장합니다.",
+                    dx * 1000.0,
+                    thin_names.len()
+                ),
+                message_en: format!(
+                    "{} part(s) ({sample}) are thinner than cell size Δx = {:.2} mm; consider Fine grid.",
+                    thin_names.len(),
+                    dx * 1000.0
+                ),
+                suggest_mm_to_m: false,
+            });
+        }
+
+        // Check if steady-state heat source exists with zero thermal escape path
+        if self.total_heat_watts() > 0.1
+            && !self.domain.transient_thermal
+            && !self.domain.radiation_enabled
+        {
+            let b = &self.domain.boundaries;
+            let faces = [&b.min_x, &b.max_x, &b.min_y, &b.max_y, &b.min_z, &b.max_z];
+            let has_face_sink = faces.iter().any(|f| {
+                !matches!(
+                    f,
+                    FaceBoundary::NoSlipAdiabatic
+                        | FaceBoundary::FreeSlipSymmetry
+                        | FaceBoundary::NoSlipHeatFlux { .. }
+                )
+            });
+            let has_part_sink = self.parts.iter().filter(|p| p.visible).any(|p| {
+                matches!(
+                    p.role,
+                    PartRole::SupplyFan { .. }
+                        | PartRole::ExhaustVent { .. }
+                        | PartRole::Solid {
+                            thermal: PartThermalMode::FixedTemperature { .. },
+                            ..
+                        }
+                )
+            });
+            if !has_face_sink && !has_part_sink {
+                out.push(SetupWarning {
+                    severity: WarningSeverity::Warning,
+                    message_ko: "발열 부품이 있으나 모든 외벽이 단열 상태입니다. 외부 대류(h_ext), 통풍구, 또는 복사 냉각을 설정하세요.".into(),
+                    message_en: "Heat source present with all outer walls adiabatic — add external convection (h), vents, or radiation.".into(),
+                    suggest_mm_to_m: false,
+                });
+            }
+        }
+
+        out
     }
 
     pub fn total_heat_watts(&self) -> f32 {

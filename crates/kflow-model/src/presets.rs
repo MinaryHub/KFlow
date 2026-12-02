@@ -141,6 +141,7 @@ fn build_cpu_heatsink() -> Project {
         next_part_id: 1,
         probes: Vec::new(),
         next_probe_id: 1,
+        custom_solids: Vec::new(),
     };
 
     // FR-4 PCB board at the bottom
@@ -260,6 +261,7 @@ fn build_pcb_enclosure() -> Project {
         next_part_id: 1,
         probes: Vec::new(),
         next_probe_id: 1,
+        custom_solids: Vec::new(),
     };
 
     // Vertical PCB
@@ -379,6 +381,7 @@ fn build_room_hvac() -> Project {
         next_part_id: 1,
         probes: Vec::new(),
         next_probe_id: 1,
+        custom_solids: Vec::new(),
     };
 
     // Ceiling HVAC Supply Diffuser (18 °C cool jet angled downward)
@@ -517,6 +520,7 @@ fn build_liquid_coldplate() -> Project {
         next_part_id: 1,
         probes: Vec::new(),
         next_probe_id: 1,
+        custom_solids: Vec::new(),
     };
 
     // Top Copper Coldplate Lid
@@ -611,6 +615,7 @@ fn build_wind_tunnel() -> Project {
         next_part_id: 1,
         probes: Vec::new(),
         next_probe_id: 1,
+        custom_solids: Vec::new(),
     };
 
     // Streamlined Ahmed/EV Body lower chassis
@@ -705,6 +710,7 @@ fn build_axial_fan_server() -> Project {
         next_part_id: 1,
         probes: Vec::new(),
         next_probe_id: 1,
+        custom_solids: Vec::new(),
     };
 
     // 40 mm 1U Server Axial Fan (4200 RPM, 95 Pa shut-off, 0.012 m3/s ~ 25 CFM free delivery)
@@ -844,6 +850,7 @@ fn build_dam_break_tank() -> Project {
         next_part_id: 1,
         probes: Vec::new(),
         next_probe_id: 1,
+        custom_solids: Vec::new(),
     };
 
     // Initial Water Column on the West Side (`x in [0.02, 0.22], z in [0.01, 0.25]`)
@@ -910,6 +917,7 @@ fn build_rayleigh_benard() -> Project {
         next_part_id: 1,
         probes: Vec::new(),
         next_probe_id: 1,
+        custom_solids: Vec::new(),
     };
 
     proj.add_part(

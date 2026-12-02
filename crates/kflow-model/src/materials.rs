@@ -54,8 +54,12 @@ pub struct SolidMaterial {
     pub name_en: String,
     /// Density ρ [kg/m³]
     pub density: f32,
-    /// Thermal conductivity k [W/(m·K)]
+    /// Isotropic / base thermal conductivity k [W/(m·K)]
     pub thermal_conductivity: f32,
+    /// Optional orthotropic directional conductivity `[k_x, k_y, k_z]` [W/(m·K)]
+    /// (e.g. multilayer copper-clad PCB with high in-plane `k_xy` and low through-plane `k_z`).
+    #[serde(default)]
+    pub k_xyz: Option<[f32; 3]>,
     /// Specific heat c_p [J/(kg·K)]
     pub specific_heat: f32,
     /// Surface thermal emissivity ε ∈ [0, 1] for Stefan-Boltzmann radiation
@@ -77,6 +81,29 @@ impl SolidMaterial {
     pub fn thermal_diffusivity(&self) -> f32 {
         self.thermal_conductivity / (self.density * self.specific_heat).max(1e-12)
     }
+
+    /// Returns directional thermal conductivity `[k_x, k_y, k_z]` [W/(m·K)].
+    pub fn conductivity_xyz(&self) -> [f32; 3] {
+        self.k_xyz.unwrap_or([
+            self.thermal_conductivity,
+            self.thermal_conductivity,
+            self.thermal_conductivity,
+        ])
+    }
+
+    /// Returns `[k_xy / k_base, k_z / k_base]` anisotropy ratios for compact GPU packing.
+    pub fn anisotropy_ratios(&self) -> [f32; 2] {
+        let base = self.thermal_conductivity.max(1e-6);
+        let [kx, ky, kz] = self.conductivity_xyz();
+        let k_xy = 0.5 * (kx + ky);
+        [(k_xy / base).clamp(0.01, 200.0), (kz / base).clamp(0.01, 200.0)]
+    }
+}
+
+/// ICAO Standard Atmosphere air density ratio `ρ(h) / ρ(0)` at altitude `altitude_m` [m].
+pub fn altitude_density_factor(altitude_m: f32) -> f32 {
+    let h = altitude_m.clamp(0.0, 15_000.0);
+    (1.0 - 2.255_77e-5 * h).max(0.1).powf(4.255_88)
 }
 
 pub fn builtin_fluids() -> Vec<FluidMaterial> {
@@ -183,6 +210,7 @@ pub fn builtin_solids() -> Vec<SolidMaterial> {
             name_en: "Aluminum 6061-T6 (Heatsink / Chassis)".into(),
             density: 2700.0,
             thermal_conductivity: 167.0,
+            k_xyz: None,
             specific_heat: 896.0,
             emissivity: 0.25,
             warning_temp_c: 100.0,
@@ -195,6 +223,7 @@ pub fn builtin_solids() -> Vec<SolidMaterial> {
             name_en: "Black Anodized Aluminum (High-Emissivity, ε=0.85)".into(),
             density: 2700.0,
             thermal_conductivity: 167.0,
+            k_xyz: None,
             specific_heat: 896.0,
             emissivity: 0.85,
             warning_temp_c: 100.0,
@@ -207,6 +236,7 @@ pub fn builtin_solids() -> Vec<SolidMaterial> {
             name_en: "Copper C11000 (Heat Spreader / Coldplate)".into(),
             density: 8940.0,
             thermal_conductivity: 391.0,
+            k_xyz: None,
             specific_heat: 385.0,
             emissivity: 0.12,
             warning_temp_c: 120.0,
@@ -219,6 +249,7 @@ pub fn builtin_solids() -> Vec<SolidMaterial> {
             name_en: "Silicon Die (CPU / GPU / Power IC)".into(),
             density: 2330.0,
             thermal_conductivity: 130.0,
+            k_xyz: None,
             specific_heat: 700.0,
             emissivity: 0.72,
             warning_temp_c: 75.0,
@@ -227,10 +258,11 @@ pub fn builtin_solids() -> Vec<SolidMaterial> {
         },
         SolidMaterial {
             id: "fr4_pcb".into(),
-            name_ko: "FR-4 에폭시 인쇄회로기판 (PCB)".into(),
-            name_en: "FR-4 Epoxy PCB Substrate".into(),
+            name_ko: "FR-4 단면 에폭시 PCB (등방성 k=0.85)".into(),
+            name_en: "FR-4 Single-Layer Epoxy PCB (Isotropic)".into(),
             density: 1850.0,
             thermal_conductivity: 0.85,
+            k_xyz: None,
             specific_heat: 1100.0,
             emissivity: 0.88,
             warning_temp_c: 85.0,
@@ -238,11 +270,25 @@ pub fn builtin_solids() -> Vec<SolidMaterial> {
             color_rgb: [0.16, 0.44, 0.30],
         },
         SolidMaterial {
+            id: "fr4_pcb_multilayer".into(),
+            name_ko: "4층 2oz 구리 다층 PCB (이방성 k_xy=28 / k_z=0.45)".into(),
+            name_en: "4-Layer 2oz Cu PCB (Orthotropic k_xy=28, k_z=0.45)".into(),
+            density: 2150.0,
+            thermal_conductivity: 28.0,
+            k_xyz: Some([28.0, 28.0, 0.45]),
+            specific_heat: 950.0,
+            emissivity: 0.86,
+            warning_temp_c: 90.0,
+            max_temp_c: 115.0,
+            color_rgb: [0.10, 0.52, 0.32],
+        },
+        SolidMaterial {
             id: "ceramic_aln".into(),
             name_ko: "질화알루미늄 세라믹 (AlN 방열 기판)".into(),
             name_en: "Aluminum Nitride Ceramic (AlN)".into(),
             density: 3260.0,
             thermal_conductivity: 170.0,
+            k_xyz: None,
             specific_heat: 740.0,
             emissivity: 0.90,
             warning_temp_c: 200.0,
@@ -255,6 +301,7 @@ pub fn builtin_solids() -> Vec<SolidMaterial> {
             name_en: "Stainless Steel SUS304".into(),
             density: 8000.0,
             thermal_conductivity: 16.2,
+            k_xyz: None,
             specific_heat: 500.0,
             emissivity: 0.35,
             warning_temp_c: 250.0,
@@ -267,6 +314,7 @@ pub fn builtin_solids() -> Vec<SolidMaterial> {
             name_en: "ABS / Polycarbonate Enclosure".into(),
             density: 1050.0,
             thermal_conductivity: 0.22,
+            k_xyz: None,
             specific_heat: 1400.0,
             emissivity: 0.92,
             warning_temp_c: 65.0,
@@ -279,6 +327,7 @@ pub fn builtin_solids() -> Vec<SolidMaterial> {
             name_en: "Concrete / Gypsum Building Structure".into(),
             density: 2100.0,
             thermal_conductivity: 1.35,
+            k_xyz: None,
             specific_heat: 880.0,
             emissivity: 0.91,
             warning_temp_c: 50.0,
@@ -291,6 +340,7 @@ pub fn builtin_solids() -> Vec<SolidMaterial> {
             name_en: "Indoor Thermal Load (Occupant / Appliance)".into(),
             density: 985.0,
             thermal_conductivity: 0.55,
+            k_xyz: None,
             specific_heat: 3500.0,
             emissivity: 0.95,
             warning_temp_c: 38.0,

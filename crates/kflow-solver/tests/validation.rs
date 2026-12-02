@@ -3,8 +3,8 @@ use kflow_model::{
     PartThermalMode, Project, ScenarioCategory, SolverBackendPref, TurbulenceModel,
 };
 use kflow_solver::{
-    export_sweep_csv, run_parametric_sweep, CpuSolver, GpuSolver, SimulationEngine, SweepParam,
-    VoxelGrid,
+    export_sweep_csv, load_checkpoint_bytes, run_parametric_sweep, save_checkpoint_bytes,
+    CpuSolver, GpuSolver, SimulationEngine, SweepParam, VoxelGrid,
 };
 
 #[test]
@@ -48,6 +48,7 @@ fn test_composite_cht_conduction() {
         next_part_id: 1,
         probes: Vec::new(),
         next_probe_id: 1,
+        custom_solids: Vec::new(),
     };
 
     proj.add_part(
@@ -394,6 +395,7 @@ fn test_tim_contact_resistance_temperature_jump() {
             next_part_id: 1,
             probes: Vec::new(),
             next_probe_id: 1,
+            custom_solids: Vec::new(),
         };
         let p1 = proj.add_part(
             "Left Al",
@@ -485,6 +487,7 @@ fn test_transient_thermal_inertia_ramp() {
         next_part_id: 1,
         probes: Vec::new(),
         next_probe_id: 1,
+        custom_solids: Vec::new(),
     };
     // Fill entire interior with copper solid generating 50 W
     proj.add_part(
@@ -535,4 +538,227 @@ fn test_parametric_sweep_monotonic_cooling() {
     let csv = export_sweep_csv(SweepParam::InletVelocity, &rows);
     assert!(csv.contains("inlet_velocity (m/s),max_temp_C"));
     assert_eq!(csv.lines().count(), 4);
+}
+
+#[test]
+fn test_orthotropic_pcb_anisotropic_conduction() {
+    // 4-layer FR-4 PCB (`fr4_pcb_multilayer`) has k_xy = 28 W/(m·K), k_z = 0.45 W/(m·K) (~62x anisotropy!).
+    // Place a small fixed-temperature hotspot at the center of a cubic PCB block with isothermal 20 °C outer walls.
+    // Heat must spread far more strongly laterally (+X) than vertically (+Z) at equal distance from center!
+    let mut proj = Project {
+        format_version: 1,
+        name: "Orthotropic PCB Cube".into(),
+        description: String::new(),
+        preset_id: None,
+        category: ScenarioCategory::ElectronicsCooling,
+        domain: DomainConfig {
+            min: [0.0, 0.0, 0.0],
+            max: [0.05, 0.05, 0.05],
+            grid_preset: GridPreset::Custom,
+            custom_cells: [19, 19, 19],
+            fluid_id: "air_20c".into(),
+            ambient_temp_c: 20.0,
+            gravity: [0.0, 0.0, 0.0],
+            buoyancy_enabled: false,
+            turbulence: TurbulenceModel::Laminar,
+            smagorinsky_cs: 0.0,
+            backend_pref: SolverBackendPref::Cpu,
+            boundaries: DomainBoundaries {
+                min_x: FaceBoundary::NoSlipIsothermal { temperature_c: 20.0 },
+                max_x: FaceBoundary::NoSlipIsothermal { temperature_c: 20.0 },
+                min_y: FaceBoundary::NoSlipIsothermal { temperature_c: 20.0 },
+                max_y: FaceBoundary::NoSlipIsothermal { temperature_c: 20.0 },
+                min_z: FaceBoundary::NoSlipIsothermal { temperature_c: 20.0 },
+                max_z: FaceBoundary::NoSlipIsothermal { temperature_c: 20.0 },
+            },
+            ..DomainConfig::default()
+        },
+        parts: Vec::new(),
+        next_part_id: 1,
+        probes: Vec::new(),
+        next_probe_id: 1,
+        custom_solids: Vec::new(),
+    };
+    // Fill interior with orthotropic 4-layer PCB
+    proj.add_part(
+        "4-Layer PCB",
+        PartShape::Box {
+            min: [0.002, 0.002, 0.002],
+            max: [0.048, 0.048, 0.048],
+        },
+        PartRole::Solid {
+            material_id: "fr4_pcb_multilayer".into(),
+            thermal: PartThermalMode::Conduction,
+        },
+    );
+    // Center 100 °C heat source
+    proj.add_part(
+        "Hotspot",
+        PartShape::Box {
+            min: [0.022, 0.022, 0.022],
+            max: [0.028, 0.028, 0.028],
+        },
+        PartRole::Solid {
+            material_id: "copper_c11000".into(),
+            thermal: PartThermalMode::FixedTemperature { temperature_c: 100.0 },
+        },
+    );
+
+    let mut solver = CpuSolver::new(&proj, VoxelGrid::build(&proj));
+    solver.set_wall_bl_enhancement(false);
+    solver.step_n(90, 10);
+
+    // Sample 4 cells away along +X (in-plane) vs +Z (through-plane) from center (9,9,9)
+    let t_lateral = solver.fields.temperature_c[solver.grid.idx(13, 9, 9)];
+    let t_through = solver.fields.temperature_c[solver.grid.idx(9, 9, 13)];
+    assert!(
+        t_lateral > t_through + 12.0,
+        "Orthotropic PCB (k_xy=28, k_z=0.45) must conduct much hotter laterally than through-thickness: T_x={t_lateral:.2} °C, T_z={t_through:.2} °C"
+    );
+}
+
+#[test]
+fn test_robin_external_convection_and_heat_flux_walls() {
+    // 1D steady wall slab along X (concrete k = 1.35 W/(m·K), Bi ~ 0.9):
+    // min_x: Neumann heat flux q'' = 1000 W/m²
+    // max_x: Robin external convection h = 25 W/(m²·K), T_amb = 20 °C
+    // Analytical steady-state solution:
+    //   T_wall_out = T_amb + q'' / h = 20 + 1000 / 25 = 60.0 °C
+    //   T(ix = nx-2, half-cell inward) = 60.0 + q'' * (0.5 * dx) / k
+    //   T(ix = 1) - T(ix = nx-2) = q'' * ((nx - 3) * dx) / k
+    let mut proj = Project {
+        format_version: 1,
+        name: "Robin + Neumann Slab".into(),
+        description: String::new(),
+        preset_id: None,
+        category: ScenarioCategory::ElectronicsCooling,
+        domain: DomainConfig {
+            min: [0.0, 0.0, 0.0],
+            max: [0.048, 0.048, 0.048],
+            grid_preset: GridPreset::Custom,
+            custom_cells: [12, 12, 12],
+            fluid_id: "air_20c".into(),
+            ambient_temp_c: 20.0,
+            gravity: [0.0, 0.0, 0.0],
+            buoyancy_enabled: false,
+            turbulence: TurbulenceModel::Laminar,
+            smagorinsky_cs: 0.0,
+            backend_pref: SolverBackendPref::Cpu,
+            boundaries: DomainBoundaries {
+                min_x: FaceBoundary::NoSlipHeatFlux { flux_w_m2: 1000.0 },
+                max_x: FaceBoundary::NoSlipConvection {
+                    h_w_m2k: 25.0,
+                    ambient_temp_c: 20.0,
+                },
+                min_y: FaceBoundary::NoSlipAdiabatic,
+                max_y: FaceBoundary::NoSlipAdiabatic,
+                min_z: FaceBoundary::NoSlipAdiabatic,
+                max_z: FaceBoundary::NoSlipAdiabatic,
+            },
+            ..DomainConfig::default()
+        },
+        parts: Vec::new(),
+        next_part_id: 1,
+        probes: Vec::new(),
+        next_probe_id: 1,
+        custom_solids: Vec::new(),
+    };
+    // Interior slab (ix = 1..10, iy = 1..10, iz = 1..10) leaving outer boundary shell intact
+    proj.add_part(
+        "Concrete Wall Slab",
+        PartShape::Box {
+            min: [0.004, 0.004, 0.004],
+            max: [0.044, 0.044, 0.044],
+        },
+        PartRole::Solid {
+            material_id: "concrete_wall".into(),
+            thermal: PartThermalMode::Conduction,
+        },
+    );
+
+    let mut solver = CpuSolver::new(&proj, VoxelGrid::build(&proj));
+    solver.set_wall_bl_enhancement(false);
+    solver.step_n(220, 12);
+
+    let dx = solver.grid.dx;
+    let k = 1.35f32;
+    let t_hot = solver.fields.temperature_c[solver.grid.idx(1, 6, 6)];
+    let t_conv = solver.fields.temperature_c[solver.grid.idx(10, 6, 6)];
+    let t_conv_exact = 20.0 + 1000.0 * (1.0 / 25.0 + 0.5 * dx / k);
+    let dt_slab_exact = 1000.0 * (9.0 * dx) / k;
+    let dt_slab_num = t_hot - t_conv;
+
+    assert!(
+        (t_conv - t_conv_exact).abs() < 1.5,
+        "Robin convection cell should match analytical T = {t_conv_exact:.2} °C within 1.5 °C, got {t_conv:.2} °C"
+    );
+    assert!(
+        (dt_slab_num - dt_slab_exact).abs() < 1.5,
+        "Fourier slab drop should match analytical ΔT = {dt_slab_exact:.2} °C within 1.5 °C, got {dt_slab_num:.2} °C"
+    );
+}
+
+#[test]
+fn test_checkpoint_save_and_restore_roundtrip() {
+    let mut proj = preset_by_id("cpu_heatsink");
+    proj.domain.grid_preset = GridPreset::Fast;
+    proj.add_probe("CPU TC", proj.domain.center());
+
+    let mut engine = SimulationEngine::new_cpu(&proj);
+    engine.step_n(35, 4);
+    engine.record_probes(&proj);
+
+    let orig_step = engine.step_count();
+    let orig_time = engine.fields().sim_time_s;
+    let orig_temps = engine.fields().temperature_c.clone();
+    let orig_vels = engine.fields().velocity.clone();
+
+    let bytes = save_checkpoint_bytes(&proj, &engine).expect("save checkpoint");
+    let (loaded_proj, ckpt_opt) = load_checkpoint_bytes(&bytes).expect("load checkpoint");
+    let ckpt = ckpt_opt.expect("checkpoint payload present");
+    assert_eq!(ckpt.step_count, orig_step);
+    assert!((ckpt.fields.sim_time_s - orig_time).abs() < 1e-6);
+    assert_eq!(ckpt.probe_history.len(), 1);
+
+    let mut restored = SimulationEngine::new_cpu(&loaded_proj);
+    restored.restore_checkpoint(ckpt);
+    assert_eq!(restored.step_count(), orig_step);
+    assert_eq!(restored.fields().temperature_c, orig_temps);
+    assert_eq!(restored.fields().velocity, orig_vels);
+
+    // Stepping further from the restored checkpoint must advance smoothly without NaNs
+    let res = restored.step_n(10, 4);
+    assert_eq!(restored.step_count(), orig_step + 10);
+    assert!(res.max_temp_c.is_finite() && res.max_speed_m_s.is_finite());
+}
+
+#[test]
+fn test_altitude_air_density_derating() {
+    let mut sea = preset_by_id("cpu_heatsink");
+    sea.domain.grid_preset = GridPreset::Custom;
+    sea.domain.custom_cells = [30, 20, 16];
+    sea.domain.altitude_m = 0.0;
+
+    let mut high_alt = sea.clone();
+    high_alt.domain.altitude_m = 3000.0;
+
+    let rho_sea = sea.domain.fluid().density;
+    let rho_alt = high_alt.domain.fluid().density;
+    assert!(
+        rho_alt < rho_sea * 0.78 && rho_alt > rho_sea * 0.70,
+        "Expected ~26% air density reduction at 3000 m ASL: sea={rho_sea:.3}, alt={rho_alt:.3}"
+    );
+
+    let mut sim_sea = SimulationEngine::new_cpu(&sea);
+    sim_sea.step_n(90, 6);
+    let t_sea = sim_sea.summary(&sea).max_temp_c;
+
+    let mut sim_alt = SimulationEngine::new_cpu(&high_alt);
+    sim_alt.step_n(90, 6);
+    let t_alt = sim_alt.summary(&high_alt).max_temp_c;
+
+    assert!(
+        t_alt > t_sea + 0.5,
+        "Thinner high-altitude air (3000 m) must yield higher CPU die temperature: sea={t_sea:.2} °C, 3000m={t_alt:.2} °C"
+    );
 }

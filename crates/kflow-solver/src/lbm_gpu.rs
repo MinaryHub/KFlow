@@ -62,9 +62,12 @@ pub struct GpuSolver {
     bind_group_ba: wgpu::BindGroup,
     bind_group_th_ab: wgpu::BindGroup,
     bind_group_th_ba: wgpu::BindGroup,
+    f_a_buf: wgpu::Buffer,
+    f_b_buf: wgpu::Buffer,
     macro_vel_p_buf: wgpu::Buffer,
     temp_a_buf: wgpu::Buffer,
     temp_b_buf: wgpu::Buffer,
+    temp_prev_buf: wgpu::Buffer,
     nut_buf: wgpu::Buffer,
     fan_swirl_alpha_buf: wgpu::Buffer,
     fan_swirl_alpha_host: Vec<[f32; 4]>,
@@ -185,7 +188,7 @@ impl GpuSolver {
         let mut cell_props = vec![[0.0f32; 4]; total];
         let mut presc_vel = vec![[0.0f32; 4]; total];
         let mut fan_swirl_alpha_host = vec![[0.0f32; 4]; total];
-        let mut thermal_props_host = vec![[0.0f32; 2]; total];
+        let mut thermal_props_host = vec![[0.0f32; 4]; total];
         let mut f_init = vec![0.0f32; total * Q];
         let mut macro_init = vec![[0.0f32; 4]; total];
         let mut temp_init = vec![project.domain.ambient_temp_c; total];
@@ -201,7 +204,12 @@ impl GpuSolver {
                 temp_init[i] = grid.prescribed_temp_c[i];
             }
             cell_info[i] = info;
-            thermal_props_host[i] = [grid.rho_cp[i], grid.contact_res_m2k_w[i]];
+            thermal_props_host[i] = [
+                grid.rho_cp[i],
+                grid.contact_res_m2k_w[i],
+                grid.k_aniso[i][0],
+                grid.k_aniso[i][1],
+            ];
             let prop_w = if ct == CELL_FAN_DISK {
                 grid.fan_pq[i][1]
             } else {
@@ -265,32 +273,40 @@ impl GpuSolver {
         let f_a_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("kflow f_a"),
             contents: bytemuck::cast_slice(&f_init),
-            usage: wgpu::BufferUsages::STORAGE,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
         let f_b_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("kflow f_b"),
             contents: bytemuck::cast_slice(&f_init),
-            usage: wgpu::BufferUsages::STORAGE,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
         let macro_vel_p_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("kflow macro_vel_p"),
             contents: bytemuck::cast_slice(&macro_init),
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
         });
         let temp_a_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("kflow temp_a"),
             contents: bytemuck::cast_slice(&temp_init),
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
         });
         let temp_b_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("kflow temp_b"),
             contents: bytemuck::cast_slice(&temp_init),
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
         });
         let nut_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("kflow nut"),
             contents: bytemuck::cast_slice(&vec![0.0f32; total]),
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
         });
         let fan_swirl_alpha_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("kflow fan_swirl_alpha"),
@@ -305,7 +321,7 @@ impl GpuSolver {
         let temp_prev_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("kflow temp_prev"),
             contents: bytemuck::cast_slice(&temp_init),
-            usage: wgpu::BufferUsages::STORAGE,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -505,9 +521,12 @@ impl GpuSolver {
             bind_group_ba,
             bind_group_th_ab,
             bind_group_th_ba,
+            f_a_buf,
+            f_b_buf,
             macro_vel_p_buf,
             temp_a_buf,
             temp_b_buf,
+            temp_prev_buf,
             nut_buf,
             fan_swirl_alpha_buf,
             fan_swirl_alpha_host,
@@ -519,6 +538,59 @@ impl GpuSolver {
 
     pub fn adapter_name(&self) -> &str {
         &self.adapter_name
+    }
+
+    /// Uploads full 3D checkpoint fields and equilibrium LBM populations back to GPU buffers.
+    pub fn restore_state(&mut self, fields: MacroFields, step_count: u64) {
+        let total = self.grid.dims[0] * self.grid.dims[1] * self.grid.dims[2];
+        if fields.dims != self.grid.dims || fields.temperature_c.len() != total {
+            return;
+        }
+        let inv_vs = 1.0 / self.scaling.vel_scale;
+        let inv_rho_cs2 =
+            3.0 / (self.scaling.rho_phys * self.scaling.vel_scale * self.scaling.vel_scale);
+        let mut f_buf = vec![0.0f32; total * Q];
+        let mut macro_buf = vec![[0.0f32; 4]; total];
+        for i in 0..total {
+            let v = fields.velocity[i];
+            macro_buf[i] = [v[0], v[1], v[2], fields.pressure_pa[i]];
+            let u_lb = [
+                (v[0] * inv_vs).clamp(-0.18, 0.18),
+                (v[1] * inv_vs).clamp(-0.18, 0.18),
+                (v[2] * inv_vs).clamp(-0.18, 0.18),
+            ];
+            let rho_lb = (1.0 + fields.pressure_pa[i] * inv_rho_cs2).clamp(0.85, 1.15);
+            for k in 0..Q {
+                f_buf[i * Q + k] = feq(k, rho_lb, u_lb);
+            }
+            self.fan_swirl_alpha_host[i][3] = fields.liquid_alpha[i];
+        }
+        self.queue
+            .write_buffer(&self.f_a_buf, 0, bytemuck::cast_slice(&f_buf));
+        self.queue
+            .write_buffer(&self.f_b_buf, 0, bytemuck::cast_slice(&f_buf));
+        self.queue
+            .write_buffer(&self.macro_vel_p_buf, 0, bytemuck::cast_slice(&macro_buf));
+        self.queue
+            .write_buffer(&self.temp_a_buf, 0, bytemuck::cast_slice(&fields.temperature_c));
+        self.queue
+            .write_buffer(&self.temp_b_buf, 0, bytemuck::cast_slice(&fields.temperature_c));
+        self.queue.write_buffer(
+            &self.temp_prev_buf,
+            0,
+            bytemuck::cast_slice(&fields.temperature_c),
+        );
+        self.queue
+            .write_buffer(&self.nut_buf, 0, bytemuck::cast_slice(&fields.eddy_viscosity));
+        self.queue.write_buffer(
+            &self.fan_swirl_alpha_buf,
+            0,
+            bytemuck::cast_slice(&self.fan_swirl_alpha_host),
+        );
+        self.f_parity = false;
+        self.t_parity = false;
+        self.fields = fields;
+        self.step_count = step_count;
     }
 
     pub fn step_n(&mut self, n_steps: usize, thermal_substeps: usize) -> (f32, f32) {

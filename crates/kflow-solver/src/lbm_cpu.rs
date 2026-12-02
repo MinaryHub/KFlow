@@ -295,6 +295,35 @@ impl CpuSolver {
         self.scaling.wall_bl_enhancement = enabled;
     }
 
+    /// Restores full 3D macroscopic fields and re-initializes equilibrium LBM populations from a checkpoint.
+    pub fn restore_state(&mut self, fields: MacroFields, step_count: u64) {
+        let total = self.grid.dims[0] * self.grid.dims[1] * self.grid.dims[2];
+        if fields.dims != self.grid.dims || fields.temperature_c.len() != total {
+            return;
+        }
+        let inv_vs = 1.0 / self.scaling.vel_scale;
+        let inv_rho_cs2 = 3.0 / (self.scaling.rho_phys * self.scaling.vel_scale * self.scaling.vel_scale);
+        for i in 0..total {
+            let v = fields.velocity[i];
+            let u_lb = [
+                (v[0] * inv_vs).clamp(-0.18, 0.18),
+                (v[1] * inv_vs).clamp(-0.18, 0.18),
+                (v[2] * inv_vs).clamp(-0.18, 0.18),
+            ];
+            let rho_lb = (1.0 + fields.pressure_pa[i] * inv_rho_cs2).clamp(0.85, 1.15);
+            for k in 0..Q {
+                let f = feq(k, rho_lb, u_lb);
+                self.f_curr[i][k] = f;
+                self.f_next[i][k] = f;
+            }
+        }
+        self.temp_next.copy_from_slice(&fields.temperature_c);
+        self.temp_prev_step.copy_from_slice(&fields.temperature_c);
+        self.age_next.copy_from_slice(&fields.air_age_s);
+        self.fields = fields;
+        self.step_count = step_count;
+    }
+
     /// Advances `n_steps` of coupled D3Q19 fluid LBM + Rotating Fan + VOF + CHT/Radiation + Species + Air-Age.
     pub fn step_n(&mut self, n_steps: usize, thermal_substeps: usize) -> (f32, f32) {
         let mut vel_res = 0.0f32;
@@ -830,14 +859,19 @@ impl CpuSolver {
                             continue;
                         }
 
+                        let k_p_ax = if ct == CELL_SOLID {
+                            k_p * grid.k_aniso[idx][if axis == 2 { 1 } else { 0 }]
+                        } else {
+                            k_p
+                        };
                         let mut k_nb = if ct_nb == CELL_SOLID {
-                            grid.conductivity[nb]
+                            grid.conductivity[nb] * grid.k_aniso[nb][if axis == 2 { 1 } else { 0 }]
                         } else {
                             grid.conductivity[nb] + rho_cp * nut[nb] * inv_prt
                         };
 
                         let is_solid_fluid = (ct == CELL_SOLID) != (ct_nb == CELL_SOLID);
-                        let mut k_harm = (2.0 * k_p * k_nb) / (k_p + k_nb).max(1e-12);
+                        let mut k_harm = (2.0 * k_p_ax * k_nb) / (k_p_ax + k_nb).max(1e-12);
                         if bl_enhance && is_solid_fluid {
                             let fl_idx = if ct == CELL_SOLID { nb } else { idx };
                             let vf = vel[fl_idx];
@@ -849,7 +883,7 @@ impl CpuSolver {
                                     + rho_cp * nut[fl_idx] * inv_prt;
                                 if ct == CELL_SOLID {
                                     k_nb = k_fl_eff;
-                                    k_harm = (2.0 * k_p * k_nb) / (k_p + k_nb).max(1e-12);
+                                    k_harm = (2.0 * k_p_ax * k_nb) / (k_p_ax + k_nb).max(1e-12);
                                 } else {
                                     k_harm =
                                         (2.0 * k_fl_eff * k_nb) / (k_fl_eff + k_nb).max(1e-12);
@@ -857,8 +891,15 @@ impl CpuSolver {
                             }
                         }
 
-                        // Thermal Interface Material (TIM) contact resistance across distinct solid parts
-                        let d_face = if ct == CELL_SOLID
+                        // External Convection Robin Wall (`part_index == u16::MAX` & fixed_temp & R_ext = 1/h)
+                        // OR Thermal Interface Material (TIM) contact resistance across distinct solid parts.
+                        let d_face = if ct_nb == CELL_SOLID
+                            && grid.part_index[nb] == u16::MAX
+                            && grid.fixed_temp_mask[nb] != 0
+                            && grid.contact_res_m2k_w[nb] > 0.0
+                        {
+                            area / (0.5 * dx / k_p_ax.max(1e-12) + grid.contact_res_m2k_w[nb])
+                        } else if ct == CELL_SOLID
                             && ct_nb == CELL_SOLID
                             && grid.part_index[idx] != u16::MAX
                             && grid.part_index[nb] != u16::MAX

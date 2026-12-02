@@ -25,7 +25,7 @@ fn test_mcp_full_cfd_workflow() {
         }))
         .expect("tools reply");
     let list = tools["result"]["tools"].as_array().expect("tools array");
-    assert!(list.len() >= 21, "expected >= 21 MCP tools, got {}", list.len());
+    assert!(list.len() >= 22, "expected >= 22 MCP tools, got {}", list.len());
 
     // 3. Load room HVAC preset on Fast grid + run 40 steps
     let load = router
@@ -48,7 +48,7 @@ fn test_mcp_full_cfd_workflow() {
             "method": "tools/call",
             "params": {
                 "name": "configure_domain",
-                "arguments": { "grid_preset": "fast", "backend": "cpu" }
+                "arguments": { "grid_preset": "fast", "backend": "cpu", "altitude_m": 1500.0 }
             }
         }))
         .expect("cfg reply");

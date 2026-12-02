@@ -4,7 +4,7 @@
 use std::fmt::Write as _;
 
 use glam::Vec3;
-use kflow_model::{find_solid, Language, PartRole, PartThermalMode, Project, ScenarioCategory};
+use kflow_model::{Language, PartRole, PartThermalMode, Project, ScenarioCategory};
 use serde::{Deserialize, Serialize};
 
 use crate::lbm_cpu::{MacroFields, SIGMA_SB};
@@ -1005,7 +1005,7 @@ pub fn summarize_simulation(
         if matches!(thermal, PartThermalMode::Adiabatic) {
             continue;
         }
-        let mat = find_solid(material_id);
+        let mat = project.find_solid(material_id);
         let watts = match thermal {
             PartThermalMode::HeatPower { watts } => *watts,
             _ => 0.0,

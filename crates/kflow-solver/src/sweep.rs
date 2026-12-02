@@ -216,15 +216,55 @@ pub fn run_parametric_sweep(
     steps: usize,
     use_fast_grid: bool,
 ) -> Vec<SweepRow> {
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    run_parametric_sweep_with_progress(
+        base,
+        param,
+        values,
+        steps,
+        use_fast_grid,
+        &cancel,
+        |_, _| {},
+    )
+}
+
+/// Cancellable parametric sweep with live `(completed, total)` progress reporting for background workers.
+pub fn run_parametric_sweep_with_progress(
+    base: &Project,
+    param: SweepParam,
+    values: &[f32],
+    steps: usize,
+    use_fast_grid: bool,
+    cancel: &std::sync::atomic::AtomicBool,
+    mut on_progress: impl FnMut(usize, usize),
+) -> Vec<SweepRow> {
+    use std::sync::atomic::Ordering;
+
     let n_steps = steps.clamp(20, 600);
-    let mut rows = Vec::with_capacity(values.len());
-    for &val in values {
+    let total = values.len();
+    let mut rows = Vec::with_capacity(total);
+    on_progress(0, total);
+    for (idx, &val) in values.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
         let mut proj = apply_sweep_param(base, param, val);
         if use_fast_grid {
             proj.domain.grid_preset = GridPreset::Fast;
         }
         let mut engine = SimulationEngine::new_cpu(&proj);
-        engine.step_n(n_steps, 6);
+        let mut done = 0usize;
+        while done < n_steps {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let chunk = (n_steps - done).min(20);
+            engine.step_n(chunk, 6);
+            done += chunk;
+        }
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
         let sum = engine.summary(&proj);
         rows.push(SweepRow {
             param_value: val,
@@ -236,8 +276,137 @@ pub fn run_parametric_sweep(
             fan_flow_cfm: sum.fan_flow_cfm,
             verdict: sum.overall_verdict,
         });
+        on_progress(idx + 1, total);
     }
     rows
+}
+
+/// Single grid resolution point in a Fast → Standard → Fine Grid-Independence Study.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GridStudyRow {
+    pub preset_label: String,
+    pub dims: [usize; 3],
+    pub cell_size_mm: f32,
+    pub max_temp_c: f32,
+    pub thermal_resistance_k_w: Option<f32>,
+    pub pressure_drop_pa: f32,
+    /// Roache Grid Convergence Index estimate (%) relative to previous coarser mesh.
+    pub gci_pct: Option<f32>,
+}
+
+/// Runs a 3-level Grid-Independence Study (`Fast → Standard → Fine`) with Roache GCI estimate.
+pub fn run_grid_independence_study(
+    base: &Project,
+    steps: usize,
+    cancel: &std::sync::atomic::AtomicBool,
+    mut on_progress: impl FnMut(usize, usize),
+) -> Vec<GridStudyRow> {
+    use std::sync::atomic::Ordering;
+
+    let presets = [
+        ("Fast", GridPreset::Fast),
+        ("Standard", GridPreset::Standard),
+        ("Fine", GridPreset::Fine),
+    ];
+    let n_steps = steps.clamp(30, 600);
+    let mut rows: Vec<GridStudyRow> = Vec::with_capacity(presets.len());
+    on_progress(0, presets.len());
+
+    for (idx, (label, preset)) in presets.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let mut proj = base.clone();
+        proj.domain.grid_preset = *preset;
+        let (dims, dx) = proj.domain.resolved_grid();
+        let mut engine = SimulationEngine::new_cpu(&proj);
+        let mut done = 0usize;
+        while done < n_steps {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let chunk = (n_steps - done).min(20);
+            engine.step_n(chunk, 6);
+            done += chunk;
+        }
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let sum = engine.summary(&proj);
+        let gci_pct = rows.last().map(|prev| {
+            let r = (prev.cell_size_mm / (dx * 1000.0).max(1e-4)).max(1.05);
+            let denom = (r * r - 1.0).max(0.25);
+            let rel_err =
+                (sum.max_temp_c - prev.max_temp_c).abs() / sum.max_temp_c.abs().max(1.0);
+            1.25 * rel_err / denom * 100.0
+        });
+        rows.push(GridStudyRow {
+            preset_label: (*label).to_string(),
+            dims,
+            cell_size_mm: dx * 1000.0,
+            max_temp_c: sum.max_temp_c,
+            thermal_resistance_k_w: sum.thermal_resistance_k_w,
+            pressure_drop_pa: sum.pressure_drop_pa,
+            gci_pct,
+        });
+        on_progress(idx + 1, presets.len());
+    }
+    rows
+}
+
+/// Exports grid-independence study rows as CSV.
+pub fn export_grid_study_csv(rows: &[GridStudyRow]) -> String {
+    let mut out = String::from(
+        "preset,nx,ny,nz,cell_size_mm,max_temp_C,thermal_resistance_K_W,pressure_drop_Pa,gci_pct\n",
+    );
+    for r in rows {
+        let rth = r
+            .thermal_resistance_k_w
+            .map(|v| format!("{v:.4}"))
+            .unwrap_or_default();
+        let gci = r.gci_pct.map(|v| format!("{v:.3}")).unwrap_or_default();
+        let _ = writeln!(
+            out,
+            "{},{},{},{},{:.3},{:.3},{},{:.4},{}",
+            r.preset_label,
+            r.dims[0],
+            r.dims[1],
+            r.dims[2],
+            r.cell_size_mm,
+            r.max_temp_c,
+            rth,
+            r.pressure_drop_pa,
+            gci
+        );
+    }
+    out
+}
+
+/// Exports multi-probe time-history (`T(t)` for every thermocouple) as CSV.
+pub fn export_probe_history_csv(
+    project: &Project,
+    history: &[crate::checkpoint::ProbeHistoryPoint],
+) -> String {
+    let mut out = String::from("step,sim_time_s");
+    for p in &project.probes {
+        let clean = p.name.replace(',', "_");
+        let _ = write!(out, ",{clean}_C");
+    }
+    out.push('\n');
+    for pt in history {
+        let _ = write!(out, "{},{:.4}", pt.step, pt.sim_time_s);
+        for p in &project.probes {
+            let val = pt
+                .readings
+                .iter()
+                .find(|(id, _)| *id == p.id)
+                .map(|(_, t)| format!("{t:.3}"))
+                .unwrap_or_default();
+            let _ = write!(out, ",{val}");
+        }
+        out.push('\n');
+    }
+    out
 }
 
 /// Exports parametric sweep results as a spreadsheet-ready CSV table.

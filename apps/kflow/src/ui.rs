@@ -2,14 +2,14 @@
 
 use egui::{Align, Color32, CornerRadius, Frame, Layout, Margin, Rect, RichText, Sense, Stroke, Vec2};
 use kflow_model::{
-    builtin_fluids, builtin_solids, help_topic, list_presets, parse_quantity, FaceBoundary, FaceId,
-    GridPreset, Language, PartRole, PartShape, PartThermalMode, Project, QuantityKind,
-    SolverBackendPref, TurbulenceModel,
+    builtin_fluids, help_topic, list_presets, parse_quantity, FaceBoundary, FaceId, GridPreset,
+    Language, PartRole, PartShape, PartThermalMode, Project, QuantityKind, SolidMaterial,
+    SolverBackendPref, TurbulenceModel, WarningSeverity,
 };
 use kflow_render::{OrbitCamera, PartShadeMode, SliceAxis, ViewportSettings};
 use kflow_solver::{
-    ColormapKind, FieldKind, PointProbe, ResidualPoint, SafetyVerdict, SimulationSummary,
-    SweepParam, SweepRow,
+    ColormapKind, FieldKind, GridStudyRow, PointProbe, ProbeHistoryPoint, ResidualPoint,
+    SafetyVerdict, SimulationSummary, SweepParam, SweepRow,
 };
 
 use crate::theme::Palette;
@@ -75,6 +75,12 @@ pub enum UiAction {
     RemoveProbe(u64),
     RunParametricSweep,
     ExportSweepCsv,
+    RunGridStudy,
+    ExportGridStudyCsv,
+    ExportProbeHistoryCsv,
+    CancelWorker,
+    FixMmToMeters,
+    MarkGeomDirty,
 }
 
 pub struct UiState {
@@ -103,6 +109,15 @@ pub struct UiState {
     pub sweep_values_str: String,
     pub sweep_steps: usize,
     pub sweep_results: Vec<SweepRow>,
+    pub grid_steps: usize,
+    pub grid_results: Vec<GridStudyRow>,
+    pub worker_busy: Option<&'static str>,
+    pub worker_progress: Option<(usize, usize)>,
+    pub custom_mat_name: String,
+    pub custom_mat_k_xy: f32,
+    pub custom_mat_k_z: f32,
+    pub custom_mat_rho: f32,
+    pub custom_mat_cp: f32,
 }
 
 impl Default for UiState {
@@ -133,6 +148,15 @@ impl Default for UiState {
             sweep_values_str: SweepParam::InletVelocity.default_values_str().into(),
             sweep_steps: 80,
             sweep_results: Vec::new(),
+            grid_steps: 70,
+            grid_results: Vec::new(),
+            worker_busy: None,
+            worker_progress: None,
+            custom_mat_name: "Custom PCB / Alloy".into(),
+            custom_mat_k_xy: 35.0,
+            custom_mat_k_z: 1.0,
+            custom_mat_rho: 2200.0,
+            custom_mat_cp: 950.0,
         }
     }
 }
@@ -147,6 +171,7 @@ pub fn draw_shell(
     camera: &mut OrbitCamera,
     summary: &SimulationSummary,
     history: &[ResidualPoint],
+    probe_history: &[ProbeHistoryPoint],
     viewport_tex_id: egui::TextureId,
     actions: &mut Vec<UiAction>,
 ) -> Rect {
@@ -422,7 +447,17 @@ pub fn draw_shell(
                             draw_step_physics(ui, pal, state, project, actions, ko);
                         }
                         WizardStep::RunMonitor => {
-                            draw_step_run_monitor(ui, pal, state, project, summary, history, actions, ko);
+                            draw_step_run_monitor(
+                                ui,
+                                pal,
+                                state,
+                                project,
+                                summary,
+                                history,
+                                probe_history,
+                                actions,
+                                ko,
+                            );
                         }
                         WizardStep::ResultsReport => {
                             draw_step_results(ui, pal, state, project, summary, actions, ko);
@@ -447,6 +482,41 @@ pub fn draw_shell(
                 Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
                 Color32::WHITE,
             );
+
+            // Floating 3D Virtual Thermocouple Labels projected into viewport screen-space
+            if view.show_probes && !summary.probe_readings.is_empty() {
+                let aspect = rect.width() / rect.height().max(1.0);
+                let painter = ui.painter().with_clip_rect(rect);
+                for pr in &summary.probe_readings {
+                    if let Some(uv) = camera.project_to_uv(pr.probe.position, aspect) {
+                        let px = rect.left() + uv[0] * rect.width();
+                        let py = rect.top() + uv[1] * rect.height() - 18.0;
+                        let text = format!("{}: {:.1} °C", pr.name, pr.probe.temperature_c);
+                        let galley = painter.layout_no_wrap(
+                            text,
+                            egui::FontId::monospace(11.0),
+                            Color32::WHITE,
+                        );
+                        let pad = Vec2::new(6.0, 3.0);
+                        let pill = Rect::from_center_size(
+                            egui::pos2(px, py),
+                            galley.size() + pad * 2.0,
+                        );
+                        painter.rect_filled(
+                            pill,
+                            CornerRadius::same(4),
+                            Color32::from_rgba_unmultiplied(15, 22, 34, 215),
+                        );
+                        painter.rect_stroke(
+                            pill,
+                            CornerRadius::same(4),
+                            Stroke::new(1.0, pal.accent),
+                            egui::StrokeKind::Outside,
+                        );
+                        painter.galley(pill.min + pad, galley, Color32::WHITE);
+                    }
+                }
+            }
 
             // Camera interaction (desktop mouse + Android multi-touch gestures)
             if resp.dragged() {
@@ -491,8 +561,17 @@ pub fn draw_shell(
             // Floating Bottom-Left Click-to-Probe Readout Card
             draw_probe_hud(ui, pal, rect, state, view, actions, ko);
 
-            // Floating Bottom-Right Colorbar Legend inside the viewport
-            draw_colorbar_hud(ui, pal, rect, view, state.field_min, state.field_max, ko);
+            // Floating Bottom-Right Colorbar Legend (with Manual Scale Lock)
+            draw_colorbar_hud(
+                ui,
+                pal,
+                rect,
+                view,
+                state.field_min,
+                state.field_max,
+                actions,
+                ko,
+            );
         });
 
     // Optional Contextual Help Modal
@@ -528,6 +607,48 @@ fn draw_step_model_kreate(
     actions: &mut Vec<UiAction>,
     ko: bool,
 ) {
+    let diags = project.diagnose_setup();
+    if !diags.is_empty() {
+        Frame::NONE
+            .fill(pal.caution.linear_multiply(0.14))
+            .stroke(Stroke::new(1.2, pal.caution))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::same(9))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new(if ko {
+                        "⚠ 사전 모델·설정 진단"
+                    } else {
+                        "⚠ Pre-Flight Setup Diagnostics"
+                    })
+                    .strong()
+                    .size(12.5)
+                    .color(pal.caution),
+                );
+                for w in &diags {
+                    let col = match w.severity {
+                        WarningSeverity::Warning => pal.caution,
+                        WarningSeverity::Info => pal.accent,
+                    };
+                    let msg = if ko { &w.message_ko } else { &w.message_en };
+                    ui.label(RichText::new(format!("• {msg}")).size(11.5).color(col));
+                    if w.suggest_mm_to_m
+                        && ui
+                            .small_button(if ko {
+                                "🔧 원클릭 mm → m (×0.001) 보정"
+                            } else {
+                                "🔧 1-Click mm → m (×0.001) Fix"
+                            })
+                            .clicked()
+                    {
+                        actions.push(UiAction::FixMmToMeters);
+                    }
+                }
+            });
+        ui.add_space(6.0);
+    }
+
     card(ui, pal, if ko { "🔗 Kreate 실시간 양방향 연동" } else { "🔗 Kreate Live Integration" }, Some("kreate_link"), state, |ui, state| {
         ui.horizontal_wrapped(|ui| {
             if ui
@@ -742,7 +863,7 @@ fn draw_step_fluid_domain(
     ko: bool,
 ) {
     let mut dirty = false;
-    card(ui, pal, if ko { "💧 작동 유체 (Working Fluid)" } else { "💧 Working Fluid" }, None, state, |ui, _| {
+    card(ui, pal, if ko { "💧 작동 유체 (Working Fluid)" } else { "💧 Working Fluid" }, None, state, |ui, state| {
         let fluids = builtin_fluids();
         let cur = project.domain.fluid();
         egui::ComboBox::from_id_salt("fluid_combo")
@@ -789,6 +910,23 @@ fn draw_step_fluid_domain(
                 .changed()
             {
                 dirty = true;
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label(if ko { "설치 고도 (해발고도)" } else { "Altitude (ASL)" });
+            if ui
+                .add(
+                    egui::DragValue::new(&mut project.domain.altitude_m)
+                        .speed(50.0)
+                        .range(0.0..=10_000.0)
+                        .suffix(" m"),
+                )
+                .changed()
+            {
+                dirty = true;
+            }
+            if ui.small_button("?").clicked() {
+                state.active_help = Some("altitude");
             }
         });
     });
@@ -875,14 +1013,14 @@ fn draw_step_boundary_heat(
     ko: bool,
 ) {
     let mut dirty = false;
-    card(ui, pal, if ko { "🌬 외곽 6면 경계조건" } else { "🌬 Outer Domain Boundaries" }, None, state, |ui, _| {
+    card(ui, pal, if ko { "🌬 외곽 6면 경계조건" } else { "🌬 Outer Domain Boundaries" }, Some("robin_bc"), state, |ui, _| {
         for face in FaceId::ALL {
             let bc = project.domain.boundaries.get_mut(face);
             ui.horizontal(|ui| {
                 ui.label(RichText::new(face.label(ko)).size(12.0));
                 egui::ComboBox::from_id_salt(("face_bc", face))
                     .selected_text(bc.kind_label(ko))
-                    .width(155.0)
+                    .width(165.0)
                     .show_ui(ui, |ui| {
                         let amb = project.domain.ambient_temp_c;
                         if ui
@@ -929,6 +1067,29 @@ fn draw_step_boundary_heat(
                             .clicked()
                         {
                             *bc = FaceBoundary::NoSlipIsothermal { temperature_c: amb };
+                            dirty = true;
+                        }
+                        if ui
+                            .selectable_label(
+                                matches!(bc, FaceBoundary::NoSlipConvection { .. }),
+                                if ko { "외부 대류 벽면 (h_ext)" } else { "Convection Wall (h)" },
+                            )
+                            .clicked()
+                        {
+                            *bc = FaceBoundary::NoSlipConvection {
+                                h_w_m2k: 10.0,
+                                ambient_temp_c: amb,
+                            };
+                            dirty = true;
+                        }
+                        if ui
+                            .selectable_label(
+                                matches!(bc, FaceBoundary::NoSlipHeatFlux { .. }),
+                                if ko { "열유속 벽면 (W/m²)" } else { "Heat Flux Wall (q'')" },
+                            )
+                            .clicked()
+                        {
+                            *bc = FaceBoundary::NoSlipHeatFlux { flux_w_m2: 500.0 };
                             dirty = true;
                         }
                         if ui
@@ -985,13 +1146,48 @@ fn draw_step_boundary_heat(
                             .changed();
                     });
                 }
+                FaceBoundary::NoSlipConvection {
+                    h_w_m2k,
+                    ambient_temp_c,
+                } => {
+                    ui.horizontal(|ui| {
+                        ui.add_space(12.0);
+                        ui.label("h:");
+                        dirty |= ui
+                            .add(
+                                egui::DragValue::new(h_w_m2k)
+                                    .speed(0.5)
+                                    .range(0.1..=5000.0)
+                                    .suffix(" W/m²K"),
+                            )
+                            .changed();
+                        ui.label("T∞:");
+                        dirty |= ui
+                            .add(egui::DragValue::new(ambient_temp_c).speed(0.5).suffix(" °C"))
+                            .changed();
+                    });
+                }
+                FaceBoundary::NoSlipHeatFlux { flux_w_m2 } => {
+                    ui.horizontal(|ui| {
+                        ui.add_space(12.0);
+                        ui.label("q'':");
+                        dirty |= ui
+                            .add(
+                                egui::DragValue::new(flux_w_m2)
+                                    .speed(10.0)
+                                    .range(-100_000.0..=500_000.0)
+                                    .suffix(" W/m²"),
+                            )
+                            .changed();
+                    });
+                }
                 _ => {}
             }
         }
     });
 
     ui.add_space(6.0);
-    card(ui, pal, if ko { "🔥 부품별 재질 · 발열(W) · 팬 설정" } else { "🔥 Parts · Materials · Heat Sources" }, None, state, |ui, state| {
+    card(ui, pal, if ko { "🔥 부품별 재질 · 발열(W) · 팬 설정" } else { "🔥 Parts · Materials · Heat Sources" }, Some("anisotropic_pcb"), state, |ui, state| {
         ui.label(
             RichText::new(if ko {
                 "3D 뷰에서 부품을 클릭하거나 아래 목록에서 선택하세요."
@@ -1001,7 +1197,7 @@ fn draw_step_boundary_heat(
             .size(11.5)
             .color(pal.text_muted),
         );
-        let solids = builtin_solids();
+        let solids = project.all_solids();
         let mut remove_id = None;
         let mut duplicate_id = None;
 
@@ -1139,7 +1335,11 @@ fn draw_step_boundary_heat(
                                 material_id,
                                 thermal,
                             } => {
-                                let cur_m = kflow_model::find_solid(material_id);
+                                let cur_m = solids
+                                    .iter()
+                                    .find(|s| s.id == *material_id)
+                                    .cloned()
+                                    .unwrap_or_else(|| kflow_model::find_solid(material_id));
                                 egui::ComboBox::from_id_salt(("mat", part.id))
                                     .selected_text(if ko { &cur_m.name_ko } else { &cur_m.name_en })
                                     .width(250.0)
@@ -1155,10 +1355,14 @@ fn draw_step_boundary_heat(
                                             }
                                         }
                                     });
+                                let k_str = if let Some([kx, _, kz]) = cur_m.k_xyz {
+                                    format!("k_xy={kx:.1} / k_z={kz:.2}")
+                                } else {
+                                    format!("k={:.1}", cur_m.thermal_conductivity)
+                                };
                                 ui.label(
                                     RichText::new(format!(
-                                        "k = {:.1} W/m·K  |  ρ·cp = {:.2e} J/m³K  |  ε = {:.2}",
-                                        cur_m.thermal_conductivity,
+                                        "{k_str} W/m·K | ρ·cp={:.2e} | ε={:.2}",
                                         cur_m.density * cur_m.specific_heat,
                                         cur_m.emissivity
                                     ))
@@ -1373,7 +1577,14 @@ fn draw_step_boundary_heat(
                         }
 
                         ui.add_space(4.0);
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .button(if ko { "↻ 90° Z회전" } else { "↻ Rot 90° Z" })
+                                .clicked()
+                            {
+                                part.shape.rotate_z_90();
+                                dirty = true;
+                            }
                             if ui
                                 .button(if ko { "📋 복제" } else { "📋 Duplicate" })
                                 .clicked()
@@ -1381,7 +1592,7 @@ fn draw_step_boundary_heat(
                                 duplicate_id = Some(part.id);
                             }
                             if ui
-                                .button(RichText::new(if ko { "🗑 부품 삭제" } else { "🗑 Remove Part" }).color(pal.critical))
+                                .button(RichText::new(if ko { "🗑 삭제" } else { "🗑 Remove" }).color(pal.critical))
                                 .clicked()
                             {
                                 remove_id = Some(part.id);
@@ -1403,6 +1614,82 @@ fn draw_step_boundary_heat(
             view.selected_part_id = None;
             dirty = true;
         }
+
+        ui.add_space(6.0);
+        egui::CollapsingHeader::new(if ko {
+            "➕ 커스텀 고체 재질 등록 (등방/이방성 k_xy·k_z)"
+        } else {
+            "➕ Register Custom Solid Material (k_xy / k_z)"
+        })
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(if ko { "이름" } else { "Name" });
+                ui.add(egui::TextEdit::singleline(&mut state.custom_mat_name).desired_width(160.0));
+            });
+            ui.horizontal(|ui| {
+                ui.label("k_xy:");
+                ui.add(
+                    egui::DragValue::new(&mut state.custom_mat_k_xy)
+                        .speed(0.5)
+                        .range(0.05..=2000.0)
+                        .suffix(" W/mK"),
+                );
+                ui.label("k_z:");
+                ui.add(
+                    egui::DragValue::new(&mut state.custom_mat_k_z)
+                        .speed(0.1)
+                        .range(0.05..=2000.0)
+                        .suffix(" W/mK"),
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.label("ρ:");
+                ui.add(
+                    egui::DragValue::new(&mut state.custom_mat_rho)
+                        .speed(50.0)
+                        .range(100.0..=25_000.0),
+                );
+                ui.label("cp:");
+                ui.add(
+                    egui::DragValue::new(&mut state.custom_mat_cp)
+                        .speed(20.0)
+                        .range(100.0..=5000.0),
+                );
+            });
+            if ui
+                .small_button(if ko { "+ 재질 목록에 추가" } else { "+ Add Material" })
+                .clicked()
+            {
+                let idx = project.custom_solids.len() + 1;
+                let id = format!("custom_mat_{idx}");
+                let name = if state.custom_mat_name.trim().is_empty() {
+                    format!("Custom #{idx}")
+                } else {
+                    state.custom_mat_name.trim().to_string()
+                };
+                let k_xy = state.custom_mat_k_xy.max(0.05);
+                let k_z = state.custom_mat_k_z.max(0.05);
+                let is_aniso = (k_xy - k_z).abs() > 0.01;
+                project.custom_solids.push(SolidMaterial {
+                    id,
+                    name_ko: name.clone(),
+                    name_en: name,
+                    thermal_conductivity: (k_xy * k_z).sqrt(),
+                    k_xyz: is_aniso.then_some([k_xy, k_xy, k_z]),
+                    density: state.custom_mat_rho.max(100.0),
+                    specific_heat: state.custom_mat_cp.max(100.0),
+                    emissivity: 0.80,
+                    warning_temp_c: 95.0,
+                    max_temp_c: 125.0,
+                    color_rgb: [0.46, 0.56, 0.68],
+                });
+                state.status_banner = if ko {
+                    format!("커스텀 재질 등록 완료 (총 {}개)", project.custom_solids.len())
+                } else {
+                    format!("Registered custom solid ({} total)", project.custom_solids.len())
+                };
+            }
+        });
     });
 
     if dirty {
@@ -1634,6 +1921,7 @@ fn draw_step_run_monitor(
     project: &Project,
     summary: &SimulationSummary,
     history: &[ResidualPoint],
+    probe_history: &[ProbeHistoryPoint],
     actions: &mut Vec<UiAction>,
     ko: bool,
 ) {
@@ -1779,6 +2067,13 @@ fn draw_step_run_monitor(
             {
                 actions.push(UiAction::AddCenterProbe);
             }
+            if !probe_history.is_empty()
+                && ui
+                    .small_button(if ko { "이력 CSV" } else { "History CSV" })
+                    .clicked()
+            {
+                actions.push(UiAction::ExportProbeHistoryCsv);
+            }
         });
         ui.add_space(4.0);
         if summary.probe_readings.is_empty() {
@@ -1811,6 +2106,10 @@ fn draw_step_run_monitor(
                         );
                     });
                 });
+            }
+            if probe_history.len() >= 2 {
+                ui.add_space(6.0);
+                draw_multi_probe_chart(ui, pal, project, probe_history, ko);
             }
         }
     });
@@ -1952,8 +2251,18 @@ fn draw_step_results(
                     .color(Color32::WHITE),
             )
             .fill(pal.accent);
-            if ui.add(run_btn).clicked() {
+            if ui
+                .add_enabled(state.worker_busy.is_none(), run_btn)
+                .clicked()
+            {
                 actions.push(UiAction::RunParametricSweep);
+            }
+            if state.worker_busy == Some("sweep")
+                && ui
+                    .button(RichText::new(if ko { "⏹ 취소" } else { "⏹ Cancel" }).color(pal.critical))
+                    .clicked()
+            {
+                actions.push(UiAction::CancelWorker);
             }
             if !state.sweep_results.is_empty()
                 && ui.button(if ko { "CSV 저장" } else { "Save CSV" }).clicked()
@@ -1961,6 +2270,20 @@ fn draw_step_results(
                 actions.push(UiAction::ExportSweepCsv);
             }
         });
+        if state.worker_busy == Some("sweep") {
+            if let Some((done, total)) = state.worker_progress {
+                let frac = if total > 0 {
+                    done as f32 / total as f32
+                } else {
+                    0.0
+                };
+                ui.add(
+                    egui::ProgressBar::new(frac)
+                        .text(format!("{done} / {total}"))
+                        .animate(true),
+                );
+            }
+        }
         if !state.sweep_results.is_empty() {
             ui.add_space(4.0);
             egui::Grid::new("sweep_res_grid")
@@ -1994,6 +2317,105 @@ fn draw_step_results(
                 });
         }
     });
+
+    ui.add_space(6.0);
+    card(
+        ui,
+        pal,
+        if ko {
+            "🔬 격자 독립성 검증 (GCI · Fast→Fine)"
+        } else {
+            "🔬 Grid-Independence Study (GCI)"
+        },
+        Some("grid_study"),
+        state,
+        |ui, state| {
+            ui.horizontal(|ui| {
+                ui.label(if ko { "레벨당 스텝" } else { "Steps/lvl" });
+                ui.add(egui::Slider::new(&mut state.grid_steps, 40..=160));
+            });
+            ui.horizontal(|ui| {
+                let btn = egui::Button::new(
+                    RichText::new(if ko { "▶ 격자 검증 실행" } else { "▶ Run Grid Study" })
+                        .strong()
+                        .color(Color32::WHITE),
+                )
+                .fill(pal.accent);
+                if ui.add_enabled(state.worker_busy.is_none(), btn).clicked() {
+                    actions.push(UiAction::RunGridStudy);
+                }
+                if state.worker_busy == Some("grid")
+                    && ui
+                        .button(
+                            RichText::new(if ko { "⏹ 취소" } else { "⏹ Cancel" }).color(pal.critical),
+                        )
+                        .clicked()
+                {
+                    actions.push(UiAction::CancelWorker);
+                }
+                if !state.grid_results.is_empty()
+                    && ui.button(if ko { "CSV 저장" } else { "Save CSV" }).clicked()
+                {
+                    actions.push(UiAction::ExportGridStudyCsv);
+                }
+            });
+            if state.worker_busy == Some("grid") {
+                if let Some((done, total)) = state.worker_progress {
+                    let frac = if total > 0 {
+                        done as f32 / total as f32
+                    } else {
+                        0.0
+                    };
+                    ui.add(
+                        egui::ProgressBar::new(frac)
+                            .text(format!("{done} / {total}"))
+                            .animate(true),
+                    );
+                }
+            }
+            if !state.grid_results.is_empty() {
+                ui.add_space(4.0);
+                egui::Grid::new("grid_study_res_grid")
+                    .num_columns(5)
+                    .striped(true)
+                    .spacing([8.0, 3.0])
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(if ko { "격자" } else { "Mesh" }).strong().size(11.0));
+                        ui.label(RichText::new("Δx").strong().size(11.0));
+                        ui.label(RichText::new("T_max").strong().size(11.0));
+                        ui.label(RichText::new("ΔP").strong().size(11.0));
+                        ui.label(RichText::new("GCI").strong().size(11.0));
+                        ui.end_row();
+                        for r in &state.grid_results {
+                            ui.label(RichText::new(&r.preset_label).size(11.0));
+                            ui.label(
+                                RichText::new(format!("{:.2}mm", r.cell_size_mm))
+                                    .monospace()
+                                    .size(11.0),
+                            );
+                            ui.label(
+                                RichText::new(format!("{:.1}°C", r.max_temp_c))
+                                    .monospace()
+                                    .size(11.0),
+                            );
+                            ui.label(
+                                RichText::new(format!("{:.1}Pa", r.pressure_drop_pa))
+                                    .monospace()
+                                    .size(11.0),
+                            );
+                            let (gci_txt, gci_col) = match r.gci_pct {
+                                Some(v) if v < 3.0 => (format!("{v:.1}%"), pal.safe),
+                                Some(v) if v < 8.0 => (format!("{v:.1}%"), pal.caution),
+                                Some(v) => (format!("{v:.1}%"), pal.critical),
+                                None => ("-".into(), pal.text_muted),
+                            };
+                            ui.label(RichText::new(gci_txt).monospace().size(11.0).color(gci_col));
+                            ui.end_row();
+                        }
+                    });
+            }
+        },
+    );
 
     ui.add_space(6.0);
     card(ui, pal, if ko { "💡 설계 개선 조언" } else { "💡 Design Advice" }, Some("nusselt"), state, |ui, _| {
@@ -2229,17 +2651,19 @@ fn draw_probe_hud(
         });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_colorbar_hud(
     ui: &mut egui::Ui,
     pal: Palette,
     vp_rect: Rect,
-    view: &ViewportSettings,
+    view: &mut ViewportSettings,
     v_min: f32,
     v_max: f32,
+    actions: &mut Vec<UiAction>,
     ko: bool,
 ) {
-    let w = 210.0f32;
-    let h = 58.0f32;
+    let w = 228.0f32;
+    let h = if view.scale_lock { 82.0f32 } else { 60.0f32 };
     let pos = egui::pos2(vp_rect.right() - w - 12.0, vp_rect.bottom() - h - 12.0);
     egui::Area::new(egui::Id::new("kflow_colorbar"))
         .fixed_pos(pos)
@@ -2251,13 +2675,35 @@ fn draw_colorbar_hud(
                 .inner_margin(Margin::symmetric(10, 7))
                 .show(ui, |ui| {
                     ui.set_width(w - 20.0);
-                    ui.label(
-                        RichText::new(view.field.label(ko))
-                            .strong()
-                            .size(11.5)
-                            .color(pal.text),
-                    );
-                    let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(w - 22.0, 12.0), Sense::hover());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(view.field.label(ko))
+                                .strong()
+                                .size(11.5)
+                                .color(pal.text),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let lock_lbl = if view.scale_lock { "🔒" } else { "🔓" };
+                            if ui
+                                .small_button(lock_lbl)
+                                .on_hover_text(if ko {
+                                    "컬러바 범위 수동 잠금 (설계안 A/B 동일 스케일 비교)"
+                                } else {
+                                    "Lock colorbar min/max range for A/B comparisons"
+                                })
+                                .clicked()
+                            {
+                                view.scale_lock = !view.scale_lock;
+                                if view.scale_lock {
+                                    view.scale_min = v_min;
+                                    view.scale_max = (v_max).max(v_min + 0.1);
+                                }
+                                actions.push(UiAction::MarkGeomDirty);
+                            }
+                        });
+                    });
+                    let (bar_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(w - 22.0, 12.0), Sense::hover());
                     let segs = 32usize;
                     let seg_w = bar_rect.width() / segs as f32;
                     for s in 0..segs {
@@ -2274,22 +2720,121 @@ fn draw_colorbar_hud(
                         );
                         ui.painter().rect_filled(r, 0.0, col);
                     }
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(format!("{:.1}", v_min)).monospace().size(11.0));
-                        ui.with_layout(Layout::centered_and_justified(egui::Direction::LeftToRight), |ui| {
-                            ui.label(
-                                RichText::new(format!("{:.1} {}", 0.5 * (v_min + v_max), view.field.unit()))
-                                    .monospace()
-                                    .size(11.0)
-                                    .color(pal.text_muted),
+                    if view.scale_lock {
+                        ui.horizontal(|ui| {
+                            let mut changed = false;
+                            changed |= ui
+                                .add(egui::DragValue::new(&mut view.scale_min).speed(0.5))
+                                .changed();
+                            ui.label("~");
+                            changed |= ui
+                                .add(egui::DragValue::new(&mut view.scale_max).speed(0.5))
+                                .changed();
+                            ui.label(RichText::new(view.field.unit()).size(10.5).color(pal.text_muted));
+                            if changed {
+                                if view.scale_max <= view.scale_min + 0.01 {
+                                    view.scale_max = view.scale_min + 0.1;
+                                }
+                                actions.push(UiAction::MarkGeomDirty);
+                            }
+                        });
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(format!("{:.1}", v_min)).monospace().size(11.0));
+                            ui.with_layout(
+                                Layout::centered_and_justified(egui::Direction::LeftToRight),
+                                |ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{:.1} {}",
+                                            0.5 * (v_min + v_max),
+                                            view.field.unit()
+                                        ))
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(pal.text_muted),
+                                    );
+                                },
                             );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(format!("{:.1}", v_max)).monospace().size(11.0),
+                                );
+                            });
                         });
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(RichText::new(format!("{:.1}", v_max)).monospace().size(11.0));
-                        });
-                    });
+                    }
                 });
         });
+}
+
+fn draw_multi_probe_chart(
+    ui: &mut egui::Ui,
+    pal: Palette,
+    project: &Project,
+    history: &[ProbeHistoryPoint],
+    ko: bool,
+) {
+    let colors = [
+        Color32::from_rgb(56, 189, 248),
+        Color32::from_rgb(248, 113, 113),
+        Color32::from_rgb(74, 222, 128),
+        Color32::from_rgb(250, 204, 21),
+        Color32::from_rgb(192, 132, 252),
+    ];
+    ui.label(
+        RichText::new(if ko {
+            "센서 온도 시계열 T(t) (°C)"
+        } else {
+            "Probe Time-History T(t) (°C)"
+        })
+        .size(11.5)
+        .color(pal.text_muted),
+    );
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 68.0), Sense::hover());
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(4), pal.bg_panel);
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(4),
+        Stroke::new(1.0, pal.border),
+        egui::StrokeKind::Inside,
+    );
+
+    let mut lo = f32::INFINITY;
+    let mut hi = f32::NEG_INFINITY;
+    for pt in history {
+        for &(_, t) in &pt.readings {
+            lo = lo.min(t);
+            hi = hi.max(t);
+        }
+    }
+    if !lo.is_finite() || !hi.is_finite() {
+        return;
+    }
+    let span = (hi - lo).abs().max(0.5);
+    let n = history.len().max(2);
+    for (pi, probe) in project.probes.iter().enumerate() {
+        let col = colors[pi % colors.len()];
+        let pts: Vec<egui::Pos2> = history
+            .iter()
+            .enumerate()
+            .filter_map(|(i, pt)| {
+                let (_, t) = pt.readings.iter().find(|(id, _)| *id == probe.id)?;
+                let x = rect.left() + 4.0 + (rect.width() - 8.0) * (i as f32 / (n - 1) as f32);
+                let y = rect.bottom() - 4.0 - (rect.height() - 8.0) * ((*t - lo) / span);
+                Some(egui::pos2(x, y))
+            })
+            .collect();
+        if pts.len() >= 2 {
+            ui.painter().add(egui::Shape::line(pts, Stroke::new(1.7, col)));
+        }
+    }
+    ui.horizontal_wrapped(|ui| {
+        for (pi, probe) in project.probes.iter().enumerate() {
+            let col = colors[pi % colors.len()];
+            ui.label(RichText::new(format!("■ {}", probe.name)).size(10.5).color(col));
+        }
+    });
 }
 
 fn draw_sparkline(

@@ -1,5 +1,6 @@
 //! `kflow-solver`: Unified 3D Fluid Dynamics & Conjugate Heat Transfer Solver.
 
+pub mod checkpoint;
 pub mod lbm_cpu;
 pub mod lbm_gpu;
 pub mod post;
@@ -11,6 +12,10 @@ use std::sync::Arc;
 use kflow_model::{Project, SolverBackendPref};
 use serde::{Deserialize, Serialize};
 
+pub use checkpoint::{
+    load_checkpoint_bytes, load_checkpoint_file, save_checkpoint_bytes, save_checkpoint_file,
+    LoadedCheckpoint, ProbeHistoryPoint,
+};
 pub use lbm_cpu::{CpuSolver, LatticeScaling, MacroFields, SIGMA_SB};
 pub use lbm_gpu::GpuSolver;
 pub use post::{
@@ -20,7 +25,11 @@ pub use post::{
     PartThermalSummary, PointProbe, ProbeReading, SafetyVerdict, SimulationSummary,
     StreamlinePoint,
 };
-pub use sweep::{export_sweep_csv, run_parametric_sweep, SweepParam, SweepRow};
+pub use sweep::{
+    export_grid_study_csv, export_probe_history_csv, export_sweep_csv,
+    run_grid_independence_study, run_parametric_sweep, run_parametric_sweep_with_progress,
+    GridStudyRow, SweepParam, SweepRow,
+};
 pub use voxel::{
     VoxelGrid, CELL_FAN_DISK, CELL_FLUID, CELL_INLET, CELL_OUTLET, CELL_POROUS, CELL_SOLID,
 };
@@ -43,6 +52,7 @@ pub struct SimulationEngine {
     backend: ActiveBackend,
     backend_label: String,
     pub history: Vec<ResidualPoint>,
+    pub probe_history: Vec<ProbeHistoryPoint>,
 }
 
 impl SimulationEngine {
@@ -59,6 +69,7 @@ impl SimulationEngine {
                         backend_label: format!("GPU · {name}"),
                         backend: ActiveBackend::Gpu(Box::new(gpu)),
                         history: Vec::new(),
+                        probe_history: Vec::new(),
                     };
                 }
             } else if let Ok(gpu) = GpuSolver::try_new_headless(project, grid.clone()) {
@@ -67,6 +78,7 @@ impl SimulationEngine {
                     backend_label: label,
                     backend: ActiveBackend::Gpu(Box::new(gpu)),
                     history: Vec::new(),
+                    probe_history: Vec::new(),
                 };
             }
         }
@@ -76,6 +88,7 @@ impl SimulationEngine {
             backend_label: format!("CPU · Rayon ({threads} threads)"),
             backend: ActiveBackend::Cpu(Box::new(CpuSolver::new(project, grid))),
             history: Vec::new(),
+            probe_history: Vec::new(),
         }
     }
 
@@ -86,6 +99,7 @@ impl SimulationEngine {
             backend_label: format!("CPU · Rayon ({threads} threads)"),
             backend: ActiveBackend::Cpu(Box::new(CpuSolver::new(project, grid))),
             history: Vec::new(),
+            probe_history: Vec::new(),
         }
     }
 
@@ -122,6 +136,44 @@ impl SimulationEngine {
         match &self.backend {
             ActiveBackend::Gpu(g) => &g.scaling,
             ActiveBackend::Cpu(c) => &c.scaling,
+        }
+    }
+
+    /// Restores full 3D checkpoint fields and convergence/probe histories onto the active CPU or GPU solver.
+    pub fn restore_checkpoint(&mut self, ckpt: LoadedCheckpoint) {
+        match &mut self.backend {
+            ActiveBackend::Gpu(g) => g.restore_state(ckpt.fields, ckpt.step_count),
+            ActiveBackend::Cpu(c) => c.restore_state(ckpt.fields, ckpt.step_count),
+        }
+        self.history = ckpt.history;
+        self.probe_history = ckpt.probe_history;
+    }
+
+    /// Samples all virtual thermocouples defined in `project.probes` and appends a time-history point.
+    pub fn record_probes(&mut self, project: &Project) {
+        if project.probes.is_empty() {
+            return;
+        }
+        let step = self.step_count();
+        if self.probe_history.last().is_some_and(|p| p.step == step) {
+            return;
+        }
+        let grid = self.grid();
+        let fields = self.fields();
+        let readings = project
+            .probes
+            .iter()
+            .map(|p| (p.id, probe_at_point(p.position, grid, fields).temperature_c))
+            .collect::<Vec<_>>();
+        if !readings.is_empty() {
+            self.probe_history.push(ProbeHistoryPoint {
+                step,
+                sim_time_s: fields.sim_time_s,
+                readings,
+            });
+            if self.probe_history.len() > 2000 {
+                self.probe_history.drain(0..500);
+            }
         }
     }
 

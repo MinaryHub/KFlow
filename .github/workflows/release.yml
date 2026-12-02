@@ -128,18 +128,21 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           cat > RELEASE_NOTES.md <<EOF
-          ### KFlow ${TAG} — 3D Multiphysics CFD & Practical Thermal Engineering Simulator
+          ### KFlow ${TAG} — 3D Multiphysics CFD & Production Thermal Engineering Simulator
 
           - **Multiphysics Solver (CPU + GPU)**: 3D D3Q19 Regularized LBM + Smagorinsky LES + Harmonic-Interface CHT + Stefan-Boltzmann Radiation + Rotating Axial Fan (P-Q + Swirl) + 3D MULES VOF + CSF Surface Tension + CO₂ Species Transport
-          - **Practical Engineering Suite (New in v0.2.0)**:
-            - **Transient Thermal Inertia** (\`ρ·cp·∂T/∂t\`, Backward-Euler + optimal Red-Black SOR on CPU & GPU) with physical clock \`t [s]\`
-            - **TIM Contact Resistance** (\`R''_c [K·cm²/W]\`) across contacting solid parts (grease / pad / dry contact presets)
-            - **3D Virtual Thermocouple Probes & Click-to-Probe** on X/Y/Z slices + live probe tables & report integration
-            - **Auto-Convergence Stopping & Mass/Energy Conservation Audit**
-            - **Parametric Design Sweep (A/B Comparison & CSV)** in GUI Step 6, \`kflowc sweep\`, and MCP
-            - **mm-Precision CAD Position/Size Editing, Part Duplicate & Undo/Redo (\`Ctrl+Z\`/\`Ctrl+Y\`)**
+          - **Production Engineering Upgrade (v0.3.0)**:
+            - **Async Background Workers** for Parametric Sweeps & Grid-Independence Studies with live progress bars & cancellation (60 FPS responsive UI)
+            - **Compressed \`.kflow\` Checkpoints** embedding 3D solved fields (\`fields.bin\`) + histories for instant zero-wait restart
+            - **GPU Viewport Buffer & Depth-Texture Caching** (zero per-frame uploads on static frames)
+            - **Orthotropic Solid Thermal Conductivity** (e.g., 4-layer FR-4 PCB \`k_xy=28 / k_z=0.45\`) + project Custom Solid Materials
+            - **Robin External Convection (\`h_ext\`) & Neumann Heat Flux (\`q''\`)** outer wall boundaries on CPU & GPU
+            - **Grid-Independence Study (GCI % · Fast→Standard→Fine)** in GUI Step 6, \`kflowc grid-study\`, and MCP \`run_grid_independence\`
+            - **Manual Colorbar Scale Lock (\`🔒\`), 3D Floating Probe Labels, Multi-Probe \`T(t)\` Chart & CSV**
+            - **Altitude Air Density Derating (ICAO)** + **Pre-Flight Setup Diagnostics** (1-click \`mm → m\` fix) + 90° Z Rotation
+          - **Practical Engineering Suite (v0.2.0)**: Transient Thermal Inertia (\`ρ·cp·∂T/∂t\`), TIM Contact Resistance (\`R''_c\`), 3D Virtual Thermocouples & Click-to-Probe, Auto-Convergence & Mass/Energy Audit, Parametric Sweep, CAD Editing & Undo/Redo
           - **Kreate Integration**: Live \`bridge.json\` sync, \`kreate-collab\` session follower, and native \`.kreate\` / CAD reader
-          - **MCP Server**: \`kflow-mcp\` (stdio JSON-RPC 2.0 + Streamable HTTP) with **21** CFD/probe/sweep/viewport tools
+          - **MCP Server**: \`kflow-mcp\` (stdio JSON-RPC 2.0 + Streamable HTTP) with **22** CFD/probe/sweep/grid-study/viewport tools
           - **Included Builds**: Windows x86_64 (\`.zip\`), macOS Apple Silicon & Intel (\`.dmg\` / \`.zip\`), Linux x86_64 (\`.tar.gz\`), Android arm64-v8a Vulkan (\`.apk\`), and \`SHA256SUMS.txt\`.
           EOF
           sed -i 's/^          //' RELEASE_NOTES.md

@@ -8,12 +8,13 @@ pub mod units;
 
 pub use i18n::{help_topic, HelpTopic, Language};
 pub use materials::{
-    builtin_fluids, builtin_solids, find_fluid, find_solid, FluidMaterial, SolidMaterial,
+    altitude_density_factor, builtin_fluids, builtin_solids, find_fluid, find_solid, FluidMaterial,
+    SolidMaterial,
 };
 pub use presets::{list_presets, preset_by_id, PresetInfo};
 pub use project::{
     DomainBoundaries, DomainConfig, FaceBoundary, FaceId, GridPreset, MonitorProbe, PartRole,
-    PartShape, PartThermalMode, Project, ScenarioCategory, ScenePart, SolverBackendPref,
-    TurbulenceModel,
+    PartShape, PartThermalMode, Project, ScenarioCategory, ScenePart, SetupWarning,
+    SolverBackendPref, TurbulenceModel, WarningSeverity,
 };
 pub use units::{parse_quantity, QuantityKind};

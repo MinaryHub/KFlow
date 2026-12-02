@@ -7,7 +7,8 @@ use kflow_kreate::read_kreate_or_cad_file;
 use kflow_model::{list_presets, preset_by_id, GridPreset, Language, Project, SolverBackendPref};
 use kflow_render::{render_headless_png, OrbitCamera, ViewportSettings};
 use kflow_solver::{
-    export_markdown_report, export_slice_csv, export_sweep_csv, export_vtk, run_parametric_sweep,
+    export_grid_study_csv, export_markdown_report, export_slice_csv, export_sweep_csv, export_vtk,
+    load_checkpoint_file, run_grid_independence_study, run_parametric_sweep, save_checkpoint_file,
     FieldKind, SimulationEngine, SweepParam,
 };
 
@@ -19,9 +20,10 @@ fn print_help() {
            kflowc presets\n\
            kflowc validate\n\
            kflowc run [--preset <ID> | --file <PATH>] [--steps <N>] [--grid fast|standard|fine|ultra]\n\
-                      [--cpu] [--vtk <OUT.vtk>] [--csv <OUT.csv>] [--report <OUT.md>] [--png <OUT.png>]\n\
+                      [--cpu] [--save <OUT.kflow>] [--vtk <OUT.vtk>] [--csv <OUT.csv>] [--report <OUT.md>] [--png <OUT.png>]\n\
            kflowc sweep [--preset <ID> | --file <PATH>] --param <inlet_velocity|heat_scale|ambient_temp_c|contact_resistance>\n\
-                        --values <v1,v2,...> [--steps <N>] [--full-grid] [--csv <OUT.csv>]\n",
+                        --values <v1,v2,...> [--steps <N>] [--full-grid] [--csv <OUT.csv>]\n\
+           kflowc grid-study [--preset <ID> | --file <PATH>] [--steps <N>] [--csv <OUT.csv>]\n",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -61,6 +63,12 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        "grid-study" => {
+            if let Err(e) = cmd_grid_study(&args[1..]) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+        }
         other => {
             eprintln!("unknown subcommand `{other}`");
             print_help();
@@ -75,6 +83,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     let mut steps = 160usize;
     let mut grid_override: Option<GridPreset> = None;
     let mut force_cpu = false;
+    let mut out_save: Option<String> = None;
     let mut out_vtk: Option<String> = None;
     let mut out_csv: Option<String> = None;
     let mut out_report: Option<String> = None;
@@ -103,6 +112,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
                 });
             }
             "--cpu" => force_cpu = true,
+            "--save" => out_save = Some(it.next().ok_or("--save needs PATH")?.clone()),
             "--field" => field_str = it.next().ok_or("--field needs name")?.clone(),
             "--vtk" => out_vtk = Some(it.next().ok_or("--vtk needs PATH")?.clone()),
             "--csv" => out_csv = Some(it.next().ok_or("--csv needs PATH")?.clone()),
@@ -112,6 +122,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         }
     }
 
+    let mut restored_ckpt = None;
     let mut project = if let Some(fp) = &file_path {
         let p = Path::new(fp);
         let ext = p
@@ -120,7 +131,9 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
             .map(str::to_ascii_lowercase)
             .unwrap_or_default();
         if ext == "kflow" || ext == "json" {
-            Project::load_file(p)?
+            let (proj, ckpt) = load_checkpoint_file(p)?;
+            restored_ckpt = ckpt;
+            proj
         } else {
             let mut base = Project::default();
             base.parts = read_kreate_or_cad_file(p, None, 1)?;
@@ -138,12 +151,18 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
 
     if let Some(gp) = grid_override {
         project.domain.grid_preset = gp;
+        restored_ckpt = None;
     }
     if force_cpu {
         project.domain.backend_pref = SolverBackendPref::Cpu;
     }
 
     let mut engine = SimulationEngine::new(&project, None);
+    if let Some(ckpt) = restored_ckpt {
+        let step0 = ckpt.step_count;
+        engine.restore_checkpoint(ckpt);
+        println!("[KFlow] Restored checkpoint at step {step0}");
+    }
     println!(
         "[KFlow] Project: {} | Grid: {:?} ({:.2} mm) | Backend: {}",
         project.name,
@@ -157,6 +176,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     while done < steps {
         let c = (steps - done).min(chunk);
         let res = engine.step_n(c, 5);
+        engine.record_probes(&project);
         done += c;
         println!(
             "  step {:>4}/{} | vel_res={:.4e} | dT={:.4} °C | T_max={:.2} °C | |u|_max={:.2} m/s",
@@ -181,6 +201,10 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         sum.liquid_volume_liters,
     );
 
+    if let Some(sp) = out_save {
+        save_checkpoint_file(Path::new(&sp), &project, &engine)?;
+        println!("  wrote Checkpoint -> {sp}");
+    }
     if let Some(vp) = out_vtk {
         std::fs::write(&vp, export_vtk(engine.grid(), engine.fields()))
             .map_err(|e| e.to_string())?;
@@ -360,6 +384,79 @@ fn cmd_sweep(args: &[String]) -> Result<(), String> {
     if let Some(cp) = out_csv {
         std::fs::write(&cp, export_sweep_csv(param, &rows)).map_err(|e| e.to_string())?;
         println!("  wrote Sweep CSV -> {cp}");
+    }
+    Ok(())
+}
+
+fn cmd_grid_study(args: &[String]) -> Result<(), String> {
+    let mut preset = "cpu_heatsink".to_string();
+    let mut file_path: Option<String> = None;
+    let mut steps = 80usize;
+    let mut out_csv: Option<String> = None;
+
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--preset" => preset = it.next().ok_or("--preset needs ID")?.clone(),
+            "--file" => file_path = Some(it.next().ok_or("--file needs PATH")?.clone()),
+            "--steps" => {
+                steps = it
+                    .next()
+                    .ok_or("--steps needs N")?
+                    .parse()
+                    .map_err(|_| "invalid --steps")?
+            }
+            "--csv" => out_csv = Some(it.next().ok_or("--csv needs PATH")?.clone()),
+            other => return Err(format!("unknown option `{other}`")),
+        }
+    }
+
+    let project = if let Some(fp) = &file_path {
+        Project::load_file(Path::new(fp))?
+    } else {
+        preset_by_id(&preset)
+    };
+
+    println!(
+        "[KFlow Grid-Independence Study] Project: {} | Levels: Fast -> Standard -> Fine | Steps: {}",
+        project.name, steps
+    );
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let rows = run_grid_independence_study(&project, steps, &cancel, |done, total| {
+        if done > 0 {
+            println!("  completed level {done}/{total}");
+        }
+    });
+    println!(
+        "  {:<10} | {:>14} | {:>8} | {:>9} | {:>9} | {:>9} | {:>8}",
+        "Preset", "Grid", "dx (mm)", "T_max °C", "R_th K/W", "dP Pa", "GCI (%)"
+    );
+    println!("  {}", "-".repeat(82));
+    for r in &rows {
+        let rt = r
+            .thermal_resistance_k_w
+            .map(|v| format!("{v:>9.4}"))
+            .unwrap_or_else(|| format!("{:>9}", "-"));
+        let gci = r
+            .gci_pct
+            .map(|v| format!("{v:>7.2}%"))
+            .unwrap_or_else(|| format!("{:>8}", "-"));
+        println!(
+            "  {:<10} | {:>3}x{:>3}x{:<4} | {:>8.2} | {:>9.2} | {} | {:>9.2} | {}",
+            r.preset_label,
+            r.dims[0],
+            r.dims[1],
+            r.dims[2],
+            r.cell_size_mm,
+            r.max_temp_c,
+            rt,
+            r.pressure_drop_pa,
+            gci
+        );
+    }
+    if let Some(cp) = out_csv {
+        std::fs::write(&cp, export_grid_study_csv(&rows)).map_err(|e| e.to_string())?;
+        println!("  wrote Grid Study CSV -> {cp}");
     }
     Ok(())
 }

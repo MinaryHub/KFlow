@@ -44,7 +44,7 @@ struct Params {
 @group(0) @binding(8) var<storage, read_write> temp_dst: array<f32>;
 @group(0) @binding(9) var<storage, read_write> nut_buf: array<f32>;
 @group(0) @binding(10) var<storage, read> fan_swirl_alpha: array<vec4<f32>>; // xyz: fan swirl [m/s], w: VOF liquid alpha
-@group(0) @binding(11) var<storage, read> thermal_props: array<vec2<f32>>; // x: rho_cp [J/(m^3*K)], y: contact_res [m^2*K/W]
+@group(0) @binding(11) var<storage, read> thermal_props: array<vec4<f32>>; // x: rho_cp, y: contact_res/R_ext, z: k_xy_ratio, w: k_z_ratio
 @group(0) @binding(12) var<storage, read_write> temp_prev: array<f32>;
 
 const Q: u32 = 19u;
@@ -461,12 +461,20 @@ fn thermal_cell(gid: vec3<u32>, color: u32) {
             continue;
         }
 
+        let k_p_ax = select(
+            k_p,
+            k_p * select(thermal_props[idx].z, thermal_props[idx].w, off.z != 0),
+            ct == 1u,
+        );
+
         var k_nb = props_nb.x;
         if ct_nb != 1u {
             k_nb = k_nb + rho_cp * nut_buf[nb] * inv_prt;
+        } else {
+            k_nb = k_nb * select(thermal_props[nb].z, thermal_props[nb].w, off.z != 0);
         }
 
-        var k_harm = (2.0 * k_p * k_nb) / max(k_p + k_nb, 1e-12);
+        var k_harm = (2.0 * k_p_ax * k_nb) / max(k_p_ax + k_nb, 1e-12);
         let is_sf = (ct == 1u) != (ct_nb == 1u);
         if bl_enhance && is_sf {
             let fl_idx = select(idx, nb, ct == 1u);
@@ -475,13 +483,15 @@ fn thermal_cell(gid: vec3<u32>, color: u32) {
             if re_dx > 2.2 {
                 let nu_bl = max(0.664 * sqrt(re_dx) * pr_cbrt, 1.0);
                 let k_fl = cell_props[fl_idx].x * nu_bl + rho_cp * nut_buf[fl_idx] * inv_prt;
-                let k_sol = select(props_nb.x, props.x, ct == 1u);
+                let k_sol = select(k_nb, k_p_ax, ct == 1u);
                 k_harm = (2.0 * k_fl * k_sol) / max(k_fl + k_sol, 1e-12);
             }
         }
 
         var d_face = k_harm * area / dx;
-        if ct == 1u && ct_nb == 1u && part_idx != 0xffffu && part_idx_nb != 0xffffu && part_idx != part_idx_nb {
+        if ct_nb == 1u && part_idx_nb == 0xffffu && (info_nb & 0x100u) != 0u && thermal_props[nb].y > 0.0 {
+            d_face = area / (0.5 * dx / max(k_p_ax, 1e-12) + thermal_props[nb].y);
+        } else if ct == 1u && ct_nb == 1u && part_idx != 0xffffu && part_idx_nb != 0xffffu && part_idx != part_idx_nb {
             let r_c = max(thermal_props[idx].y, thermal_props[nb].y);
             if r_c > 0.0 {
                 d_face = area / (dx / max(k_harm, 1e-12) + r_c);
