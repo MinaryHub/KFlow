@@ -138,5 +138,6 @@ jobs:
           sha256sum * > SHA256SUMS.txt
           ls -lh
           gh release create "$TAG" * \
+            --repo "${{ github.repository }}" \
             --title "KFlow $TAG (Windows · macOS · Linux · Android)" \
             --notes-file ../RELEASE_NOTES.md
