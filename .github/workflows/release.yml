@@ -100,6 +100,8 @@ jobs:
           distribution: temurin
           java-version: "17"
       - name: Build & Sign Android APK
+        env:
+          KFLOW_VERSION_CODE: "2"
         run: |
           chmod +x scripts/build-android.sh
           ./scripts/build-android.sh
@@ -126,11 +128,18 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           cat > RELEASE_NOTES.md <<EOF
-          ### KFlow ${TAG} — 3D Multiphysics CFD & Conjugate Heat Transfer Simulator
+          ### KFlow ${TAG} — 3D Multiphysics CFD & Practical Thermal Engineering Simulator
 
-          - **Solver**: 3D D3Q19 Regularized LBM + Smagorinsky LES + Harmonic-Interface CHT (2-color Red-Black SOR) + Stefan-Boltzmann Surface Radiation + Rotating Axial Fan (P-Q + Swirl) + 3D MULES VOF + CSF Surface Tension + CO₂ Passive Scalar Species Transport
+          - **Multiphysics Solver (CPU + GPU)**: 3D D3Q19 Regularized LBM + Smagorinsky LES + Harmonic-Interface CHT + Stefan-Boltzmann Radiation + Rotating Axial Fan (P-Q + Swirl) + 3D MULES VOF + CSF Surface Tension + CO₂ Species Transport
+          - **Practical Engineering Suite (New in v0.2.0)**:
+            - **Transient Thermal Inertia** (\`ρ·cp·∂T/∂t\`, Backward-Euler + optimal Red-Black SOR on CPU & GPU) with physical clock \`t [s]\`
+            - **TIM Contact Resistance** (\`R''_c [K·cm²/W]\`) across contacting solid parts (grease / pad / dry contact presets)
+            - **3D Virtual Thermocouple Probes & Click-to-Probe** on X/Y/Z slices + live probe tables & report integration
+            - **Auto-Convergence Stopping & Mass/Energy Conservation Audit**
+            - **Parametric Design Sweep (A/B Comparison & CSV)** in GUI Step 6, \`kflowc sweep\`, and MCP
+            - **mm-Precision CAD Position/Size Editing, Part Duplicate & Undo/Redo (\`Ctrl+Z\`/\`Ctrl+Y\`)**
           - **Kreate Integration**: Live \`bridge.json\` sync, \`kreate-collab\` session follower, and native \`.kreate\` / CAD reader
-          - **MCP Server**: \`kflow-mcp\` (stdio JSON-RPC 2.0 + Streamable HTTP) with 19 CFD/viewport tools
+          - **MCP Server**: \`kflow-mcp\` (stdio JSON-RPC 2.0 + Streamable HTTP) with **21** CFD/probe/sweep/viewport tools
           - **Included Builds**: Windows x86_64 (\`.zip\`), macOS Apple Silicon & Intel (\`.dmg\` / \`.zip\`), Linux x86_64 (\`.tar.gz\`), Android arm64-v8a Vulkan (\`.apk\`), and \`SHA256SUMS.txt\`.
           EOF
           sed -i 's/^          //' RELEASE_NOTES.md

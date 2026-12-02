@@ -1311,7 +1311,7 @@ dependencies = [
 
 [[package]]
 name = "kflow"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "egui",
  "egui-wgpu",
@@ -1334,7 +1334,7 @@ dependencies = [
 
 [[package]]
 name = "kflow-android"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "kflow",
  "winit",
@@ -1342,7 +1342,7 @@ dependencies = [
 
 [[package]]
 name = "kflow-kreate"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "kflow-model",
  "kflow-solver",
@@ -1358,14 +1358,14 @@ dependencies = [
 
 [[package]]
 name = "kflow-mcp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "kflow-mcp-core",
 ]
 
 [[package]]
 name = "kflow-mcp-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "getrandom 0.3.4",
@@ -1379,7 +1379,7 @@ dependencies = [
 
 [[package]]
 name = "kflow-model"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1388,7 +1388,7 @@ dependencies = [
 
 [[package]]
 name = "kflow-render"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytemuck",
  "glam",
@@ -1402,7 +1402,7 @@ dependencies = [
 
 [[package]]
 name = "kflow-solver"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytemuck",
  "glam",
@@ -1417,7 +1417,7 @@ dependencies = [
 
 [[package]]
 name = "kflowc"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "kflow-kreate",
  "kflow-model",
