@@ -50,8 +50,8 @@ if [ "${KFLOW_USE_GRADLE:-0}" = "1" ]; then
   cp app/build/outputs/apk/release/app-release.apk "$OUT_APK"
 else
   echo "==> Packaging & signing APK via official Android SDK tools (aapt2 + d8 + zipalign + apksigner)..."
-  BT="$(ls -d "$SDK"/build-tools/34.* "$SDK"/build-tools/35.* 2>/dev/null | sort -V | tail -1)"
-  PLAT="$(ls -d "$SDK"/platforms/android-34 "$SDK"/platforms/android-35 2>/dev/null | sort -V | head -1)"
+  BT="$(ls -d "$SDK"/build-tools/34.* "$SDK"/build-tools/35.* "$SDK"/build-tools/36.* 2>/dev/null | sort -V | tail -1)"
+  PLAT="$(ls -d "$SDK"/platforms/android-34 "$SDK"/platforms/android-35 "$SDK"/platforms/android-36 2>/dev/null | sort -V | tail -1)"
   if [ ! -d "$BT" ] || [ ! -f "$PLAT/android.jar" ]; then
     echo "Android SDK build-tools or platform jar missing under $SDK" >&2
     exit 1

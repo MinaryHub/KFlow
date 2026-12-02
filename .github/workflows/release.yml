@@ -5,6 +5,9 @@ on:
   push:
     tags: ["v*"]
 
+permissions:
+  contents: write
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -64,6 +67,8 @@ jobs:
             chmod +x scripts/macos-app.sh
             ./scripts/macos-app.sh "${{ matrix.target }}" "$VER"
             (cd dist && zip -qr "kflow-${VER}-${{ matrix.name }}.zip" KFlow.app)
+            hdiutil create -volname "KFlow ${VER}" -srcfolder dist/KFlow.app -ov -format UDZO \
+              "dist/kflow-${VER}-${{ matrix.name }}.dmg" || true
           elif [ "$RUNNER_OS" = "Windows" ]; then
             pwsh -Command "Compress-Archive -Path stage/kflow-${VER}/* -DestinationPath dist/kflow-${VER}-${{ matrix.name }}.zip"
           else
@@ -75,6 +80,7 @@ jobs:
           name: kflow-${{ matrix.name }}
           path: |
             dist/*.zip
+            dist/*.dmg
             dist/*.tar.gz
           if-no-files-found: error
 
@@ -93,10 +99,7 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
-      - uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: "8.11.1"
-      - name: Build Android APK
+      - name: Build & Sign Android APK
         run: |
           chmod +x scripts/build-android.sh
           ./scripts/build-android.sh
@@ -105,3 +108,31 @@ jobs:
           name: kflow-android-arm64
           path: dist/*.apk
           if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [desktop, android]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Compute SHA-256 checksums & publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cd release-assets
+          sha256sum * > SHA256SUMS.txt
+          ls -lh
+          gh release create "$TAG" * \
+            --title "KFlow $TAG (Windows · macOS · Linux · Android)" \
+            --notes "### KFlow $TAG — 3D Multiphysics CFD & Conjugate Heat Transfer Simulator
+
+- **Solver**: 3D D3Q19 Regularized LBM + Smagorinsky LES + Harmonic-Interface CHT (2-color Red-Black SOR) + Stefan-Boltzmann Surface Radiation + Rotating Axial Fan (P-Q + Swirl) + 3D MULES VOF + CSF Surface Tension + CO₂ Passive Scalar Species Transport
+- **Kreate Integration**: Live \`bridge.json\` sync, \`kreate-collab\` session follower, and native \`.kreate\` / CAD reader
+- **MCP Server**: \`kflow-mcp\` (stdio JSON-RPC 2.0 + Streamable HTTP) with 19 CFD/viewport tools
+- **Included Builds**: Windows x86_64 (\`.zip\`), macOS Apple Silicon & Intel (\`.dmg\` / \`.zip\`), Linux x86_64 (\`.tar.gz\`), Android arm64-v8a Vulkan (\`.apk\`), and \`SHA256SUMS.txt\`."
