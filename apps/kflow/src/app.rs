@@ -15,8 +15,8 @@ use kflow_render::{
     ViewportRenderer, ViewportSettings,
 };
 use kflow_solver::{
-    export_colored_mesh_obj, export_markdown_report, export_slice_csv, export_vtk,
-    SimulationEngine, SimulationSummary,
+    export_colored_mesh_obj, export_markdown_report, export_slice_csv, export_sweep_csv,
+    export_vtk, probe_at_point, run_parametric_sweep, SimulationEngine, SimulationSummary,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -113,6 +113,8 @@ pub struct KFlowApp {
     palette: Palette,
     gfx: Option<GfxState>,
     project: Project,
+    undo_stack: Vec<Project>,
+    redo_stack: Vec<Project>,
     engine: SimulationEngine,
     summary: SimulationSummary,
     view: ViewportSettings,
@@ -156,6 +158,8 @@ impl KFlowApp {
             palette,
             gfx: None,
             project,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
             engine,
             summary,
             view: ViewportSettings::default(),
@@ -170,6 +174,16 @@ impl KFlowApp {
         }
     }
 
+    fn push_undo_snapshot(&mut self, snapshot: Project) {
+        self.undo_stack.push(snapshot);
+        if self.undo_stack.len() > 30 {
+            self.undo_stack.remove(0);
+        }
+        self.redo_stack.clear();
+        self.ui_state.can_undo = !self.undo_stack.is_empty();
+        self.ui_state.can_redo = false;
+    }
+
     fn rebuild_solver(&mut self) {
         let shared_gpu = self
             .gfx
@@ -181,6 +195,7 @@ impl KFlowApp {
     }
 
     fn open_path(&mut self, path: &std::path::Path) {
+        let prev = self.project.clone();
         let ext = path
             .extension()
             .and_then(|s| s.to_str())
@@ -189,6 +204,7 @@ impl KFlowApp {
         if ext == "kflow" || ext == "json" {
             match Project::load_file(path) {
                 Ok(proj) => {
+                    self.push_undo_snapshot(prev);
                     self.project = proj;
                     self.camera
                         .fit_bounds(self.project.domain.min, self.project.domain.max);
@@ -200,6 +216,7 @@ impl KFlowApp {
         } else {
             match read_kreate_or_cad_file(path, None, 1) {
                 Ok(parts) => {
+                    self.push_undo_snapshot(prev);
                     self.project.name = path
                         .file_stem()
                         .and_then(|s| s.to_str())
@@ -223,12 +240,20 @@ impl KFlowApp {
         }
     }
 
-    fn process_actions(&mut self, actions: Vec<UiAction>) {
+    fn process_actions(&mut self, actions: Vec<UiAction>, pre_ui_snapshot: Project) {
+        let mut pushed_undo_this_frame = false;
         for act in actions {
             match act {
                 UiAction::LoadPreset(id) => {
+                    if !pushed_undo_this_frame {
+                        self.push_undo_snapshot(pre_ui_snapshot.clone());
+                        pushed_undo_this_frame = true;
+                    }
                     self.project = preset_by_id(&id);
                     self.view.selected_part_id = None;
+                    self.view.active_probe = None;
+                    self.ui_state.last_click_probe = None;
+                    self.ui_state.sweep_results.clear();
                     if self.project.domain.multiphase_vof {
                         self.view.field = kflow_solver::FieldKind::LiquidFraction;
                         self.view.colormap = kflow_solver::ColormapKind::Turbo;
@@ -416,12 +441,53 @@ impl KFlowApp {
                         self.ui_state.kreate_session_active = true;
                     }
                 }
-                UiAction::RebuildSolver | UiAction::ResetSolver => {
+                UiAction::RebuildSolver => {
+                    if !pushed_undo_this_frame {
+                        self.push_undo_snapshot(pre_ui_snapshot.clone());
+                        pushed_undo_this_frame = true;
+                    }
                     self.rebuild_solver();
+                }
+                UiAction::ResetSolver => {
+                    self.rebuild_solver();
+                }
+                UiAction::Undo => {
+                    if let Some(prev) = self.undo_stack.pop() {
+                        let cur = std::mem::replace(&mut self.project, prev);
+                        self.redo_stack.push(cur);
+                        self.ui_state.can_undo = !self.undo_stack.is_empty();
+                        self.ui_state.can_redo = !self.redo_stack.is_empty();
+                        self.view.selected_part_id = None;
+                        self.rebuild_solver();
+                        self.ui_state.status_banner = if self.ui_state.lang.is_ko() {
+                            "↩ 이전 상태로 실행 취소됨".into()
+                        } else {
+                            "↩ Undid last edit".into()
+                        };
+                    }
+                }
+                UiAction::Redo => {
+                    if let Some(next) = self.redo_stack.pop() {
+                        let cur = std::mem::replace(&mut self.project, next);
+                        self.undo_stack.push(cur);
+                        self.ui_state.can_undo = !self.undo_stack.is_empty();
+                        self.ui_state.can_redo = !self.redo_stack.is_empty();
+                        self.view.selected_part_id = None;
+                        self.rebuild_solver();
+                        self.ui_state.status_banner = if self.ui_state.lang.is_ko() {
+                            "↪ 다시 실행됨".into()
+                        } else {
+                            "↪ Redid edit".into()
+                        };
+                    }
                 }
                 UiAction::StepOnce(n) => {
                     self.engine.step_n(n, self.ui_state.thermal_substeps);
                     self.summary = self.engine.summary(&self.project);
+                    if let Some(ap) = self.view.active_probe {
+                        self.ui_state.last_click_probe =
+                            Some(probe_at_point(ap, self.engine.grid(), self.engine.fields()));
+                    }
                     self.geom_dirty = true;
                 }
                 UiAction::FitCamera => {
@@ -449,6 +515,112 @@ impl KFlowApp {
                         }
                     }
                     self.geom_dirty = true;
+                }
+                UiAction::ProbeAtUv(uv, aspect) => {
+                    if let Some(pt) =
+                        self.camera
+                            .pick_slice_point(uv, aspect, &self.project, &self.view)
+                    {
+                        let pr = probe_at_point(pt, self.engine.grid(), self.engine.fields());
+                        self.view.active_probe = Some(pt);
+                        self.ui_state.status_banner = format!(
+                            "📍 ({:.1}, {:.1}, {:.1}) mm — T = {:.2} °C, |u| = {:.2} m/s, Δp = {:.2} Pa",
+                            pt[0] * 1000.0,
+                            pt[1] * 1000.0,
+                            pt[2] * 1000.0,
+                            pr.temperature_c,
+                            pr.speed,
+                            pr.pressure_pa
+                        );
+                        self.ui_state.last_click_probe = Some(pr);
+                        self.geom_dirty = true;
+                    }
+                }
+                UiAction::PinActiveProbe => {
+                    if let Some(pt) = self.view.active_probe {
+                        if !pushed_undo_this_frame {
+                            self.push_undo_snapshot(pre_ui_snapshot.clone());
+                            pushed_undo_this_frame = true;
+                        }
+                        let name = format!("TC-{}", self.project.next_probe_id);
+                        self.project.add_probe(&name, pt);
+                        self.summary = self.engine.summary(&self.project);
+                        self.geom_dirty = true;
+                        self.ui_state.status_banner = format!("📍 센서 고정됨: {name}");
+                    }
+                }
+                UiAction::AddCenterProbe => {
+                    if !pushed_undo_this_frame {
+                        self.push_undo_snapshot(pre_ui_snapshot.clone());
+                        pushed_undo_this_frame = true;
+                    }
+                    let c = self.project.domain.center();
+                    let name = format!("TC-{}", self.project.next_probe_id);
+                    self.project.add_probe(&name, c);
+                    self.summary = self.engine.summary(&self.project);
+                    self.geom_dirty = true;
+                    self.ui_state.status_banner = format!("📍 중심 센서 추가됨: {name}");
+                }
+                UiAction::RemoveProbe(id) => {
+                    if !pushed_undo_this_frame {
+                        self.push_undo_snapshot(pre_ui_snapshot.clone());
+                        pushed_undo_this_frame = true;
+                    }
+                    self.project.probes.retain(|p| p.id != id);
+                    self.summary = self.engine.summary(&self.project);
+                    self.geom_dirty = true;
+                }
+                UiAction::RunParametricSweep => {
+                    let values: Vec<f32> = self
+                        .ui_state
+                        .sweep_values_str
+                        .split(',')
+                        .filter_map(|s| s.trim().parse::<f32>().ok())
+                        .collect();
+                    if values.is_empty() {
+                        self.ui_state.status_banner =
+                            "스윕 값 형식 오류 (예: 1.0, 2.5, 4.5)".into();
+                    } else {
+                        let rows = run_parametric_sweep(
+                            &self.project,
+                            self.ui_state.sweep_param,
+                            &values,
+                            self.ui_state.sweep_steps,
+                            true,
+                        );
+                        self.ui_state.status_banner = format!(
+                            "⚡ 파라메트릭 스윕 완료 ({}개 설계점)",
+                            rows.len()
+                        );
+                        self.ui_state.sweep_results = rows;
+                    }
+                }
+                UiAction::ExportSweepCsv => {
+                    if !self.ui_state.sweep_results.is_empty() {
+                        let csv = export_sweep_csv(
+                            self.ui_state.sweep_param,
+                            &self.ui_state.sweep_results,
+                        );
+                        #[cfg(not(target_os = "android"))]
+                        let path_opt = rfd::FileDialog::new()
+                            .set_file_name("kflow_sweep.csv")
+                            .add_filter("CSV", &["csv"])
+                            .save_file();
+                        #[cfg(target_os = "android")]
+                        let path_opt = std::env::var_os("HOME")
+                            .map(|h| PathBuf::from(h).join("Documents/kflow_sweep.csv"));
+                        if let Some(p) = path_opt {
+                            match std::fs::write(&p, csv) {
+                                Ok(()) => {
+                                    self.ui_state.status_banner =
+                                        format!("스윕 CSV 저장 완료: {}", p.display());
+                                }
+                                Err(e) => {
+                                    self.ui_state.status_banner = format!("저장 실패: {e}");
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -545,8 +717,25 @@ impl KFlowApp {
             self.engine
                 .step_n(self.ui_state.steps_per_frame, self.ui_state.thermal_substeps);
             self.summary = self.engine.summary(&self.project);
+            if let Some(ap) = self.view.active_probe {
+                self.ui_state.last_click_probe =
+                    Some(probe_at_point(ap, self.engine.grid(), self.engine.fields()));
+            }
             self.geom_dirty = true;
+            if self.project.domain.auto_stop_converged && self.summary.converged {
+                self.ui_state.running = false;
+                self.ui_state.status_banner = if self.ui_state.lang.is_ko() {
+                    format!(
+                        "✅ 수렴 기준 도달 (Step {}) — 자동 일시정지됨",
+                        self.summary.steps
+                    )
+                } else {
+                    format!("✅ Converged at Step {} — auto-paused", self.summary.steps)
+                };
+            }
         }
+
+        let pre_ui_snapshot = self.project.clone();
 
         let Some(gfx) = self.gfx.as_mut() else {
             return;
@@ -673,7 +862,7 @@ impl KFlowApp {
         }
 
         if !actions.is_empty() {
-            self.process_actions(actions);
+            self.process_actions(actions, pre_ui_snapshot);
         }
 
         if let Some(g) = &self.gfx {

@@ -139,6 +139,8 @@ fn build_cpu_heatsink() -> Project {
         },
         parts: Vec::new(),
         next_part_id: 1,
+        probes: Vec::new(),
+        next_probe_id: 1,
     };
 
     // FR-4 PCB board at the bottom
@@ -212,6 +214,13 @@ fn build_cpu_heatsink() -> Project {
         );
     }
 
+    // Realistic thermal grease TIM (0.25 K·cm²/W) between CPU die / IHS and aluminum heatsink
+    if let Some(die) = proj.parts.iter_mut().find(|p| p.name.contains("CPU")) {
+        die.contact_resistance_k_cm2_w = 0.25;
+    }
+    proj.add_probe("TC-1: CPU 다이 중심", [0.028, 0.0, 0.0055]);
+    proj.add_probe("TC-2: 방열판 출구 공기", [0.075, 0.0, 0.026]);
+
     proj
 }
 
@@ -249,6 +258,8 @@ fn build_pcb_enclosure() -> Project {
         },
         parts: Vec::new(),
         next_part_id: 1,
+        probes: Vec::new(),
+        next_probe_id: 1,
     };
 
     // Vertical PCB
@@ -366,6 +377,8 @@ fn build_room_hvac() -> Project {
         },
         parts: Vec::new(),
         next_part_id: 1,
+        probes: Vec::new(),
+        next_probe_id: 1,
     };
 
     // Ceiling HVAC Supply Diffuser (18 °C cool jet angled downward)
@@ -458,6 +471,9 @@ fn build_room_hvac() -> Project {
         },
     );
 
+    proj.add_probe("센서-1: 재실자 호흡 구역", [1.55, 1.50, 1.24]);
+    proj.add_probe("센서-2: 실내 중앙 (1.5m)", [2.00, 1.50, 1.50]);
+
     proj
 }
 
@@ -499,6 +515,8 @@ fn build_liquid_coldplate() -> Project {
         },
         parts: Vec::new(),
         next_part_id: 1,
+        probes: Vec::new(),
+        next_probe_id: 1,
     };
 
     // Top Copper Coldplate Lid
@@ -591,6 +609,8 @@ fn build_wind_tunnel() -> Project {
         },
         parts: Vec::new(),
         next_part_id: 1,
+        probes: Vec::new(),
+        next_probe_id: 1,
     };
 
     // Streamlined Ahmed/EV Body lower chassis
@@ -683,6 +703,8 @@ fn build_axial_fan_server() -> Project {
         },
         parts: Vec::new(),
         next_part_id: 1,
+        probes: Vec::new(),
+        next_probe_id: 1,
     };
 
     // 40 mm 1U Server Axial Fan (4200 RPM, 95 Pa shut-off, 0.012 m3/s ~ 25 CFM free delivery)
@@ -776,6 +798,12 @@ fn build_axial_fan_server() -> Project {
         );
     }
 
+    if let Some(die) = proj.parts.iter_mut().find(|p| p.name.contains("CPU")) {
+        die.contact_resistance_k_cm2_w = 0.25;
+    }
+    proj.add_probe("TC-1: 서버 CPU 다이", [0.098, 0.0, 0.005]);
+    proj.add_probe("V-2: 축류팬 토출구", [0.045, 0.0, 0.024]);
+
     proj
 }
 
@@ -814,6 +842,8 @@ fn build_dam_break_tank() -> Project {
         },
         parts: Vec::new(),
         next_part_id: 1,
+        probes: Vec::new(),
+        next_probe_id: 1,
     };
 
     // Initial Water Column on the West Side (`x in [0.02, 0.22], z in [0.01, 0.25]`)
@@ -878,6 +908,8 @@ fn build_rayleigh_benard() -> Project {
         },
         parts: Vec::new(),
         next_part_id: 1,
+        probes: Vec::new(),
+        next_probe_id: 1,
     };
 
     proj.add_part(

@@ -76,6 +76,7 @@ pub fn parts_from_document(
                 source_label: source_label.to_string(),
             },
             role,
+            contact_resistance_k_cm2_w: 0.0,
         });
         next_id += 1;
     }

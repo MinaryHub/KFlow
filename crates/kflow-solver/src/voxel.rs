@@ -30,6 +30,10 @@ pub struct VoxelGrid {
     pub conductivity: Vec<f32>,
     /// Surface thermal emissivity `ε ∈ [0, 1]` on solid cells for Stefan-Boltzmann radiation.
     pub emissivity: Vec<f32>,
+    /// Volumetric heat capacity `ρ·cp` [J/(m³·K)] for implicit transient thermal inertia.
+    pub rho_cp: Vec<f32>,
+    /// Interfacial TIM thermal contact resistance `R''_c` [m²·K/W] applied across distinct solid parts.
+    pub contact_res_m2k_w: Vec<f32>,
     /// Volumetric heat source `q'''` [W/m³].
     pub heat_source_w_m3: Vec<f32>,
     /// Fixed temperature flag (`1` if Dirichlet fixed temperature, `0` if free).
@@ -70,6 +74,7 @@ impl VoxelGrid {
         let [nx, ny, nz] = dims;
         let total = nx * ny * nz;
         let fluid = project.domain.fluid();
+        let fluid_rho_cp = (fluid.density * fluid.specific_heat).max(1.0);
         let t_amb = project.domain.ambient_temp_c;
 
         let mut grid = Self {
@@ -80,6 +85,8 @@ impl VoxelGrid {
             part_index: vec![u16::MAX; total],
             conductivity: vec![fluid.thermal_conductivity; total],
             emissivity: vec![0.0; total],
+            rho_cp: vec![fluid_rho_cp; total],
+            contact_res_m2k_w: vec![0.0; total],
             heat_source_w_m3: vec![0.0; total],
             fixed_temp_mask: vec![0; total],
             prescribed_temp_c: vec![t_amb; total],
@@ -116,6 +123,7 @@ impl VoxelGrid {
                 (bhi[1] - blo[1]).max(dx),
                 (bhi[2] - blo[2]).max(dx),
             );
+            let part_rc_m2k_w = part.contact_resistance_k_cm2_w.max(0.0) * 1.0e-4;
 
             for (i, &inside) in mask.iter().enumerate() {
                 if !inside {
@@ -127,6 +135,7 @@ impl VoxelGrid {
                         thermal,
                     } => {
                         let mat = find_solid(material_id);
+                        let mat_rho_cp = (mat.density * mat.specific_heat).max(1.0);
                         let existing_is_heat = grid.heat_source_w_m3[i] > 0.0;
                         let existing_is_fixed = grid.fixed_temp_mask[i] != 0;
                         match thermal {
@@ -140,6 +149,8 @@ impl VoxelGrid {
                                 grid.porous_loss[i] = 0.0;
                                 grid.conductivity[i] = 1e-6;
                                 grid.emissivity[i] = 0.0;
+                                grid.rho_cp[i] = mat_rho_cp;
+                                grid.contact_res_m2k_w[i] = 0.0;
                                 grid.heat_source_w_m3[i] = 0.0;
                                 grid.fixed_temp_mask[i] = 0;
                             }
@@ -148,6 +159,8 @@ impl VoxelGrid {
                                     grid.conductivity[i] =
                                         grid.conductivity[i].max(mat.thermal_conductivity);
                                     grid.emissivity[i] = grid.emissivity[i].max(mat.emissivity);
+                                    grid.contact_res_m2k_w[i] =
+                                        grid.contact_res_m2k_w[i].max(part_rc_m2k_w);
                                     continue;
                                 }
                                 grid.part_index[i] = p_idx.min(u16::MAX as usize - 1) as u16;
@@ -156,6 +169,8 @@ impl VoxelGrid {
                                 grid.porous_loss[i] = 0.0;
                                 grid.conductivity[i] = mat.thermal_conductivity;
                                 grid.emissivity[i] = mat.emissivity;
+                                grid.rho_cp[i] = mat_rho_cp;
+                                grid.contact_res_m2k_w[i] = part_rc_m2k_w;
                                 grid.heat_source_w_m3[i] = 0.0;
                                 grid.fixed_temp_mask[i] = 0;
                             }
@@ -166,6 +181,8 @@ impl VoxelGrid {
                                 grid.porous_loss[i] = 0.0;
                                 grid.conductivity[i] = mat.thermal_conductivity;
                                 grid.emissivity[i] = mat.emissivity;
+                                grid.rho_cp[i] = mat_rho_cp;
+                                grid.contact_res_m2k_w[i] = part_rc_m2k_w;
                                 grid.heat_source_w_m3[i] += watts / total_part_vol.max(1e-12);
                                 grid.fixed_temp_mask[i] = 0;
                             }
@@ -176,6 +193,8 @@ impl VoxelGrid {
                                 grid.porous_loss[i] = 0.0;
                                 grid.conductivity[i] = mat.thermal_conductivity;
                                 grid.emissivity[i] = mat.emissivity;
+                                grid.rho_cp[i] = mat_rho_cp;
+                                grid.contact_res_m2k_w[i] = part_rc_m2k_w;
                                 grid.heat_source_w_m3[i] = 0.0;
                                 grid.fixed_temp_mask[i] = 1;
                                 grid.prescribed_temp_c[i] = *temperature_c;

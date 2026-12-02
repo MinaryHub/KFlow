@@ -45,7 +45,7 @@ struct GpuParams {
     rad_ambient_k: f32,
     vof_liquid_density: f32,
     vof_surface_tension: f32,
-    _pad0: f32,
+    thermal_dt_s: f32,
 }
 
 pub struct GpuSolver {
@@ -55,6 +55,7 @@ pub struct GpuSolver {
     pub grid: VoxelGrid,
     pub scaling: LatticeScaling,
     lbm_pipeline: wgpu::ComputePipeline,
+    snapshot_temp_pipeline: wgpu::ComputePipeline,
     thermal_red_pipeline: wgpu::ComputePipeline,
     thermal_black_pipeline: wgpu::ComputePipeline,
     bind_group_ab: wgpu::BindGroup,
@@ -149,6 +150,9 @@ impl GpuSolver {
         if scaling.multiphase_vof {
             flags |= 8;
         }
+        if scaling.transient_thermal {
+            flags |= 16;
+        }
 
         let gpu_params = GpuParams {
             nx: nx as u32,
@@ -174,13 +178,14 @@ impl GpuSolver {
             rad_ambient_k: scaling.radiation_ambient_k,
             vof_liquid_density: scaling.vof_liquid_density,
             vof_surface_tension: scaling.vof_surface_tension,
-            _pad0: 0.0,
+            thermal_dt_s: scaling.thermal_dt_s,
         };
 
         let mut cell_info = vec![0u32; total];
         let mut cell_props = vec![[0.0f32; 4]; total];
         let mut presc_vel = vec![[0.0f32; 4]; total];
         let mut fan_swirl_alpha_host = vec![[0.0f32; 4]; total];
+        let mut thermal_props_host = vec![[0.0f32; 2]; total];
         let mut f_init = vec![0.0f32; total * Q];
         let mut macro_init = vec![[0.0f32; 4]; total];
         let mut temp_init = vec![project.domain.ambient_temp_c; total];
@@ -188,7 +193,7 @@ impl GpuSolver {
 
         for i in 0..total {
             let ct = grid.cell_type[i];
-            let mut info = u32::from(ct);
+            let mut info = u32::from(ct) | (u32::from(grid.part_index[i]) << 16);
             if grid.fixed_temp_mask[i] != 0 {
                 info |= 0x100;
                 temp_init[i] = grid.prescribed_temp_c[i];
@@ -196,6 +201,7 @@ impl GpuSolver {
                 temp_init[i] = grid.prescribed_temp_c[i];
             }
             cell_info[i] = info;
+            thermal_props_host[i] = [grid.rho_cp[i], grid.contact_res_m2k_w[i]];
             let prop_w = if ct == CELL_FAN_DISK {
                 grid.fan_pq[i][1]
             } else {
@@ -291,6 +297,16 @@ impl GpuSolver {
             contents: bytemuck::cast_slice(&fan_swirl_alpha_host),
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
+        let thermal_props_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("kflow thermal_props"),
+            contents: bytemuck::cast_slice(&thermal_props_host),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let temp_prev_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("kflow temp_prev"),
+            contents: bytemuck::cast_slice(&temp_init),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("kflow lbm_cht shader"),
@@ -341,6 +357,8 @@ impl GpuSolver {
                 entry_s_rw(8),
                 entry_s_rw(9),
                 entry_s_ro(10),
+                entry_s_ro(11),
+                entry_s_rw(12),
             ],
         });
 
@@ -358,6 +376,15 @@ impl GpuSolver {
             compilation_options: Default::default(),
             cache: None,
         });
+        let snapshot_temp_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("kflow snapshot_temp_prev"),
+                layout: Some(&pl_layout),
+                module: &shader,
+                entry_point: Some("snapshot_temp_prev"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
         let thermal_red_pipeline =
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some("kflow thermal_step_red"),
@@ -429,6 +456,14 @@ impl GpuSolver {
                         binding: 10,
                         resource: fan_swirl_alpha_buf.as_entire_binding(),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 11,
+                        resource: thermal_props_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 12,
+                        resource: temp_prev_buf.as_entire_binding(),
+                    },
                 ],
             })
         };
@@ -458,10 +493,12 @@ impl GpuSolver {
                 liquid_alpha,
                 species_ppm,
                 aero_force_n: [0.0; 3],
+                sim_time_s: 0.0,
             },
             grid,
             scaling,
             lbm_pipeline,
+            snapshot_temp_pipeline,
             thermal_red_pipeline,
             thermal_black_pipeline,
             bind_group_ab,
@@ -507,7 +544,11 @@ impl GpuSolver {
         let wy = (ny as u32).div_ceil(4);
         let wz = (nz as u32).div_ceil(4);
         // Each Red+Black pair performs 2 passes, returning temperature to `temp_a_buf` cleanly!
-        let t_iters = thermal_substeps.max(2);
+        let t_iters = if self.scaling.transient_thermal {
+            thermal_substeps.max(28)
+        } else {
+            thermal_substeps.max(2)
+        };
 
         let mut encoder = self
             .device
@@ -531,6 +572,21 @@ impl GpuSolver {
                 cpass.dispatch_workgroups(wx, wy, wz);
             }
             self.f_parity = !self.f_parity;
+
+            if self.scaling.transient_thermal {
+                let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("snapshot_temp_prev"),
+                    timestamp_writes: None,
+                });
+                cpass.set_pipeline(&self.snapshot_temp_pipeline);
+                let bg = if self.t_parity {
+                    &self.bind_group_th_ba
+                } else {
+                    &self.bind_group_th_ab
+                };
+                cpass.set_bind_group(0, bg, &[]);
+                cpass.dispatch_workgroups(wx, wy, wz);
+            }
 
             for _ in 0..t_iters {
                 {
@@ -565,6 +621,11 @@ impl GpuSolver {
                 }
                 self.t_parity = !self.t_parity;
             }
+            self.fields.sim_time_s += if self.scaling.transient_thermal {
+                self.scaling.thermal_dt_s
+            } else {
+                self.scaling.dt
+            };
             self.step_count += 1;
         }
 

@@ -23,8 +23,9 @@ use kflow_render::{
     ViewportSettings,
 };
 use kflow_solver::{
-    export_colored_mesh_obj, export_markdown_report, export_slice_csv, export_vtk, probe_at_point,
-    ColormapKind, FieldKind, SimulationEngine,
+    export_colored_mesh_obj, export_markdown_report, export_slice_csv, export_sweep_csv,
+    export_vtk, probe_at_point, run_parametric_sweep, ColormapKind, FieldKind, SimulationEngine,
+    SweepParam,
 };
 use serde_json::{json, Value};
 
@@ -131,6 +132,10 @@ pub fn execute_on_parts(
                 "radiation_ambient_c": project.domain.radiation_ambient_c,
                 "multiphase_vof": project.domain.multiphase_vof,
                 "species_enabled": project.domain.species_enabled,
+                "transient_thermal": project.domain.transient_thermal,
+                "thermal_dt_s": project.domain.thermal_dt_s,
+                "auto_stop_converged": project.domain.auto_stop_converged,
+                "sim_time_s": engine.fields().sim_time_s,
                 "grid_dims": dims,
                 "cell_size_mm": dx * 1000.0,
                 "backend": engine.backend_label(),
@@ -138,6 +143,7 @@ pub fn execute_on_parts(
                 "total_heat_watts": project.total_heat_watts(),
                 "domain_min": project.domain.min,
                 "domain_max": project.domain.max,
+                "probes": project.probes,
                 "parts": project.parts.iter().map(|p| {
                     let (lo, hi) = p.shape.bounds();
                     json!({
@@ -145,6 +151,7 @@ pub fn execute_on_parts(
                         "name": p.name,
                         "visible": p.visible,
                         "role": p.role.summary_label(false),
+                        "contact_resistance_k_cm2_w": p.contact_resistance_k_cm2_w,
                         "bounds_min": lo,
                         "bounds_max": hi,
                     })
@@ -287,6 +294,18 @@ pub fn execute_on_parts(
             if let Some(sa) = params.get("species_ambient_ppm").and_then(Value::as_f64) {
                 project.domain.species_ambient_ppm = (sa as f32).max(0.0);
             }
+            if let Some(tr) = params.get("transient_thermal").and_then(Value::as_bool) {
+                project.domain.transient_thermal = tr;
+            }
+            if let Some(dt) = params.get("thermal_dt_s").and_then(Value::as_f64) {
+                project.domain.thermal_dt_s = (dt as f32).clamp(0.01, 600.0);
+            }
+            if let Some(asc) = params.get("auto_stop_converged").and_then(Value::as_bool) {
+                project.domain.auto_stop_converged = asc;
+            }
+            if let Some(tol) = params.get("convergence_temp_tol_c").and_then(Value::as_f64) {
+                project.domain.convergence_temp_tol_c = (tol as f32).clamp(1e-4, 5.0);
+            }
             if let Some(gp) = params.get("grid_preset").and_then(Value::as_str) {
                 project.domain.grid_preset = match gp {
                     "fast" => GridPreset::Fast,
@@ -409,6 +428,20 @@ pub fn execute_on_parts(
             if let Some(vis) = params.get("visible").and_then(Value::as_bool) {
                 part.visible = vis;
             }
+            if let Some(rc) = params
+                .get("contact_resistance_k_cm2_w")
+                .and_then(Value::as_f64)
+            {
+                part.contact_resistance_k_cm2_w = (rc as f32).clamp(0.0, 100.0);
+            }
+            if params.get("translate").is_some() {
+                let d = parse_vec3(params.get("translate"), [0.0; 3]);
+                part.shape.translate(d);
+            }
+            if params.get("box_size").is_some() {
+                let sz = parse_vec3(params.get("box_size"), [0.02, 0.02, 0.02]);
+                part.shape.set_box_size(sz);
+            }
             let mat_id = params
                 .get("material_id")
                 .and_then(Value::as_str)
@@ -494,8 +527,9 @@ pub fn execute_on_parts(
             }
             let pid = part.id;
             let summary = part.role.summary_label(false);
+            let tim = part.contact_resistance_k_cm2_w;
             *engine = SimulationEngine::new(project, None);
-            Ok(json!({ "part_id": pid, "role": summary }))
+            Ok(json!({ "part_id": pid, "role": summary, "contact_resistance_k_cm2_w": tim }))
         }
         "run_simulation" => {
             let steps = params
@@ -516,10 +550,15 @@ pub fn execute_on_parts(
                 let chunk = (steps - done).min(batch);
                 last = Some(engine.step_n(chunk, th_sub));
                 done += chunk;
+                if project.domain.auto_stop_converged && engine.is_converged(project) {
+                    break;
+                }
             }
             let sum = engine.summary(project);
             Ok(json!({
                 "steps_completed": engine.step_count(),
+                "sim_time_s": engine.fields().sim_time_s,
+                "converged": sum.converged,
                 "last_residual": last,
                 "summary": sum,
             }))
@@ -533,6 +572,78 @@ pub fn execute_on_parts(
             let pos = parse_vec3(params.get("position"), [0.0, 0.0, 0.0]);
             let probe = probe_at_point(pos, engine.grid(), engine.fields());
             Ok(serde_json::to_value(probe).map_err(|e| e.to_string())?)
+        }
+        "manage_probes" => {
+            let action = params
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("read");
+            match action {
+                "list" => Ok(json!({ "probes": project.probes })),
+                "add" => {
+                    let name = params
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("TC Sensor");
+                    let pos = parse_vec3(params.get("position"), project.domain.center());
+                    let id = project.add_probe(name, pos);
+                    let probe = probe_at_point(pos, engine.grid(), engine.fields());
+                    Ok(json!({ "probe_id": id, "name": name, "position": pos, "reading": probe }))
+                }
+                "remove" => {
+                    let id = params
+                        .get("probe_id")
+                        .and_then(Value::as_u64)
+                        .ok_or("missing `probe_id`")?;
+                    let before = project.probes.len();
+                    project.probes.retain(|p| p.id != id);
+                    Ok(json!({ "removed": before != project.probes.len(), "remaining": project.probes.len() }))
+                }
+                _ => {
+                    let sum = engine.summary(project);
+                    Ok(json!({ "probe_readings": sum.probe_readings }))
+                }
+            }
+        }
+        "run_parametric_sweep" => {
+            let param_str = params
+                .get("param")
+                .and_then(Value::as_str)
+                .unwrap_or("inlet_velocity");
+            let param = SweepParam::from_id(param_str)
+                .ok_or_else(|| format!("unknown sweep param `{param_str}`"))?;
+            let values: Vec<f32> = params
+                .get("values")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_f64)
+                        .map(|v| v as f32)
+                        .collect()
+                })
+                .unwrap_or_else(|| vec![1.0, 2.5, 4.5]);
+            if values.is_empty() {
+                return Err("`values` array must not be empty".into());
+            }
+            let steps = params
+                .get("steps")
+                .and_then(Value::as_u64)
+                .unwrap_or(90)
+                .clamp(20, 400) as usize;
+            let fast_grid = params
+                .get("fast_grid")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let rows = run_parametric_sweep(project, param, &values, steps, fast_grid);
+            if let Some(csv_path) = params.get("csv_path").and_then(Value::as_str) {
+                let csv = export_sweep_csv(param, &rows);
+                std::fs::write(csv_path, csv).map_err(|e| e.to_string())?;
+            }
+            Ok(json!({
+                "param": param.id(),
+                "unit": param.unit(),
+                "rows": rows,
+            }))
         }
         "set_view" => {
             if let Some(f) = params.get("field").and_then(Value::as_str) {
@@ -737,7 +848,7 @@ pub fn tools_schema() -> Value {
         },
         {
             "name": "configure_domain",
-            "description": "Updates fluid material, ambient temperature, grid resolution (`fast`/`standard`/`fine`/`ultra`), buoyancy, surface radiation (Stefan-Boltzmann), multiphase VOF free-surface, CO2 species transport, turbulence model, or GPU/CPU backend.",
+            "description": "Updates fluid material, ambient temperature, grid resolution (`fast`/`standard`/`fine`/`ultra`), buoyancy, surface radiation (Stefan-Boltzmann), multiphase VOF free-surface, CO2 species transport, transient thermal inertia (ρ·cp·∂T/∂t), auto-convergence stopping, turbulence model, or GPU/CPU backend.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -750,6 +861,10 @@ pub fn tools_schema() -> Value {
                     "vof_surface_tension": { "type": "number" },
                     "species_enabled": { "type": "boolean" },
                     "species_ambient_ppm": { "type": "number" },
+                    "transient_thermal": { "type": "boolean", "description": "Enable Backward-Euler transient thermal inertia (ρ·cp·∂T/∂t)." },
+                    "thermal_dt_s": { "type": "number", "description": "Physical time step [s] per solver step when transient_thermal is true." },
+                    "auto_stop_converged": { "type": "boolean", "description": "Automatically stop when velocity and temperature residuals converge." },
+                    "convergence_temp_tol_c": { "type": "number", "description": "Max temperature delta tolerance [°C/step] for auto-convergence." },
                     "grid_preset": { "type": "string", "enum": ["fast", "standard", "fine", "ultra"] },
                     "turbulence": { "type": "string", "enum": ["les", "laminar"] },
                     "backend": { "type": "string", "enum": ["gpu", "cpu"] },
@@ -788,7 +903,7 @@ pub fn tools_schema() -> Value {
         },
         {
             "name": "configure_part",
-            "description": "Configures thermal/flow role (`conduction`, `heat_power`, `fixed_temperature`, `adiabatic`, `supply_fan`, `axial_fan`, `exhaust_vent`, `porous_filter`, `liquid_region`, `species_source`) and solid material on a part.",
+            "description": "Configures thermal/flow role, solid material, TIM contact resistance [K·cm²/W], or 3D position/box size on a part.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -796,6 +911,9 @@ pub fn tools_schema() -> Value {
                     "name": { "type": "string" },
                     "visible": { "type": "boolean" },
                     "material_id": { "type": "string" },
+                    "contact_resistance_k_cm2_w": { "type": "number", "description": "TIM contact resistance [K·cm²/W] across interfaces with neighboring solids (e.g., 0.25 grease, 3.0 pad, 5.0 dry contact)." },
+                    "translate": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Relative translation [dx, dy, dz] in metres." },
+                    "box_size": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "New box dimensions [L, W, H] in metres (for box parts)." },
                     "role": { "type": "string", "enum": ["conduction", "heat_power", "fixed_temperature", "adiabatic", "supply_fan", "axial_fan", "exhaust_vent", "porous_filter", "liquid_region", "species_source"] },
                     "watts": { "type": "number" },
                     "temperature_c": { "type": "number" },
@@ -811,7 +929,7 @@ pub fn tools_schema() -> Value {
         },
         {
             "name": "run_simulation",
-            "description": "Advances the 3D coupled Lattice Boltzmann + Multiphysics (CHT/Radiation/AxialFan/VOF/Species) solver for `steps` iterations and returns residuals & full engineering summary.",
+            "description": "Advances the 3D coupled Lattice Boltzmann + Multiphysics (CHT/Radiation/AxialFan/VOF/Species/Transient) solver for `steps` iterations and returns residuals & full engineering summary.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -827,7 +945,7 @@ pub fn tools_schema() -> Value {
         },
         {
             "name": "get_summary",
-            "description": "Returns peak/mean temperatures, radiation watts, axial fan CFM, thermal resistance R_theta, Nu/Re/Ra, ΔP, Cd/Cl, ACH, CO2 ppm, VOF liquid volume, per-part verdicts, and plain-language advice.",
+            "description": "Returns peak/mean temperatures, physical time, convergence status, mass/energy balance errors, radiation watts, axial fan CFM, thermal resistance R_theta, Nu/Re/Ra, ΔP, Cd/Cl, ACH, CO2 ppm, VOF liquid volume, virtual thermocouple probe readings, per-part verdicts, and plain-language advice.",
             "inputSchema": { "type": "object", "properties": {} },
             "annotations": { "readOnlyHint": true }
         },
@@ -842,6 +960,34 @@ pub fn tools_schema() -> Value {
                 "required": ["position"]
             },
             "annotations": { "readOnlyHint": true }
+        },
+        {
+            "name": "manage_probes",
+            "description": "Lists, adds, removes, or reads pinned 3D virtual thermocouple / monitor probes in the project.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["list", "add", "remove", "read"], "default": "read" },
+                    "name": { "type": "string", "description": "Label when adding a probe." },
+                    "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "probe_id": { "type": "integer", "description": "Probe ID when removing." }
+                }
+            }
+        },
+        {
+            "name": "run_parametric_sweep",
+            "description": "Runs an automated multi-point parametric CFD/thermal trade study across inlet velocity, heat load scale, ambient temperature, or TIM contact resistance, returning a comparison table and optional CSV.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "param": { "type": "string", "enum": ["inlet_velocity", "heat_scale", "ambient_temp_c", "contact_resistance"] },
+                    "values": { "type": "array", "items": { "type": "number" }, "minItems": 2 },
+                    "steps": { "type": "integer", "default": 90 },
+                    "fast_grid": { "type": "boolean", "default": true },
+                    "csv_path": { "type": "string", "description": "Optional path to write CSV comparison table." }
+                },
+                "required": ["param", "values"]
+            }
         },
         {
             "name": "set_view",

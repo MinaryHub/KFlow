@@ -86,6 +86,8 @@ pub struct LatticeScaling {
     pub species_enabled: bool,
     pub species_ambient_ppm: f32,
     pub species_diffusivity: f32,
+    pub transient_thermal: bool,
+    pub thermal_dt_s: f32,
 }
 
 impl LatticeScaling {
@@ -166,6 +168,8 @@ impl LatticeScaling {
             species_enabled: project.domain.species_enabled,
             species_ambient_ppm: project.domain.species_ambient_ppm.max(0.0),
             species_diffusivity: project.domain.species_diffusivity.max(1e-7),
+            transient_thermal: project.domain.transient_thermal,
+            thermal_dt_s: project.domain.thermal_dt_s.max(1e-3),
         }
     }
 }
@@ -198,6 +202,8 @@ pub struct MacroFields {
     pub species_ppm: Vec<f32>,
     /// Integrated aerodynamic force `[Fx, Fy, Fz]` [N] on interior solid parts
     pub aero_force_n: [f32; 3],
+    /// Accumulated physical simulation time [s]
+    pub sim_time_s: f32,
 }
 
 pub struct CpuSolver {
@@ -207,6 +213,7 @@ pub struct CpuSolver {
     f_curr: Vec<[f32; Q]>,
     f_next: Vec<[f32; Q]>,
     temp_next: Vec<f32>,
+    temp_prev_step: Vec<f32>,
     age_next: Vec<f32>,
     pub fields: MacroFields,
     pub step_count: u64,
@@ -261,6 +268,7 @@ impl CpuSolver {
             f_next: f_curr.clone(),
             f_curr,
             temp_next: temperature_c.clone(),
+            temp_prev_step: temperature_c.clone(),
             age_next: vec![0.0; total],
             fields: MacroFields {
                 dims: grid.dims,
@@ -274,6 +282,7 @@ impl CpuSolver {
                 liquid_alpha,
                 species_ppm,
                 aero_force_n: [0.0; 3],
+                sim_time_s: 0.0,
             },
             grid,
             scaling,
@@ -290,11 +299,18 @@ impl CpuSolver {
     pub fn step_n(&mut self, n_steps: usize, thermal_substeps: usize) -> (f32, f32) {
         let mut vel_res = 0.0f32;
         let mut th_res = 0.0f32;
-        let t_iters = thermal_substeps.max(2);
+        let t_iters = if self.scaling.transient_thermal {
+            thermal_substeps.max(28)
+        } else {
+            thermal_substeps.max(2)
+        };
         for _ in 0..n_steps.max(1) {
             vel_res = self.step_fluid_once();
             if self.scaling.multiphase_vof {
                 step_vof_field(&self.grid, &self.scaling, &mut self.fields, 2);
+            }
+            if self.scaling.transient_thermal {
+                self.temp_prev_step.copy_from_slice(&self.fields.temperature_c);
             }
             for _ in 0..t_iters {
                 th_res = self.step_thermal_once(0.85);
@@ -303,6 +319,11 @@ impl CpuSolver {
                 step_species_field(&self.grid, &self.scaling, &mut self.fields, 2);
             }
             self.step_air_age_once(0.80);
+            self.fields.sim_time_s += if self.scaling.transient_thermal {
+                self.scaling.thermal_dt_s
+            } else {
+                self.scaling.dt
+            };
             self.step_count += 1;
         }
         (vel_res, th_res)
@@ -727,6 +748,8 @@ impl CpuSolver {
         let bl_enhance = self.scaling.wall_bl_enhancement;
         let rad_enabled = self.scaling.radiation_enabled;
         let t_rad_k = self.scaling.radiation_ambient_k;
+        let transient = self.scaling.transient_thermal;
+        let thermal_dt = self.scaling.thermal_dt_s.max(1e-4);
         // Over-relaxation for 2-color Red-Black Gauss-Seidel accelerates elliptic CHT diffusion ~8x.
         let omega = (relax * 1.65).clamp(0.5, 1.55);
 
@@ -736,6 +759,7 @@ impl CpuSolver {
             let vel = &self.fields.velocity;
             let nut = &self.fields.eddy_viscosity;
             let t_curr = &self.fields.temperature_c;
+            let t_prev = &self.temp_prev_step;
 
             let pass_delta = self
                 .temp_next
@@ -833,7 +857,22 @@ impl CpuSolver {
                             }
                         }
 
-                        let d_face = k_harm * area / dx;
+                        // Thermal Interface Material (TIM) contact resistance across distinct solid parts
+                        let d_face = if ct == CELL_SOLID
+                            && ct_nb == CELL_SOLID
+                            && grid.part_index[idx] != u16::MAX
+                            && grid.part_index[nb] != u16::MAX
+                            && grid.part_index[idx] != grid.part_index[nb]
+                        {
+                            let r_c = grid.contact_res_m2k_w[idx].max(grid.contact_res_m2k_w[nb]);
+                            if r_c > 0.0 {
+                                area / (dx / k_harm.max(1e-12) + r_c)
+                            } else {
+                                k_harm * area / dx
+                            }
+                        } else {
+                            k_harm * area / dx
+                        };
 
                         let f_face = if ct != CELL_SOLID && ct_nb != CELL_SOLID {
                             let u_f = 0.5 * (vel[idx][axis] + vel[nb][axis]) * normal_sign;
@@ -875,11 +914,31 @@ impl CpuSolver {
                     }
 
                     let source_w = grid.heat_source_w_m3[idx] * vol;
-                    let a_p = sum_a_nb + net_f.max(0.0);
+                    let a_p0 = if transient {
+                        grid.rho_cp[idx] * vol / thermal_dt
+                    } else {
+                        0.0
+                    };
+                    let a_p = sum_a_nb + net_f.max(0.0) + a_p0;
                     if a_p > 1e-15 {
-                        let gs_target = ((sum_a_t + net_f.max(0.0) * t_curr[idx] + source_w) / a_p)
+                        let gs_target = ((sum_a_t
+                            + net_f.max(0.0) * t_curr[idx]
+                            + a_p0 * t_prev[idx]
+                            + source_w)
+                            / a_p)
                             .clamp(-100.0, 1200.0);
-                        let cell_omega = if ct == CELL_SOLID { omega } else { relax.min(1.0) };
+                        let cell_omega = if transient {
+                            if ct == CELL_SOLID {
+                                let mu = (sum_a_nb / a_p).clamp(0.0, 0.995);
+                                (2.0 / (1.0 + (1.0 - mu * mu).max(0.0).sqrt())).clamp(1.0, 1.72)
+                            } else {
+                                0.95
+                            }
+                        } else if ct == CELL_SOLID {
+                            omega
+                        } else {
+                            relax.min(1.0)
+                        };
                         let updated = ((1.0 - cell_omega) * t_curr[idx] + cell_omega * gs_target)
                             .clamp(-100.0, 1200.0);
                         let delta = (updated - t_curr[idx]).abs();

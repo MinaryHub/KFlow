@@ -673,8 +673,18 @@ pub struct PartThermalSummary {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProbeReading {
+    pub id: u64,
+    pub name: String,
+    pub position: [f32; 3],
+    pub probe: PointProbe,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SimulationSummary {
     pub steps: u64,
+    pub sim_time_s: f32,
+    pub converged: bool,
     pub backend_name: String,
     pub grid_dims: [usize; 3],
     pub cell_size_mm: f32,
@@ -687,6 +697,16 @@ pub struct SimulationSummary {
     pub total_heat_watts: f32,
     /// Net surface-to-ambient thermal radiation heat loss [W] (Stefan-Boltzmann)
     pub radiation_heat_watts: f32,
+    /// Net fluid enthalpy carried out across open boundaries [W]
+    pub convective_heat_out_watts: f32,
+    /// Inlet mass flow rate [kg/s]
+    pub inlet_mass_flow_kg_s: f32,
+    /// Outlet mass flow rate [kg/s]
+    pub outlet_mass_flow_kg_s: f32,
+    /// Relative mass conservation discrepancy `|m_in - m_out| / max(m_in, m_out) * 100` [%]
+    pub mass_balance_err_pct: f32,
+    /// Relative thermal energy balance discrepancy `|Q_in - (Q_conv + Q_rad)| / Q_in * 100` [%]
+    pub energy_balance_err_pct: f32,
     /// Operating volumetric airflow through rotating axial fan disks [CFM]
     pub fan_flow_cfm: f32,
     /// Total VOF liquid volume [L] (`sum(alpha * dx³) * 1000`)
@@ -719,6 +739,7 @@ pub struct SimulationSummary {
     pub advice_ko: Vec<String>,
     pub advice_en: Vec<String>,
     pub part_summaries: Vec<PartThermalSummary>,
+    pub probe_readings: Vec<ProbeReading>,
 }
 
 pub fn summarize_simulation(
@@ -731,6 +752,10 @@ pub fn summarize_simulation(
     let fluid = project.domain.fluid();
     let dx = grid.dx;
     let t_amb = project.domain.ambient_temp_c;
+    let [nx, ny, nz] = grid.dims;
+    let slice = nx * ny;
+    let rho_cp_fl = (fluid.density * fluid.specific_heat) as f64;
+    let cell_area = (dx as f64) * (dx as f64);
 
     let mut max_vel = 0.0f32;
     let mut sum_vel = 0.0f64;
@@ -748,6 +773,9 @@ pub fn summarize_simulation(
     let mut sum_outlet_p = 0.0f64;
     let mut cnt_outlet = 0usize;
     let mut inlet_vol_flow = 0.0f64;
+    let mut open_inflow_vol = 0.0f64;
+    let mut outlet_vol_flow = 0.0f64;
+    let mut conv_heat_out = 0.0f64;
 
     for (i, &ct) in grid.cell_type.iter().enumerate() {
         let t = fields.temperature_c[i];
@@ -773,10 +801,40 @@ pub fn summarize_simulation(
             cnt_inlet += 1;
             let v = grid.prescribed_vel[i];
             let sp = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt() as f64;
-            inlet_vol_flow += sp * (dx as f64) * (dx as f64);
+            let qv = sp * cell_area;
+            inlet_vol_flow += qv;
+            conv_heat_out -= rho_cp_fl * qv * ((t - t_amb) as f64);
         } else if ct == CELL_OUTLET {
             sum_outlet_p += fields.pressure_pa[i] as f64;
             cnt_outlet += 1;
+            let iz = i / slice;
+            let rem = i - iz * slice;
+            let iy = rem / nx;
+            let ix = rem - iy * nx;
+            let v = fields.velocity[i];
+            let u_out = if ix == nx - 1 {
+                v[0]
+            } else if ix == 0 {
+                -v[0]
+            } else if iy == ny - 1 {
+                v[1]
+            } else if iy == 0 {
+                -v[1]
+            } else if iz == nz - 1 {
+                v[2]
+            } else if iz == 0 {
+                -v[2]
+            } else {
+                (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
+            } as f64;
+            let qv = u_out * cell_area;
+            if qv >= 0.0 {
+                outlet_vol_flow += qv;
+                conv_heat_out += rho_cp_fl * qv * ((t - t_amb) as f64);
+            } else {
+                open_inflow_vol += -qv;
+                conv_heat_out -= rho_cp_fl * (-qv) * ((t - t_amb) as f64);
+            }
         }
     }
 
@@ -835,7 +893,6 @@ pub fn summarize_simulation(
     let mut rad_watts = 0.0f64;
     let t_rad_k = (project.domain.radiation_ambient_c + 273.15).clamp(50.0, 2500.0) as f64;
     let t_rad_k4 = t_rad_k.powi(4);
-    let [nx, ny, nz] = grid.dims;
 
     for iz in 0..nz {
         for iy in 0..ny {
@@ -916,9 +973,18 @@ pub fn summarize_simulation(
         }
     }
     let fan_flow_cfm = (fan_vol_flow_m3s * 2118.88) as f32;
+    let total_in_vol_flow = inlet_vol_flow + open_inflow_vol;
     if inlet_vol_flow < 1e-9 && fan_vol_flow_m3s > 0.0 {
         inlet_vol_flow = fan_vol_flow_m3s;
     }
+    let inlet_mass_flow_kg_s = (total_in_vol_flow * fluid.density as f64) as f32;
+    let outlet_mass_flow_kg_s = (outlet_vol_flow * fluid.density as f64) as f32;
+    let max_mflow = inlet_mass_flow_kg_s.max(outlet_mass_flow_kg_s);
+    let mass_balance_err_pct = if max_mflow > 1e-7 {
+        ((inlet_mass_flow_kg_s - outlet_mass_flow_kg_s).abs() / max_mflow * 100.0).min(100.0)
+    } else {
+        0.0
+    };
 
     let mut part_summaries = Vec::new();
     let mut overall_verdict = SafetyVerdict::Safe;
@@ -1059,6 +1125,23 @@ pub fn summarize_simulation(
     }
 
     let rad_w_f32 = rad_watts as f32;
+    let convective_heat_out_watts = conv_heat_out as f32;
+    let energy_balance_err_pct = if total_q > 0.05 && !project.domain.transient_thermal {
+        ((total_q - (convective_heat_out_watts + rad_w_f32)).abs() / total_q * 100.0).min(100.0)
+    } else {
+        0.0
+    };
+    let probe_readings: Vec<ProbeReading> = project
+        .probes
+        .iter()
+        .map(|mp| ProbeReading {
+            id: mp.id,
+            name: mp.name.clone(),
+            position: mp.position,
+            probe: probe_at_point(mp.position, grid, fields),
+        })
+        .collect();
+
     let (headline_ko, headline_en, advice_ko, advice_en) = build_plain_advice(
         project,
         overall_verdict,
@@ -1078,6 +1161,8 @@ pub fn summarize_simulation(
 
     SimulationSummary {
         steps,
+        sim_time_s: fields.sim_time_s,
+        converged: false,
         backend_name: backend_name.to_string(),
         grid_dims: grid.dims,
         cell_size_mm: dx * 1000.0,
@@ -1089,6 +1174,11 @@ pub fn summarize_simulation(
         hottest_part_name,
         total_heat_watts: total_q,
         radiation_heat_watts: rad_w_f32,
+        convective_heat_out_watts,
+        inlet_mass_flow_kg_s,
+        outlet_mass_flow_kg_s,
+        mass_balance_err_pct,
+        energy_balance_err_pct,
         fan_flow_cfm,
         liquid_volume_liters,
         peak_species_ppm: peak_species,
@@ -1112,6 +1202,7 @@ pub fn summarize_simulation(
         advice_ko,
         advice_en,
         part_summaries,
+        probe_readings,
     }
 }
 
@@ -1424,15 +1515,21 @@ pub fn export_markdown_report(project: &Project, sum: &SimulationSummary, lang: 
         );
         let _ = writeln!(
             md,
-            "- **격자 해상도**: `{} × {} × {}` (셀 간격 `{:.2} mm`), 가속 엔진: `{}` ({} 스텝)",
+            "- **격자 해상도**: `{} × {} × {}` (셀 간격 `{:.2} mm`), 가속 엔진: `{}` ({} 스텝, 물리 시간 `t = {:.2} s`{})",
             sum.grid_dims[0],
             sum.grid_dims[1],
             sum.grid_dims[2],
             sum.cell_size_mm,
             sum.backend_name,
-            sum.steps
+            sum.steps,
+            sum.sim_time_s,
+            if sum.converged { ", 수렴 완료" } else { "" }
         );
-        let _ = writeln!(md, "- **총 발열량**: `{:.2} W`\n", sum.total_heat_watts);
+        let _ = writeln!(
+            md,
+            "- **총 발열량**: `{:.2} W` · **질량 보존 오차**: `{:.1}%` · **에너지 수지 오차**: `{:.1}%`\n",
+            sum.total_heat_watts, sum.mass_balance_err_pct, sum.energy_balance_err_pct
+        );
 
         let _ = writeln!(md, "## 2. 핵심 공학 지표");
         let _ = writeln!(md, "| 지표 | 값 | 비고 |");
@@ -1500,8 +1597,13 @@ pub fn export_markdown_report(project: &Project, sum: &SimulationSummary, lang: 
         );
         let _ = writeln!(
             md,
-            "| 환기 횟수 / 공기 연령 | {:.2} ACH / {:.1} s | 실내 공조 지표 |\n",
+            "| 환기 횟수 / 공기 연령 | {:.2} ACH / {:.1} s | 실내 공조 지표 |",
             sum.air_changes_per_hour, sum.mean_air_age_s
+        );
+        let _ = writeln!(
+            md,
+            "| 질량 유량 (입구 / 출구) | {:.4} / {:.4} kg/s | 오차 {:.1}% |\n",
+            sum.inlet_mass_flow_kg_s, sum.outlet_mass_flow_kg_s, sum.mass_balance_err_pct
         );
 
         if !sum.part_summaries.is_empty() {
@@ -1526,7 +1628,30 @@ pub fn export_markdown_report(project: &Project, sum: &SimulationSummary, lang: 
             let _ = writeln!(md);
         }
 
-        let _ = writeln!(md, "## 4. 설계 개선 조언");
+        if !sum.probe_readings.is_empty() {
+            let _ = writeln!(md, "## 4. 가상 열전대 / 모니터 프로브 측정값");
+            let _ = writeln!(
+                md,
+                "| 센서명 | 위치 (mm) | 온도 (°C) | 유속 (m/s) | 정압 (Pa) |"
+            );
+            let _ = writeln!(md, "|---|---:|---:|---:|---:|");
+            for pr in &sum.probe_readings {
+                let _ = writeln!(
+                    md,
+                    "| {} | ({:.1}, {:.1}, {:.1}) | {:.2} | {:.3} | {:.2} |",
+                    pr.name,
+                    pr.position[0] * 1000.0,
+                    pr.position[1] * 1000.0,
+                    pr.position[2] * 1000.0,
+                    pr.probe.temperature_c,
+                    pr.probe.speed,
+                    pr.probe.pressure_pa
+                );
+            }
+            let _ = writeln!(md);
+        }
+
+        let _ = writeln!(md, "## 5. 설계 개선 조언");
         for tip in &sum.advice_ko {
             let _ = writeln!(md, "- {tip}");
         }
@@ -1545,23 +1670,52 @@ pub fn export_markdown_report(project: &Project, sum: &SimulationSummary, lang: 
         );
         let _ = writeln!(
             md,
-            "- **Grid**: `{} × {} × {}` (`{:.2} mm`), Backend: `{}` ({} steps)",
+            "- **Grid**: `{} × {} × {}` (`{:.2} mm`), Backend: `{}` ({} steps, `t = {:.2} s`{})",
             sum.grid_dims[0],
             sum.grid_dims[1],
             sum.grid_dims[2],
             sum.cell_size_mm,
             sum.backend_name,
-            sum.steps
+            sum.steps,
+            sum.sim_time_s,
+            if sum.converged { ", converged" } else { "" }
         );
         let _ = writeln!(
             md,
-            "- **Peak Temp**: `{:.2} °C`, **Q_rad**: `{:.2} W`, **Fan**: `{:.1} CFM`, **CO₂**: `{:.0} ppm`, **VOF Vol**: `{:.2} L`\n",
+            "- **Peak Temp**: `{:.2} °C`, **Q_rad**: `{:.2} W`, **Fan**: `{:.1} CFM`, **CO₂**: `{:.0} ppm`, **VOF Vol**: `{:.2} L`",
             sum.max_temp_c,
             sum.radiation_heat_watts,
             sum.fan_flow_cfm,
             sum.peak_species_ppm,
             sum.liquid_volume_liters
         );
+        let _ = writeln!(
+            md,
+            "- **Conservation Audit**: Mass balance error `{:.1}%` (`{:.4}` vs `{:.4} kg/s`), Energy balance error `{:.1}%`\n",
+            sum.mass_balance_err_pct,
+            sum.inlet_mass_flow_kg_s,
+            sum.outlet_mass_flow_kg_s,
+            sum.energy_balance_err_pct
+        );
+        if !sum.probe_readings.is_empty() {
+            let _ = writeln!(md, "## Virtual Thermocouple Probes");
+            let _ = writeln!(md, "| Sensor | Position (mm) | Temp (°C) | Speed (m/s) | Pressure (Pa) |");
+            let _ = writeln!(md, "|---|---:|---:|---:|---:|");
+            for pr in &sum.probe_readings {
+                let _ = writeln!(
+                    md,
+                    "| {} | ({:.1}, {:.1}, {:.1}) | {:.2} | {:.3} | {:.2} |",
+                    pr.name,
+                    pr.position[0] * 1000.0,
+                    pr.position[1] * 1000.0,
+                    pr.position[2] * 1000.0,
+                    pr.probe.temperature_c,
+                    pr.probe.speed,
+                    pr.probe.pressure_pa
+                );
+            }
+            let _ = writeln!(md);
+        }
         for tip in &sum.advice_en {
             let _ = writeln!(md, "- {tip}");
         }

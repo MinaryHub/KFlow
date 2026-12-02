@@ -2,7 +2,10 @@ use kflow_model::{
     preset_by_id, DomainBoundaries, DomainConfig, FaceBoundary, GridPreset, PartRole, PartShape,
     PartThermalMode, Project, ScenarioCategory, SolverBackendPref, TurbulenceModel,
 };
-use kflow_solver::{CpuSolver, GpuSolver, SimulationEngine, VoxelGrid};
+use kflow_solver::{
+    export_sweep_csv, run_parametric_sweep, CpuSolver, GpuSolver, SimulationEngine, SweepParam,
+    VoxelGrid,
+};
 
 #[test]
 fn test_composite_cht_conduction() {
@@ -43,6 +46,8 @@ fn test_composite_cht_conduction() {
         },
         parts: Vec::new(),
         next_part_id: 1,
+        probes: Vec::new(),
+        next_probe_id: 1,
     };
 
     proj.add_part(
@@ -343,4 +348,191 @@ fn test_co2_species_ventilation_dilution() {
         sum_low.mean_species_ppm,
         sum_high.mean_species_ppm
     );
+}
+
+#[test]
+fn test_tim_contact_resistance_temperature_jump() {
+    // 1D steady conduction across two aluminum slabs (x in [0, 0.05] & [0.05, 0.10], k = 167 W/(m·K)).
+    // Without TIM (R''_c = 0), T is linear across the interface (minimal jump between ix=19 and ix=20).
+    // With dry contact / pad TIM (R''_c = 5.0 K·cm²/W = 5e-4 m²·K/W), interface thermal resistance
+    // equals R_slab = 0.05 / 167 = 2.99e-4 m²·K/W on each side, so ~45% of the total 80 °C drop occurs RIGHT at the interface!
+    let make_bar = |r_tim_k_cm2_w: f32| -> Project {
+        let mut proj = Project {
+            format_version: 1,
+            name: "TIM Bar".into(),
+            description: String::new(),
+            preset_id: None,
+            category: ScenarioCategory::ElectronicsCooling,
+            domain: DomainConfig {
+                min: [0.0, 0.0, 0.0],
+                max: [0.10, 0.025, 0.025],
+                grid_preset: GridPreset::Custom,
+                custom_cells: [40, 10, 10],
+                fluid_id: "air_20c".into(),
+                ambient_temp_c: 20.0,
+                gravity: [0.0, 0.0, 0.0],
+                buoyancy_enabled: false,
+                turbulence: TurbulenceModel::Laminar,
+                smagorinsky_cs: 0.0,
+                turbulent_prandtl: 0.85,
+                backend_pref: SolverBackendPref::Cpu,
+                boundaries: DomainBoundaries {
+                    min_x: FaceBoundary::NoSlipIsothermal {
+                        temperature_c: 100.0,
+                    },
+                    max_x: FaceBoundary::NoSlipIsothermal {
+                        temperature_c: 20.0,
+                    },
+                    min_y: FaceBoundary::NoSlipAdiabatic,
+                    max_y: FaceBoundary::NoSlipAdiabatic,
+                    min_z: FaceBoundary::NoSlipAdiabatic,
+                    max_z: FaceBoundary::NoSlipAdiabatic,
+                },
+                ..DomainConfig::default()
+            },
+            parts: Vec::new(),
+            next_part_id: 1,
+            probes: Vec::new(),
+            next_probe_id: 1,
+        };
+        let p1 = proj.add_part(
+            "Left Al",
+            PartShape::Box {
+                min: [0.0025, 0.0, 0.0],
+                max: [0.050, 0.025, 0.025],
+            },
+            PartRole::Solid {
+                material_id: "al_6061".into(),
+                thermal: PartThermalMode::Conduction,
+            },
+        );
+        proj.add_part(
+            "Right Al",
+            PartShape::Box {
+                min: [0.050, 0.0, 0.0],
+                max: [0.0975, 0.025, 0.025],
+            },
+            PartRole::Solid {
+                material_id: "al_6061".into(),
+                thermal: PartThermalMode::Conduction,
+            },
+        );
+        if let Some(p) = proj.parts.iter_mut().find(|p| p.id == p1) {
+            p.contact_resistance_k_cm2_w = r_tim_k_cm2_w;
+        }
+        proj
+    };
+
+    let proj_ideal = make_bar(0.0);
+    let mut sim_ideal = CpuSolver::new(&proj_ideal, VoxelGrid::build(&proj_ideal));
+    sim_ideal.set_wall_bl_enhancement(false);
+    sim_ideal.step_n(120, 12);
+    let jump_ideal = sim_ideal.fields.temperature_c[sim_ideal.grid.idx(19, 5, 5)]
+        - sim_ideal.fields.temperature_c[sim_ideal.grid.idx(20, 5, 5)];
+
+    let proj_tim = make_bar(5.0);
+    let mut sim_tim = CpuSolver::new(&proj_tim, VoxelGrid::build(&proj_tim));
+    sim_tim.set_wall_bl_enhancement(false);
+    sim_tim.step_n(120, 12);
+    let jump_tim = sim_tim.fields.temperature_c[sim_tim.grid.idx(19, 5, 5)]
+        - sim_tim.fields.temperature_c[sim_tim.grid.idx(20, 5, 5)];
+
+    assert!(
+        jump_ideal < 4.0,
+        "Ideal bonded bar should have smooth linear gradient (~2.1 °C/cell), got jump={jump_ideal:.2} °C"
+    );
+    assert!(
+        jump_tim > 30.0 && jump_tim < 50.0,
+        "TIM R''_c = 5 K·cm²/W should produce ~37 °C interface temperature jump, got {jump_tim:.2} °C"
+    );
+}
+
+#[test]
+fn test_transient_thermal_inertia_ramp() {
+    // Adiabatic copper cube heated at Q = 50 W with transient_thermal = true, thermal_dt_s = 1.0 s.
+    // Analytical lumped ramp: ΔT = Q * t / (ρ * cp * V).
+    let mut proj = Project {
+        format_version: 1,
+        name: "Transient Adiabatic Block".into(),
+        description: String::new(),
+        preset_id: None,
+        category: ScenarioCategory::ElectronicsCooling,
+        domain: DomainConfig {
+            min: [0.0, 0.0, 0.0],
+            max: [0.04, 0.04, 0.04],
+            grid_preset: GridPreset::Custom,
+            custom_cells: [10, 10, 10],
+            fluid_id: "air_20c".into(),
+            ambient_temp_c: 20.0,
+            gravity: [0.0, 0.0, 0.0],
+            buoyancy_enabled: false,
+            transient_thermal: true,
+            thermal_dt_s: 1.0,
+            turbulence: TurbulenceModel::Laminar,
+            smagorinsky_cs: 0.0,
+            backend_pref: SolverBackendPref::Cpu,
+            boundaries: DomainBoundaries {
+                min_x: FaceBoundary::NoSlipAdiabatic,
+                max_x: FaceBoundary::NoSlipAdiabatic,
+                min_y: FaceBoundary::NoSlipAdiabatic,
+                max_y: FaceBoundary::NoSlipAdiabatic,
+                min_z: FaceBoundary::NoSlipAdiabatic,
+                max_z: FaceBoundary::NoSlipAdiabatic,
+            },
+            ..DomainConfig::default()
+        },
+        parts: Vec::new(),
+        next_part_id: 1,
+        probes: Vec::new(),
+        next_probe_id: 1,
+    };
+    // Fill entire interior with copper solid generating 50 W
+    proj.add_part(
+        "Heated Copper Block",
+        PartShape::Box {
+            min: [-0.01, -0.01, -0.01],
+            max: [0.05, 0.05, 0.05],
+        },
+        PartRole::Solid {
+            material_id: "copper_c11000".into(),
+            thermal: PartThermalMode::HeatPower { watts: 50.0 },
+        },
+    );
+
+    let grid = VoxelGrid::build(&proj);
+    let mut solver = CpuSolver::new(&proj, grid);
+    solver.set_wall_bl_enhancement(false);
+    solver.step_n(20, 8);
+
+    // Copper: ρ = 8940 kg/m³, cp = 385 J/(kg·K), V = 0.04³ = 6.4e-5 m³ => C_th = 220.28 J/K
+    // After t = 20 s at Q = 50 W => ΔT_exact = 1000 / 220.28 = 4.540 °C => T_exact = 24.54 °C
+    let t_center = solver.fields.temperature_c[solver.grid.idx(5, 5, 5)];
+    let dt_num = t_center - 20.0;
+    let dt_exact = 50.0 * 20.0 / (8940.0 * 385.0 * 0.04f32.powi(3));
+    let rel_err = (dt_num - dt_exact).abs() / dt_exact;
+    assert!(
+        (solver.fields.sim_time_s - 20.0).abs() < 1e-3,
+        "Expected physical time t = 20.0 s, got {:.3} s",
+        solver.fields.sim_time_s
+    );
+    assert!(
+        rel_err < 0.05,
+        "Transient adiabatic heating should match analytical ΔT={dt_exact:.3} °C within 5%, got ΔT={dt_num:.3} °C (err={:.2}%)",
+        rel_err * 100.0
+    );
+}
+
+#[test]
+fn test_parametric_sweep_monotonic_cooling() {
+    let proj = preset_by_id("cpu_heatsink");
+    let rows = run_parametric_sweep(&proj, SweepParam::InletVelocity, &[1.0, 2.5, 4.5], 70, true);
+    assert_eq!(rows.len(), 3);
+    assert!(
+        rows[0].max_temp_c > rows[1].max_temp_c && rows[1].max_temp_c > rows[2].max_temp_c,
+        "Increasing airflow in parametric sweep must monotonically cool CPU die: {:?}",
+        rows.iter().map(|r| r.max_temp_c).collect::<Vec<_>>()
+    );
+    let csv = export_sweep_csv(SweepParam::InletVelocity, &rows);
+    assert!(csv.contains("inlet_velocity (m/s),max_temp_C"));
+    assert_eq!(csv.lines().count(), 4);
 }

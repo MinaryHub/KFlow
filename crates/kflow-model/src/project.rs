@@ -231,6 +231,18 @@ fn default_species_diff() -> f32 {
     1.6e-5
 }
 
+fn default_thermal_dt() -> f32 {
+    0.5
+}
+
+fn default_conv_temp_tol() -> f32 {
+    0.02
+}
+
+fn default_conv_vel_tol() -> f32 {
+    0.003
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DomainConfig {
     /// Minimum corner `[x, y, z]` in world metres (Z is up, matching Kreate).
@@ -275,6 +287,21 @@ pub struct DomainConfig {
     /// Molecular diffusivity `D_m` [m²/s] (CO₂ in air ≈ 1.6e-5 m²/s).
     #[serde(default = "default_species_diff")]
     pub species_diffusivity: f32,
+    /// Enables implicit Backward-Euler transient thermal inertia `ρ·cp·∂T/∂t` (false = steady-state CHT).
+    #[serde(default)]
+    pub transient_thermal: bool,
+    /// Physical thermal time step `Δt_th` [s] per solver step when `transient_thermal` is true.
+    #[serde(default = "default_thermal_dt")]
+    pub thermal_dt_s: f32,
+    /// Automatically pause solver when temperature and velocity residuals meet convergence tolerances.
+    #[serde(default)]
+    pub auto_stop_converged: bool,
+    /// Max temperature change tolerance per step [°C] for steady convergence.
+    #[serde(default = "default_conv_temp_tol")]
+    pub convergence_temp_tol_c: f32,
+    /// Relative velocity L2 residual tolerance for steady convergence.
+    #[serde(default = "default_conv_vel_tol")]
+    pub convergence_vel_tol: f32,
     pub backend_pref: SolverBackendPref,
     pub boundaries: DomainBoundaries,
 }
@@ -301,6 +328,11 @@ impl Default for DomainConfig {
             species_enabled: false,
             species_ambient_ppm: 420.0,
             species_diffusivity: 1.6e-5,
+            transient_thermal: false,
+            thermal_dt_s: 0.5,
+            auto_stop_converged: false,
+            convergence_temp_tol_c: 0.02,
+            convergence_vel_tol: 0.003,
             backend_pref: SolverBackendPref::AutoGpu,
             boundaries: DomainBoundaries::default(),
         }
@@ -313,6 +345,14 @@ impl DomainConfig {
             (self.max[0] - self.min[0]).max(1e-4),
             (self.max[1] - self.min[1]).max(1e-4),
             (self.max[2] - self.min[2]).max(1e-4),
+        ]
+    }
+
+    pub fn center(&self) -> [f32; 3] {
+        [
+            0.5 * (self.min[0] + self.max[0]),
+            0.5 * (self.min[1] + self.max[1]),
+            0.5 * (self.min[2] + self.max[2]),
         ]
     }
 
@@ -601,6 +641,65 @@ impl PartShape {
             }
         }
     }
+
+    /// Translates the part geometry by `[dx, dy, dz]` metres.
+    pub fn translate(&mut self, delta: [f32; 3]) {
+        match self {
+            Self::Box { min, max } => {
+                for k in 0..3 {
+                    min[k] += delta[k];
+                    max[k] += delta[k];
+                }
+            }
+            Self::Cylinder {
+                center_a, center_b, ..
+            } => {
+                for k in 0..3 {
+                    center_a[k] += delta[k];
+                    center_b[k] += delta[k];
+                }
+            }
+            Self::Sphere { center, .. } => {
+                for k in 0..3 {
+                    center[k] += delta[k];
+                }
+            }
+            Self::TriMesh { vertices, .. } => {
+                for v in vertices {
+                    for k in 0..3 {
+                        v[k] += delta[k];
+                    }
+                }
+            }
+        }
+    }
+
+    /// Centers the geometry at `new_center` metres.
+    pub fn set_center(&mut self, new_center: [f32; 3]) {
+        let (lo, hi) = self.bounds();
+        let cur = [
+            0.5 * (lo[0] + hi[0]),
+            0.5 * (lo[1] + hi[1]),
+            0.5 * (lo[2] + hi[2]),
+        ];
+        self.translate([
+            new_center[0] - cur[0],
+            new_center[1] - cur[1],
+            new_center[2] - cur[2],
+        ]);
+    }
+
+    /// Resizes a `Box` shape symmetrically around its current center to `size` metres.
+    pub fn set_box_size(&mut self, size: [f32; 3]) {
+        if let Self::Box { min, max } = self {
+            for k in 0..3 {
+                let c = 0.5 * (min[k] + max[k]);
+                let half = 0.5 * size[k].max(0.0005);
+                min[k] = c - half;
+                max[k] = c + half;
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -610,6 +709,10 @@ pub struct ScenePart {
     pub visible: bool,
     pub shape: PartShape,
     pub role: PartRole,
+    /// Interfacial Thermal Contact Resistance (TIM / grease / pad) `R''_c` in `[K·cm²/W]`
+    /// applied across solid–solid faces touching another distinct part (0.0 = ideal bonded contact).
+    #[serde(default)]
+    pub contact_resistance_k_cm2_w: f32,
 }
 
 impl ScenePart {
@@ -637,6 +740,18 @@ impl ScenePart {
     }
 }
 
+/// Pinned 3D virtual thermocouple / anemometer sensor probe.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MonitorProbe {
+    pub id: u64,
+    pub name: String,
+    pub position: [f32; 3],
+}
+
+fn default_next_probe_id() -> u64 {
+    1
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Project {
     pub format_version: u32,
@@ -647,6 +762,10 @@ pub struct Project {
     pub domain: DomainConfig,
     pub parts: Vec<ScenePart>,
     pub next_part_id: u64,
+    #[serde(default)]
+    pub probes: Vec<MonitorProbe>,
+    #[serde(default = "default_next_probe_id")]
+    pub next_probe_id: u64,
 }
 
 impl Default for Project {
@@ -665,8 +784,32 @@ impl Project {
             visible: true,
             shape,
             role,
+            contact_resistance_k_cm2_w: 0.0,
         });
         id
+    }
+
+    pub fn add_probe(&mut self, name: impl Into<String>, position: [f32; 3]) -> u64 {
+        let id = self.next_probe_id.max(1);
+        self.next_probe_id = id + 1;
+        self.probes.push(MonitorProbe {
+            id,
+            name: name.into(),
+            position,
+        });
+        id
+    }
+
+    pub fn duplicate_part(&mut self, part_id: u64, offset: [f32; 3]) -> Option<u64> {
+        let orig = self.parts.iter().find(|p| p.id == part_id)?.clone();
+        let id = self.next_part_id;
+        self.next_part_id += 1;
+        let mut copy = orig;
+        copy.id = id;
+        copy.name = format!("{} (복사)", copy.name);
+        copy.shape.translate(offset);
+        self.parts.push(copy);
+        Some(id)
     }
 
     pub fn total_heat_watts(&self) -> f32 {

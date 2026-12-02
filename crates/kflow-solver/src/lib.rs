@@ -3,6 +3,7 @@
 pub mod lbm_cpu;
 pub mod lbm_gpu;
 pub mod post;
+pub mod sweep;
 pub mod voxel;
 
 use std::sync::Arc;
@@ -16,8 +17,10 @@ pub use post::{
     compute_scalar_field, export_colored_mesh_obj, export_markdown_report, export_slice_csv,
     export_vtk, extract_isosurface_mesh, probe_at_point, streamlines_to_tube_mesh,
     summarize_simulation, trace_streamlines, ColormapKind, ColoredMesh, FieldKind,
-    PartThermalSummary, PointProbe, SafetyVerdict, SimulationSummary, StreamlinePoint,
+    PartThermalSummary, PointProbe, ProbeReading, SafetyVerdict, SimulationSummary,
+    StreamlinePoint,
 };
+pub use sweep::{export_sweep_csv, run_parametric_sweep, SweepParam, SweepRow};
 pub use voxel::{
     VoxelGrid, CELL_FAN_DISK, CELL_FLUID, CELL_INLET, CELL_OUTLET, CELL_POROUS, CELL_SOLID,
 };
@@ -122,6 +125,25 @@ impl SimulationEngine {
         }
     }
 
+    /// Returns `true` when steady-state velocity and thermal residuals have stayed below tolerances
+    /// for at least 3 consecutive batches after warm-up (`step >= 40`).
+    pub fn is_converged(&self, project: &Project) -> bool {
+        if project.domain.transient_thermal
+            || project.domain.multiphase_vof
+            || self.step_count() < 40
+            || self.history.len() < 3
+        {
+            return false;
+        }
+        let t_tol = project.domain.convergence_temp_tol_c.max(1e-4);
+        let v_tol = project.domain.convergence_vel_tol.max(1e-5);
+        self.history
+            .iter()
+            .rev()
+            .take(3)
+            .all(|pt| pt.thermal_delta_c <= t_tol && pt.velocity_residual <= v_tol)
+    }
+
     pub fn step_n(&mut self, n_steps: usize, thermal_substeps: usize) -> ResidualPoint {
         let (vel_res, th_res) = match &mut self.backend {
             ActiveBackend::Gpu(g) => g.step_n(n_steps, thermal_substeps),
@@ -156,12 +178,14 @@ impl SimulationEngine {
     }
 
     pub fn summary(&self, project: &Project) -> SimulationSummary {
-        summarize_simulation(
+        let mut sum = summarize_simulation(
             project,
             self.grid(),
             self.fields(),
             self.step_count(),
             &self.backend_label,
-        )
+        );
+        sum.converged = self.is_converged(project);
+        sum
     }
 }

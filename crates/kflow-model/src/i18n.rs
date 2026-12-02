@@ -107,6 +107,46 @@ pub fn help_topic(key: &str, lang: Language) -> HelpTopic {
                 "Solves 3D advection-diffusion of CO₂ (ppm) or airborne contaminants with turbulent Schmidt number Sc_t = 0.7 for IAQ and cleanroom verification."
             },
         },
+        "transient" => HelpTopic {
+            title: if ko { "비정상 과도 열해석 (ρ·cp·∂T/∂t)" } else { "Transient Thermal Inertia (ρ·cp·∂T/∂t)" },
+            body: if ko {
+                "각 부품 재질의 실제 밀도(ρ)와 비열(cp)을 반영해 시간에 따른 온도 상승 곡선을 계산합니다. 단시간 피크 부하(예: 30초 고속 충전·급가속)에서 허용 온도에 도달하기까지 걸리는 시간을 정확히 예측할 수 있습니다."
+            } else {
+                "Implicit Backward-Euler transient thermal storage using per-material density ρ and specific heat cp to track real Temperature vs. Time (s) heat-up curves."
+            },
+        },
+        "tim_contact" => HelpTopic {
+            title: if ko { "접촉 열저항 / TIM (써멀그리스·패드)" } else { "Thermal Contact Resistance (TIM)" },
+            body: if ko {
+                "칩과 방열판 사이의 써멀그리스(0.25 K·cm²/W), 실리콘 패드(3.0 K·cm²/W), 건식 금속 접촉(5.0 K·cm²/W)에서 발생하는 계면 온도 점프(ΔT = q''·R''_c)를 반영해 실측 열전대 데이터와의 오차를 크게 줄입니다."
+            } else {
+                "Models interface thermal resistance R''_c [K·cm²/W] (thermal grease, gap pad, dry contact) across distinct solid parts, capturing real ΔT = q''·R''_c jumps."
+            },
+        },
+        "convergence" => HelpTopic {
+            title: if ko { "자동 수렴 판정 & 질량·에너지 수지" } else { "Auto-Convergence & Conservation Audit" },
+            body: if ko {
+                "실무 CFD 검증의 핵심은 잔차 감소와 물리량 보존입니다. KFlow는 입·출구 질량 유량 오차(%)와 총 발열량 대비 대류+복사 방열 에너지 수지 오차(%)를 실시간 감시하며, 온도 변화가 기준치 미만으로 안정화되면 자동 정지합니다."
+            } else {
+                "Tracks mass-flow balance (%) and thermal energy balance (%) between heat input and convective + radiative heat removal, auto-pausing once residuals settle."
+            },
+        },
+        "sweep" => HelpTopic {
+            title: if ko { "파라메트릭 설계 스윕 (A/B 비교)" } else { "Parametric Design Sweep (A/B Study)" },
+            body: if ko {
+                "입구 풍속·발열 배율·주변 온도·TIM 접촉저항을 여러 조건으로 자동 일괄 해석하여 최고 온도, 열저항(Rθ), 정압 강하(ΔP), 안전 판정을 표로 비교하고 CSV로 내보냅니다."
+            } else {
+                "Runs automated parameter sweeps (inlet velocity, heat scale, ambient temperature, TIM resistance) to compare T_max, Rθ, ΔP, and verdicts side-by-side."
+            },
+        },
+        "probes" => HelpTopic {
+            title: if ko { "가상 열전대 / 3D 모니터 프로브" } else { "Virtual Thermocouples / 3D Monitor Probes" },
+            body: if ko {
+                "실제 실험에서 열전대·풍속계를 부착하는 위치에 3D 모니터 포인트를 고정하여 국소 온도, 유속, 정압, CO₂ 농도를 실시간 추적합니다. 뷰포트에서 '프로브 측정' 모드를 켜고 단면을 클릭해 바로 측정할 수 있습니다."
+            } else {
+                "Pin 3D virtual thermocouples and anemometers at exact coordinates to monitor local temperature, speed, gauge pressure, and CO₂ live."
+            },
+        },
         _ => HelpTopic {
             title: if ko { "도움말" } else { "Help" },
             body: if ko {

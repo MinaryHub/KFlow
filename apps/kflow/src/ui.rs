@@ -8,7 +8,8 @@ use kflow_model::{
 };
 use kflow_render::{OrbitCamera, PartShadeMode, SliceAxis, ViewportSettings};
 use kflow_solver::{
-    ColormapKind, FieldKind, ResidualPoint, SafetyVerdict, SimulationSummary,
+    ColormapKind, FieldKind, PointProbe, ResidualPoint, SafetyVerdict, SimulationSummary,
+    SweepParam, SweepRow,
 };
 
 use crate::theme::Palette;
@@ -41,11 +42,11 @@ impl WizardStep {
             (Self::FluidDomain, false) => "2. Fluid",
             (Self::BoundaryHeat, true) => "3. 경계·발열",
             (Self::BoundaryHeat, false) => "3. Thermal",
-            (Self::PhysicsSolver, true) => "4. 난류·부력",
+            (Self::PhysicsSolver, true) => "4. 난류·물리",
             (Self::PhysicsSolver, false) => "4. Physics",
-            (Self::RunMonitor, true) => "5. 실행·수렴",
+            (Self::RunMonitor, true) => "5. 실행·센서",
             (Self::RunMonitor, false) => "5. Run",
-            (Self::ResultsReport, true) => "6. 결과·보고서",
+            (Self::ResultsReport, true) => "6. 결과·스윕",
             (Self::ResultsReport, false) => "6. Results",
         }
     }
@@ -62,10 +63,18 @@ pub enum UiAction {
     RebuildSolver,
     StepOnce(usize),
     ResetSolver,
+    Undo,
+    Redo,
     FitCamera,
     StandardView(&'static str),
     ToggleTheme,
     PickPartAtUv([f32; 2], f32),
+    ProbeAtUv([f32; 2], f32),
+    PinActiveProbe,
+    AddCenterProbe,
+    RemoveProbe(u64),
+    RunParametricSweep,
+    ExportSweepCsv,
 }
 
 pub struct UiState {
@@ -86,6 +95,14 @@ pub struct UiState {
     pub bridge_port: Option<u16>,
     pub field_min: f32,
     pub field_max: f32,
+    pub can_undo: bool,
+    pub can_redo: bool,
+    pub probe_mode: bool,
+    pub last_click_probe: Option<PointProbe>,
+    pub sweep_param: SweepParam,
+    pub sweep_values_str: String,
+    pub sweep_steps: usize,
+    pub sweep_results: Vec<SweepRow>,
 }
 
 impl Default for UiState {
@@ -108,6 +125,14 @@ impl Default for UiState {
             bridge_port: None,
             field_min: 20.0,
             field_max: 80.0,
+            can_undo: false,
+            can_redo: false,
+            probe_mode: false,
+            last_click_probe: None,
+            sweep_param: SweepParam::InletVelocity,
+            sweep_values_str: SweepParam::InletVelocity.default_values_str().into(),
+            sweep_steps: 80,
+            sweep_results: Vec::new(),
         }
     }
 }
@@ -128,6 +153,21 @@ pub fn draw_shell(
     let ko = state.lang.is_ko();
     let total_w = ui.max_rect().width();
     let narrow = total_w < 780.0;
+
+    // Global keyboard shortcuts (Ctrl+Z / Ctrl+Y)
+    if ui.input(|i| i.modifiers.command && !i.modifiers.shift && i.key_pressed(egui::Key::Z))
+        && state.can_undo
+    {
+        actions.push(UiAction::Undo);
+    }
+    if ui.input(|i| {
+        i.modifiers.command
+            && (i.key_pressed(egui::Key::Y)
+                || (i.modifiers.shift && i.key_pressed(egui::Key::Z)))
+    }) && state.can_redo
+    {
+        actions.push(UiAction::Redo);
+    }
 
     // 1. Top Command Ribbon
     egui::Panel::top("kflow_top_bar")
@@ -159,7 +199,7 @@ pub fn draw_shell(
                 );
                 ui.separator();
 
-                // Play / Pause + Step + Reset
+                // Play / Pause + Step + Reset + Undo / Redo
                 let run_btn = if state.running {
                     egui::Button::new(
                         RichText::new(if ko { "⏸ 일시정지" } else { "⏸ Pause" })
@@ -184,13 +224,27 @@ pub fn draw_shell(
                 if ui.button(if ko { "↺ 초기화" } else { "↺ Reset" }).clicked() {
                     actions.push(UiAction::ResetSolver);
                 }
+                if ui
+                    .add_enabled(state.can_undo, egui::Button::new("↩"))
+                    .on_hover_text(if ko { "실행 취소 (Ctrl+Z)" } else { "Undo (Ctrl+Z)" })
+                    .clicked()
+                {
+                    actions.push(UiAction::Undo);
+                }
+                if ui
+                    .add_enabled(state.can_redo, egui::Button::new("↪"))
+                    .on_hover_text(if ko { "다시 실행 (Ctrl+Y)" } else { "Redo (Ctrl+Y)" })
+                    .clicked()
+                {
+                    actions.push(UiAction::Redo);
+                }
 
                 ui.separator();
 
                 // Quick Preset Picker
                 egui::ComboBox::from_id_salt("top_preset")
                     .selected_text(format!("📦 {}", project.name))
-                    .width(if narrow { 170.0 } else { 250.0 })
+                    .width(if narrow { 170.0 } else { 240.0 })
                     .show_ui(ui, |ui| {
                         for p in list_presets() {
                             let title = if ko { p.title_ko } else { p.title_en };
@@ -269,8 +323,9 @@ pub fn draw_shell(
             ui.horizontal_wrapped(|ui| {
                 ui.label(
                     RichText::new(format!(
-                        "Step {}  |  {}×{}×{} ({:.2} mm)  |  {}",
+                        "Step {}  |  t = {:.2} s  |  {}×{}×{} ({:.2} mm)  |  {}",
                         summary.steps,
+                        summary.sim_time_s,
                         summary.grid_dims[0],
                         summary.grid_dims[1],
                         summary.grid_dims[2],
@@ -281,6 +336,15 @@ pub fn draw_shell(
                     .size(11.5)
                     .color(pal.text_muted),
                 );
+                if summary.converged {
+                    ui.separator();
+                    ui.label(
+                        RichText::new(if ko { "✅ 수렴 완료" } else { "✅ Converged" })
+                            .strong()
+                            .size(11.5)
+                            .color(pal.safe),
+                    );
+                }
                 if let Some(port) = state.bridge_port {
                     ui.separator();
                     ui.label(
@@ -303,13 +367,13 @@ pub fn draw_shell(
         let side_w = if narrow {
             (total_w * 0.86).clamp(280.0, 360.0)
         } else {
-            345.0
+            355.0
         };
         egui::Panel::left("kflow_wizard_panel")
             .resizable(!narrow)
             .default_size(side_w)
             .min_size(280.0)
-            .max_size(460.0)
+            .max_size(470.0)
             .frame(
                 Frame::NONE
                     .fill(pal.bg_panel)
@@ -358,7 +422,7 @@ pub fn draw_shell(
                             draw_step_physics(ui, pal, state, project, actions, ko);
                         }
                         WizardStep::RunMonitor => {
-                            draw_step_run_monitor(ui, pal, state, summary, history, actions, ko);
+                            draw_step_run_monitor(ui, pal, state, project, summary, history, actions, ko);
                         }
                         WizardStep::ResultsReport => {
                             draw_step_results(ui, pal, state, project, summary, actions, ko);
@@ -367,7 +431,7 @@ pub fn draw_shell(
             });
     }
 
-    // 4. Central 3D Interactive Viewport + Floating HUD + Colorbar
+    // 4. Central 3D Interactive Viewport + Floating HUD + Colorbar + Probe Card
     let mut viewport_rect = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(640.0, 480.0));
     egui::CentralPanel::default()
         .frame(Frame::NONE)
@@ -412,15 +476,20 @@ pub fn draw_shell(
                         (pos.x - rect.left()) / rect.width().max(1.0),
                         (pos.y - rect.top()) / rect.height().max(1.0),
                     ];
-                    actions.push(UiAction::PickPartAtUv(
-                        uv,
-                        rect.width() / rect.height().max(1.0),
-                    ));
+                    let aspect = rect.width() / rect.height().max(1.0);
+                    if state.probe_mode {
+                        actions.push(UiAction::ProbeAtUv(uv, aspect));
+                    } else {
+                        actions.push(UiAction::PickPartAtUv(uv, aspect));
+                    }
                 }
             }
 
             // Floating Top-Left Visualization HUD inside the viewport
-            draw_viewport_hud(ui, pal, rect, view, actions, ko, narrow);
+            draw_viewport_hud(ui, pal, rect, state, view, actions, ko, narrow);
+
+            // Floating Bottom-Left Click-to-Probe Readout Card
+            draw_probe_hud(ui, pal, rect, state, view, actions, ko);
 
             // Floating Bottom-Right Colorbar Legend inside the viewport
             draw_colorbar_hud(ui, pal, rect, view, state.field_min, state.field_max, ko);
@@ -934,6 +1003,7 @@ fn draw_step_boundary_heat(
         );
         let solids = builtin_solids();
         let mut remove_id = None;
+        let mut duplicate_id = None;
 
         for part in &mut project.parts {
             let selected = view.selected_part_id == Some(part.id);
@@ -1087,13 +1157,47 @@ fn draw_step_boundary_heat(
                                     });
                                 ui.label(
                                     RichText::new(format!(
-                                        "k = {:.1} W/m·K  |  방사율 ε = {:.2}",
-                                        cur_m.thermal_conductivity, cur_m.emissivity
+                                        "k = {:.1} W/m·K  |  ρ·cp = {:.2e} J/m³K  |  ε = {:.2}",
+                                        cur_m.thermal_conductivity,
+                                        cur_m.density * cur_m.specific_heat,
+                                        cur_m.emissivity
                                     ))
                                     .monospace()
-                                    .size(11.0)
+                                    .size(10.5)
                                     .color(pal.text_muted),
                                 );
+
+                                // TIM Contact Thermal Resistance
+                                ui.horizontal(|ui| {
+                                    ui.label(if ko { "TIM 접촉저항" } else { "TIM R''c" });
+                                    dirty |= ui
+                                        .add(
+                                            egui::DragValue::new(&mut part.contact_resistance_k_cm2_w)
+                                                .speed(0.05)
+                                                .range(0.0..=50.0)
+                                                .suffix(" K·cm²/W"),
+                                        )
+                                        .changed();
+                                    if ui.small_button("?").clicked() {
+                                        state.active_help = Some("tim_contact");
+                                    }
+                                });
+                                ui.horizontal_wrapped(|ui| {
+                                    for (lbl_ko, lbl_en, val) in [
+                                        ("이상(0)", "Ideal", 0.0f32),
+                                        ("그리스(0.25)", "Grease", 0.25),
+                                        ("패드(3.0)", "Pad", 3.0),
+                                        ("건조(5.0)", "Dry", 5.0),
+                                    ] {
+                                        if ui
+                                            .small_button(if ko { lbl_ko } else { lbl_en })
+                                            .clicked()
+                                        {
+                                            part.contact_resistance_k_cm2_w = val;
+                                            dirty = true;
+                                        }
+                                    }
+                                });
 
                                 match thermal {
                                     PartThermalMode::HeatPower { watts } => {
@@ -1108,7 +1212,6 @@ fn draw_step_boundary_heat(
                                                 )
                                                 .changed();
                                         });
-                                        // Quick expression/unit entry (e.g. `0.065 kW` or `=12*5`)
                                         ui.horizontal(|ui| {
                                             ui.add(
                                                 egui::TextEdit::singleline(&mut state.expr_buf)
@@ -1223,17 +1326,78 @@ fn draw_step_boundary_heat(
                             _ => {}
                         }
 
-                        ui.add_space(4.0);
-                        if ui
-                            .button(RichText::new(if ko { "🗑 부품 삭제" } else { "🗑 Remove Part" }).color(pal.critical))
-                            .clicked()
-                        {
-                            remove_id = Some(part.id);
+                        // CAD Position & Size mm-precision editing
+                        ui.separator();
+                        let (blo, bhi) = part.shape.bounds();
+                        let mut c_mm = [
+                            0.5 * (blo[0] + bhi[0]) * 1000.0,
+                            0.5 * (blo[1] + bhi[1]) * 1000.0,
+                            0.5 * (blo[2] + bhi[2]) * 1000.0,
+                        ];
+                        let mut moved = false;
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(if ko { "중심(mm)" } else { "Pos(mm)" }).size(11.0));
+                            moved |= ui.add(egui::DragValue::new(&mut c_mm[0]).speed(0.5).prefix("X:")).changed();
+                            moved |= ui.add(egui::DragValue::new(&mut c_mm[1]).speed(0.5).prefix("Y:")).changed();
+                            moved |= ui.add(egui::DragValue::new(&mut c_mm[2]).speed(0.5).prefix("Z:")).changed();
+                        });
+                        if moved {
+                            part.shape
+                                .set_center([c_mm[0] * 1e-3, c_mm[1] * 1e-3, c_mm[2] * 1e-3]);
+                            dirty = true;
                         }
+                        if matches!(part.shape, PartShape::Box { .. }) {
+                            let mut s_mm = [
+                                (bhi[0] - blo[0]) * 1000.0,
+                                (bhi[1] - blo[1]) * 1000.0,
+                                (bhi[2] - blo[2]) * 1000.0,
+                            ];
+                            let mut resized = false;
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(if ko { "크기(mm)" } else { "Size(mm)" }).size(11.0));
+                                resized |= ui
+                                    .add(egui::DragValue::new(&mut s_mm[0]).speed(0.5).range(0.5..=20_000.0).prefix("L:"))
+                                    .changed();
+                                resized |= ui
+                                    .add(egui::DragValue::new(&mut s_mm[1]).speed(0.5).range(0.5..=20_000.0).prefix("W:"))
+                                    .changed();
+                                resized |= ui
+                                    .add(egui::DragValue::new(&mut s_mm[2]).speed(0.5).range(0.5..=20_000.0).prefix("H:"))
+                                    .changed();
+                            });
+                            if resized {
+                                part.shape
+                                    .set_box_size([s_mm[0] * 1e-3, s_mm[1] * 1e-3, s_mm[2] * 1e-3]);
+                                dirty = true;
+                            }
+                        }
+
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .button(if ko { "📋 복제" } else { "📋 Duplicate" })
+                                .clicked()
+                            {
+                                duplicate_id = Some(part.id);
+                            }
+                            if ui
+                                .button(RichText::new(if ko { "🗑 부품 삭제" } else { "🗑 Remove Part" }).color(pal.critical))
+                                .clicked()
+                            {
+                                remove_id = Some(part.id);
+                            }
+                        });
                     });
             }
         }
 
+        if let Some(did) = duplicate_id {
+            let offset = (project.domain.size()[0] * 0.08).max(0.01);
+            if let Some(new_id) = project.duplicate_part(did, [offset, 0.0, 0.0]) {
+                view.selected_part_id = Some(new_id);
+                dirty = true;
+            }
+        }
         if let Some(rid) = remove_id {
             project.parts.retain(|p| p.id != rid);
             view.selected_part_id = None;
@@ -1398,15 +1562,76 @@ fn draw_step_physics(
         }
     });
 
+    ui.add_space(6.0);
+    card(ui, pal, if ko { "⏱ 비정상 과도 열해석 (ρ·cp·∂T/∂t)" } else { "⏱ Transient Thermal Inertia" }, Some("transient"), state, |ui, _| {
+        dirty |= ui
+            .checkbox(
+                &mut project.domain.transient_thermal,
+                if ko { "시간 의존 과도 열해석 활성화 (열용량 반영)" } else { "Enable Transient Thermal (Backward-Euler)" },
+            )
+            .changed();
+        if project.domain.transient_thermal {
+            ui.horizontal(|ui| {
+                ui.label(if ko { "스텝당 물리 시간 Δt" } else { "Time Step Δt" });
+                dirty |= ui
+                    .add(
+                        egui::DragValue::new(&mut project.domain.thermal_dt_s)
+                            .speed(0.1)
+                            .range(0.05..=60.0)
+                            .suffix(" s/step"),
+                    )
+                    .changed();
+            });
+            ui.label(
+                RichText::new(if ko {
+                    "고체·유체 열용량(ρ·cp)을 반영해 예열·과열 곡선 T(t)을 실시간 추적합니다."
+                } else {
+                    "Integrates per-material ρ·cp storage to track realistic warm-up/cool-down curves T(t)."
+                })
+                .size(11.0)
+                .color(pal.text_muted),
+            );
+        }
+    });
+
+    ui.add_space(6.0);
+    card(ui, pal, if ko { "🎯 자동 수렴 정지 (Auto-Stop)" } else { "🎯 Auto-Convergence Stopping" }, Some("convergence"), state, |ui, _| {
+        ui.checkbox(
+            &mut project.domain.auto_stop_converged,
+            if ko { "수렴 기준 도달 시 자동 일시정지" } else { "Auto-pause when converged" },
+        );
+        if project.domain.auto_stop_converged {
+            ui.horizontal(|ui| {
+                ui.label(if ko { "온도 허용 오차" } else { "Temp Tol." });
+                ui.add(
+                    egui::DragValue::new(&mut project.domain.convergence_temp_tol_c)
+                        .speed(0.005)
+                        .range(0.001..=1.0)
+                        .suffix(" °C"),
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.label(if ko { "속도 잔차 기준" } else { "Vel Tol." });
+                ui.add(
+                    egui::DragValue::new(&mut project.domain.convergence_vel_tol)
+                        .speed(0.0005)
+                        .range(0.0001..=0.05),
+                );
+            });
+        }
+    });
+
     if dirty {
         actions.push(UiAction::RebuildSolver);
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_step_run_monitor(
     ui: &mut egui::Ui,
     pal: Palette,
     state: &mut UiState,
+    project: &Project,
     summary: &SimulationSummary,
     history: &[ResidualPoint],
     actions: &mut Vec<UiAction>,
@@ -1443,15 +1668,27 @@ fn draw_step_run_monitor(
     });
 
     ui.add_space(6.0);
-    card(ui, pal, if ko { "📈 수렴 잔차 & 최고 온도 추이" } else { "📈 Convergence & Peak Temp History" }, None, state, |ui, _| {
+    card(ui, pal, if ko { "📈 수렴 잔차 & 최고 온도 추이" } else { "📈 Convergence & Peak Temp History" }, Some("convergence"), state, |ui, _| {
         ui.label(
             RichText::new(format!(
-                "Step {}  |  T_max = {:.2} °C  |  |u|_max = {:.2} m/s",
-                summary.steps, summary.max_temp_c, summary.max_velocity_m_s
+                "Step {}  |  t = {:.2} s  |  T_max = {:.2} °C",
+                summary.steps, summary.sim_time_s, summary.max_temp_c
             ))
             .monospace()
-            .size(12.0),
+            .size(11.5),
         );
+        if summary.converged {
+            ui.label(
+                RichText::new(if ko {
+                    "✅ 정상상태 수렴 기준 충족"
+                } else {
+                    "✅ Steady-state convergence achieved"
+                })
+                .strong()
+                .size(11.5)
+                .color(pal.safe),
+            );
+        }
         draw_sparkline(
             ui,
             pal,
@@ -1470,6 +1707,112 @@ fn draw_step_run_monitor(
             if ko { "속도 잔차 log10(ε)" } else { "Velocity Residual log10(ε)" },
             pal.accent,
         );
+    });
+
+    ui.add_space(6.0);
+    card(ui, pal, if ko { "⚖ 질량 · 에너지 보존성 감사" } else { "⚖ Mass & Energy Conservation Audit" }, None, state, |ui, _| {
+        let m_col = if summary.mass_balance_err_pct <= 5.0 {
+            pal.safe
+        } else if summary.mass_balance_err_pct <= 15.0 {
+            pal.caution
+        } else {
+            pal.critical
+        };
+        let e_col = if summary.energy_balance_err_pct <= 10.0 {
+            pal.safe
+        } else if summary.energy_balance_err_pct <= 25.0 {
+            pal.caution
+        } else {
+            pal.critical
+        };
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(if ko { "질량 유량 (입/출)" } else { "Mass Flow (In/Out)" }).size(11.5).color(pal.text_muted));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "{:.4} / {:.4} kg/s ({:.1}%)",
+                        summary.inlet_mass_flow_kg_s,
+                        summary.outlet_mass_flow_kg_s,
+                        summary.mass_balance_err_pct
+                    ))
+                    .monospace()
+                    .size(11.0)
+                    .color(m_col),
+                );
+            });
+        });
+        if summary.total_heat_watts > 0.05 && !project.domain.transient_thermal {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(if ko { "열수지 (입력 vs 방출)" } else { "Heat (In vs Out)" }).size(11.5).color(pal.text_muted));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "{:.1} W vs {:.1} W ({:.1}%)",
+                            summary.total_heat_watts,
+                            summary.convective_heat_out_watts + summary.radiation_heat_watts,
+                            summary.energy_balance_err_pct
+                        ))
+                        .monospace()
+                        .size(11.0)
+                        .color(e_col),
+                    );
+                });
+            });
+        }
+    });
+
+    ui.add_space(6.0);
+    card(ui, pal, if ko { "📍 가상 열전대 / 모니터 센서" } else { "📍 Virtual Thermocouple Probes" }, Some("probes"), state, |ui, state| {
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .selectable_label(
+                    state.probe_mode,
+                    if ko { "🎯 3D 단면 클릭 측정" } else { "🎯 Click-to-Probe" },
+                )
+                .clicked()
+            {
+                state.probe_mode = !state.probe_mode;
+            }
+            if ui
+                .small_button(if ko { "+ 중심 센서 추가" } else { "+ Center Probe" })
+                .clicked()
+            {
+                actions.push(UiAction::AddCenterProbe);
+            }
+        });
+        ui.add_space(4.0);
+        if summary.probe_readings.is_empty() {
+            ui.label(
+                RichText::new(if ko {
+                    "고정된 센서가 없습니다. 3D 단면을 클릭해 측정하거나 센서를 추가하세요."
+                } else {
+                    "No pinned probes yet. Toggle Click-to-Probe and click any point on the 3D slice."
+                })
+                .size(11.0)
+                .color(pal.text_muted),
+            );
+        } else {
+            for pr in &summary.probe_readings {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("📍").color(pal.accent));
+                    ui.label(RichText::new(&pr.name).strong().size(11.5));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.small_button("✕").clicked() {
+                            actions.push(UiAction::RemoveProbe(pr.id));
+                        }
+                        ui.label(
+                            RichText::new(format!(
+                                "{:.1} °C · {:.2} m/s",
+                                pr.probe.temperature_c, pr.probe.speed
+                            ))
+                            .monospace()
+                            .size(11.0)
+                            .color(pal.text),
+                        );
+                    });
+                });
+            }
+        }
     });
 }
 
@@ -1544,6 +1887,7 @@ fn draw_step_results(
                 row("Cd / Cl", format!("{:.3} / {:.3}", summary.drag_coeff_cd, summary.lift_coeff_cl));
                 row(if ko { "환기 ACH / 공기연령" } else { "ACH / Air Age" }, format!("{:.1} / {:.1} s", summary.air_changes_per_hour, summary.mean_air_age_s));
                 row(if ko { "정체 구역 (Dead-zone)" } else { "Dead-zone %" }, format!("{:.1} %", summary.dead_zone_pct));
+                row(if ko { "질량 보존 오차" } else { "Mass Bal. Err" }, format!("{:.1} %", summary.mass_balance_err_pct));
             });
     });
 
@@ -1567,6 +1911,89 @@ fn draw_step_results(
             }
         });
     }
+
+    ui.add_space(6.0);
+    card(ui, pal, if ko { "⚡ 파라메트릭 설계 스윕 (A/B 비교)" } else { "⚡ Parametric Design Sweep" }, Some("sweep"), state, |ui, state| {
+        let mut param_changed = false;
+        egui::ComboBox::from_id_salt("sweep_param_combo")
+            .selected_text(state.sweep_param.label(ko))
+            .width(265.0)
+            .show_ui(ui, |ui| {
+                for sp in SweepParam::ALL {
+                    if ui
+                        .selectable_label(state.sweep_param == sp, sp.label(ko))
+                        .clicked()
+                    {
+                        state.sweep_param = sp;
+                        param_changed = true;
+                    }
+                }
+            });
+        if param_changed {
+            state.sweep_values_str = state.sweep_param.default_values_str().into();
+            state.sweep_results.clear();
+        }
+        ui.horizontal(|ui| {
+            ui.label(if ko { "비교 값" } else { "Values" });
+            ui.add(
+                egui::TextEdit::singleline(&mut state.sweep_values_str)
+                    .hint_text("1.0, 2.5, 4.5")
+                    .desired_width(175.0),
+            );
+        });
+        ui.horizontal(|ui| {
+            ui.label(if ko { "점당 스텝" } else { "Steps/pt" });
+            ui.add(egui::Slider::new(&mut state.sweep_steps, 40..=180));
+        });
+        ui.horizontal(|ui| {
+            let run_btn = egui::Button::new(
+                RichText::new(if ko { "▶ 스윕 실행 (A/B)" } else { "▶ Run Sweep" })
+                    .strong()
+                    .color(Color32::WHITE),
+            )
+            .fill(pal.accent);
+            if ui.add(run_btn).clicked() {
+                actions.push(UiAction::RunParametricSweep);
+            }
+            if !state.sweep_results.is_empty()
+                && ui.button(if ko { "CSV 저장" } else { "Save CSV" }).clicked()
+            {
+                actions.push(UiAction::ExportSweepCsv);
+            }
+        });
+        if !state.sweep_results.is_empty() {
+            ui.add_space(4.0);
+            egui::Grid::new("sweep_res_grid")
+                .num_columns(5)
+                .striped(true)
+                .spacing([8.0, 3.0])
+                .show(ui, |ui| {
+                    ui.label(RichText::new(state.sweep_param.unit()).strong().size(11.0));
+                    ui.label(RichText::new("T_max").strong().size(11.0));
+                    ui.label(RichText::new("Rθ").strong().size(11.0));
+                    ui.label(RichText::new("ΔP").strong().size(11.0));
+                    ui.label(RichText::new(if ko { "판정" } else { "Status" }).strong().size(11.0));
+                    ui.end_row();
+                    for r in &state.sweep_results {
+                        let vc = verdict_color(r.verdict, pal);
+                        ui.label(RichText::new(format!("{:.2}", r.param_value)).monospace().size(11.0));
+                        ui.label(RichText::new(format!("{:.1}°C", r.max_temp_c)).monospace().size(11.0));
+                        ui.label(
+                            RichText::new(
+                                r.thermal_resistance_k_w
+                                    .map(|v| format!("{v:.3}"))
+                                    .unwrap_or_else(|| "-".into()),
+                            )
+                            .monospace()
+                            .size(11.0),
+                        );
+                        ui.label(RichText::new(format!("{:.1}Pa", r.pressure_drop_pa)).monospace().size(11.0));
+                        ui.label(RichText::new("●").color(vc));
+                        ui.end_row();
+                    }
+                });
+        }
+    });
 
     ui.add_space(6.0);
     card(ui, pal, if ko { "💡 설계 개선 조언" } else { "💡 Design Advice" }, Some("nusselt"), state, |ui, _| {
@@ -1612,10 +2039,12 @@ fn draw_step_results(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_viewport_hud(
     ui: &mut egui::Ui,
     pal: Palette,
     vp_rect: Rect,
+    state: &mut UiState,
     view: &mut ViewportSettings,
     actions: &mut Vec<UiAction>,
     ko: bool,
@@ -1675,6 +2104,25 @@ fn draw_viewport_hud(
                         ui.checkbox(&mut view.show_streamlines, if ko { "유선" } else { "Lines" });
                         ui.checkbox(&mut view.show_particles, if ko { "입자" } else { "Flow" });
                         ui.checkbox(&mut view.show_isosurface, if ko { "등온/와류면" } else { "Iso" });
+                        ui.checkbox(&mut view.show_probes, if ko { "센서핀" } else { "Pins" });
+
+                        let probe_btn = egui::Button::new(
+                            RichText::new(if ko { "📍 프로브" } else { "📍 Probe" })
+                                .size(11.5)
+                                .color(if state.probe_mode { Color32::WHITE } else { pal.text }),
+                        )
+                        .fill(if state.probe_mode { pal.accent } else { pal.bg_panel });
+                        if ui
+                            .add(probe_btn)
+                            .on_hover_text(if ko {
+                                "활성화 후 3D 단면 위를 클릭하면 온도·유속·압력을 즉시 측정합니다"
+                            } else {
+                                "Click anywhere on the 3D slice plane to inspect T, |u|, Δp"
+                            })
+                            .clicked()
+                        {
+                            state.probe_mode = !state.probe_mode;
+                        }
 
                         ui.separator();
                         if ui
@@ -1712,6 +2160,71 @@ fn draw_viewport_hud(
                             }
                         }
                     });
+                });
+        });
+}
+
+fn draw_probe_hud(
+    ui: &mut egui::Ui,
+    pal: Palette,
+    vp_rect: Rect,
+    state: &mut UiState,
+    view: &mut ViewportSettings,
+    actions: &mut Vec<UiAction>,
+    ko: bool,
+) {
+    let Some(pr) = state.last_click_probe.clone() else {
+        return;
+    };
+    let h = 84.0f32;
+    let pos = egui::pos2(vp_rect.left() + 12.0, vp_rect.bottom() - h - 12.0);
+    egui::Area::new(egui::Id::new("kflow_probe_hud"))
+        .fixed_pos(pos)
+        .show(ui.ctx(), |ui| {
+            Frame::NONE
+                .fill(pal.bg_card.linear_multiply(0.92))
+                .stroke(Stroke::new(1.2, pal.accent))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(10, 7))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "📍 ({:.1}, {:.1}, {:.1}) mm",
+                                pr.position[0] * 1000.0,
+                                pr.position[1] * 1000.0,
+                                pr.position[2] * 1000.0
+                            ))
+                            .strong()
+                            .size(11.5)
+                            .color(pal.accent),
+                        );
+                        if ui.small_button(if ko { "+ 센서 고정" } else { "+ Pin" }).clicked() {
+                            actions.push(UiAction::PinActiveProbe);
+                        }
+                        if ui.small_button("✕").clicked() {
+                            state.last_click_probe = None;
+                            view.active_probe = None;
+                        }
+                    });
+                    ui.label(
+                        RichText::new(format!(
+                            "T = {:.2} °C  |  |u| = {:.3} m/s  |  Δp = {:.2} Pa",
+                            pr.temperature_c, pr.speed, pr.pressure_pa
+                        ))
+                        .monospace()
+                        .size(11.5)
+                        .color(pal.text),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "τ_age = {:.1} s  |  CO₂ = {:.0} ppm  |  α = {:.2}",
+                            pr.air_age_s, pr.species_ppm, pr.liquid_alpha
+                        ))
+                        .monospace()
+                        .size(10.5)
+                        .color(pal.text_muted),
+                    );
                 });
         });
 }

@@ -12,7 +12,8 @@ pub use materials::{
 };
 pub use presets::{list_presets, preset_by_id, PresetInfo};
 pub use project::{
-    DomainBoundaries, DomainConfig, FaceBoundary, FaceId, GridPreset, PartRole, PartShape,
-    PartThermalMode, Project, ScenarioCategory, ScenePart, SolverBackendPref, TurbulenceModel,
+    DomainBoundaries, DomainConfig, FaceBoundary, FaceId, GridPreset, MonitorProbe, PartRole,
+    PartShape, PartThermalMode, Project, ScenarioCategory, ScenePart, SolverBackendPref,
+    TurbulenceModel,
 };
 pub use units::{parse_quantity, QuantityKind};

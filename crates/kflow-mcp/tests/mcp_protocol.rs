@@ -25,9 +25,9 @@ fn test_mcp_full_cfd_workflow() {
         }))
         .expect("tools reply");
     let list = tools["result"]["tools"].as_array().expect("tools array");
-    assert!(list.len() >= 18, "expected >= 18 MCP tools, got {}", list.len());
+    assert!(list.len() >= 21, "expected >= 21 MCP tools, got {}", list.len());
 
-    // 3. Load room HVAC preset on Fast grid + run 50 steps
+    // 3. Load room HVAC preset on Fast grid + run 40 steps
     let load = router
         .handle_jsonrpc(&json!({
             "jsonrpc": "2.0",
@@ -71,7 +71,7 @@ fn test_mcp_full_cfd_workflow() {
     assert_eq!(val["steps_completed"], 40);
     assert!(val["summary"]["max_temp_c"].as_f64().unwrap() > 18.0);
 
-    // 4. Probe a room point
+    // 4. Probe a room point and manage pinned virtual thermocouple probes
     let probe = router
         .handle_jsonrpc(&json!({
             "jsonrpc": "2.0",
@@ -84,4 +84,40 @@ fn test_mcp_full_cfd_workflow() {
         }))
         .expect("probe reply");
     assert!(probe["result"]["isError"].is_null());
+
+    let add_probe = router
+        .handle_jsonrpc(&json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "manage_probes",
+                "arguments": {
+                    "action": "add",
+                    "name": "Desk TC",
+                    "position": [1.8, 1.4, 1.0]
+                }
+            }
+        }))
+        .expect("add probe reply");
+    assert!(add_probe["result"]["isError"].is_null());
+
+    // 5. Run a quick 2-point parametric sweep via MCP
+    let sweep = router
+        .handle_jsonrpc(&json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": {
+                "name": "run_parametric_sweep",
+                "arguments": {
+                    "param": "heat_scale",
+                    "values": [0.5, 1.5],
+                    "steps": 30,
+                    "fast_grid": true
+                }
+            }
+        }))
+        .expect("sweep reply");
+    assert!(sweep["result"]["isError"].is_null());
 }

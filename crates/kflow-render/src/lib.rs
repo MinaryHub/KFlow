@@ -50,6 +50,10 @@ pub enum PartShadeMode {
     TranslucentXray,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ViewportSettings {
     pub field: FieldKind,
@@ -66,6 +70,10 @@ pub struct ViewportSettings {
     pub iso_level_norm: f32,
     pub part_mode: PartShadeMode,
     pub show_domain_box: bool,
+    #[serde(default = "default_true")]
+    pub show_probes: bool,
+    #[serde(default)]
+    pub active_probe: Option<[f32; 3]>,
     pub dark_background: bool,
     pub selected_part_id: Option<u64>,
 }
@@ -85,6 +93,8 @@ impl Default for ViewportSettings {
             iso_level_norm: 0.55,
             part_mode: PartShadeMode::ThermalSurface,
             show_domain_box: true,
+            show_probes: true,
+            active_probe: None,
             dark_background: true,
             selected_part_id: None,
         }
@@ -209,6 +219,48 @@ impl OrbitCamera {
             }
         }
         best.map(|(_, id)| id)
+    }
+
+    /// Intersects the viewport click ray with the active X/Y/Z cross-section slice plane for Click-to-Probe.
+    pub fn pick_slice_point(
+        &self,
+        uv: [f32; 2],
+        aspect: f32,
+        project: &Project,
+        settings: &ViewportSettings,
+    ) -> Option<[f32; 3]> {
+        let inv_vp = self.view_proj(aspect).inverse();
+        let ndc_x = uv[0] * 2.0 - 1.0;
+        let ndc_y = 1.0 - uv[1] * 2.0;
+        let near_h = inv_vp * Vec4::new(ndc_x, ndc_y, 0.0, 1.0);
+        let far_h = inv_vp * Vec4::new(ndc_x, ndc_y, 1.0, 1.0);
+        let orig = near_h.truncate() / near_h.w;
+        let dir = ((far_h.truncate() / far_h.w) - orig).normalize_or_zero();
+
+        let ax = settings.slice_axis.index();
+        if dir[ax].abs() < 1e-6 {
+            return None;
+        }
+        let lo = project.domain.min;
+        let hi = project.domain.max;
+        let plane_coord = lo[ax] + settings.slice_pos.clamp(0.0, 1.0) * (hi[ax] - lo[ax]);
+        let t = (plane_coord - orig[ax]) / dir[ax];
+        if t <= 0.0 {
+            return None;
+        }
+        let hit = orig + dir * t;
+        let size = project.domain.size();
+        for k in 0..3 {
+            let margin = size[k] * 0.05;
+            if hit[k] < lo[k] - margin || hit[k] > hi[k] + margin {
+                return None;
+            }
+        }
+        Some([
+            hit.x.clamp(lo[0], hi[0]),
+            hit.y.clamp(lo[1], hi[1]),
+            hit.z.clamp(lo[2], hi[2]),
+        ])
     }
 }
 
@@ -502,6 +554,79 @@ pub fn build_scene_geometry(
             settings.dark_background,
         );
         push_inlet_arrows(&mut line_verts, &project.domain);
+    }
+
+    // 6. 3D Virtual Thermocouple Monitor Probes & Click-to-Probe Reticle
+    let pin_r = (grid.dx * 0.85).max(0.0018);
+    let stem_h = (grid.dx * 3.0).max(0.0055);
+    if settings.show_probes {
+        let pin_col = [0.14, 0.92, 0.88, 1.0];
+        let tip_col = [1.0, 0.82, 0.20, 1.0];
+        for probe in &project.probes {
+            let p = Vec3::from_array(probe.position);
+            let head = p + Vec3::Z * stem_h;
+            push_polyline(&mut line_verts, &[p.to_array(), head.to_array()], pin_col);
+            push_polyline(
+                &mut line_verts,
+                &[
+                    (p - Vec3::X * pin_r * 1.4).to_array(),
+                    (p + Vec3::X * pin_r * 1.4).to_array(),
+                ],
+                tip_col,
+            );
+            push_polyline(
+                &mut line_verts,
+                &[
+                    (p - Vec3::Y * pin_r * 1.4).to_array(),
+                    (p + Vec3::Y * pin_r * 1.4).to_array(),
+                ],
+                tip_col,
+            );
+            push_arrow_diamond(
+                &mut opaque_verts,
+                &mut opaque_indices,
+                head,
+                -Vec3::Z,
+                pin_r * 0.95,
+                pin_col,
+            );
+            push_arrow_diamond(
+                &mut opaque_verts,
+                &mut opaque_indices,
+                p,
+                Vec3::Z,
+                pin_r * 0.45,
+                tip_col,
+            );
+        }
+    }
+    if let Some(ap) = settings.active_probe {
+        let p = Vec3::from_array(ap);
+        let ret_col = [1.0, 0.84, 0.14, 1.0];
+        let arm = pin_r * 2.2;
+        push_polyline(
+            &mut line_verts,
+            &[(p - Vec3::X * arm).to_array(), (p + Vec3::X * arm).to_array()],
+            ret_col,
+        );
+        push_polyline(
+            &mut line_verts,
+            &[(p - Vec3::Y * arm).to_array(), (p + Vec3::Y * arm).to_array()],
+            ret_col,
+        );
+        push_polyline(
+            &mut line_verts,
+            &[(p - Vec3::Z * arm).to_array(), (p + Vec3::Z * arm).to_array()],
+            ret_col,
+        );
+        push_arrow_diamond(
+            &mut opaque_verts,
+            &mut opaque_indices,
+            p,
+            Vec3::Z,
+            pin_r * 0.75,
+            ret_col,
+        );
     }
 
     SceneGeometryBuffers {

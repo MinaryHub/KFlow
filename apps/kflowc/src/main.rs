@@ -7,7 +7,8 @@ use kflow_kreate::read_kreate_or_cad_file;
 use kflow_model::{list_presets, preset_by_id, GridPreset, Language, Project, SolverBackendPref};
 use kflow_render::{render_headless_png, OrbitCamera, ViewportSettings};
 use kflow_solver::{
-    export_markdown_report, export_slice_csv, export_vtk, FieldKind, SimulationEngine,
+    export_markdown_report, export_slice_csv, export_sweep_csv, export_vtk, run_parametric_sweep,
+    FieldKind, SimulationEngine, SweepParam,
 };
 
 fn print_help() {
@@ -18,7 +19,9 @@ fn print_help() {
            kflowc presets\n\
            kflowc validate\n\
            kflowc run [--preset <ID> | --file <PATH>] [--steps <N>] [--grid fast|standard|fine|ultra]\n\
-                      [--cpu] [--vtk <OUT.vtk>] [--csv <OUT.csv>] [--report <OUT.md>] [--png <OUT.png>]\n",
+                      [--cpu] [--vtk <OUT.vtk>] [--csv <OUT.csv>] [--report <OUT.md>] [--png <OUT.png>]\n\
+           kflowc sweep [--preset <ID> | --file <PATH>] --param <inlet_velocity|heat_scale|ambient_temp_c|contact_resistance>\n\
+                        --values <v1,v2,...> [--steps <N>] [--full-grid] [--csv <OUT.csv>]\n",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -48,6 +51,12 @@ fn main() {
         }
         "run" => {
             if let Err(e) = cmd_run(&args[1..]) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+        }
+        "sweep" => {
+            if let Err(e) = cmd_sweep(&args[1..]) {
                 eprintln!("error: {e}");
                 std::process::exit(1);
             }
@@ -261,5 +270,96 @@ fn run_validation_suite() -> Result<(), String> {
         );
     }
     println!("All validation checks passed.");
+    Ok(())
+}
+
+fn cmd_sweep(args: &[String]) -> Result<(), String> {
+    let mut preset = "cpu_heatsink".to_string();
+    let mut file_path: Option<String> = None;
+    let mut param_str = "inlet_velocity".to_string();
+    let mut values_str = "1.0,2.5,4.5".to_string();
+    let mut steps = 90usize;
+    let mut fast_grid = true;
+    let mut out_csv: Option<String> = None;
+
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--preset" => preset = it.next().ok_or("--preset needs ID")?.clone(),
+            "--file" => file_path = Some(it.next().ok_or("--file needs PATH")?.clone()),
+            "--param" => param_str = it.next().ok_or("--param needs name")?.clone(),
+            "--values" => values_str = it.next().ok_or("--values needs v1,v2,...")?.clone(),
+            "--steps" => {
+                steps = it
+                    .next()
+                    .ok_or("--steps needs N")?
+                    .parse()
+                    .map_err(|_| "invalid --steps")?
+            }
+            "--full-grid" => fast_grid = false,
+            "--csv" => out_csv = Some(it.next().ok_or("--csv needs PATH")?.clone()),
+            other => return Err(format!("unknown option `{other}`")),
+        }
+    }
+
+    let param = SweepParam::from_id(&param_str)
+        .ok_or_else(|| format!("unknown --param `{param_str}` (use inlet_velocity|heat_scale|ambient_temp_c|contact_resistance)"))?;
+    let values: Vec<f32> = values_str
+        .split(',')
+        .filter_map(|s| s.trim().parse::<f32>().ok())
+        .collect();
+    if values.is_empty() {
+        return Err("no numeric values parsed from --values".into());
+    }
+
+    let project = if let Some(fp) = &file_path {
+        Project::load_file(Path::new(fp))?
+    } else {
+        preset_by_id(&preset)
+    };
+
+    println!(
+        "[KFlow Sweep] Project: {} | Param: {} ({}) | Points: {:?} | Steps: {}",
+        project.name,
+        param.id(),
+        param.unit(),
+        values,
+        steps
+    );
+    let rows = run_parametric_sweep(&project, param, &values, steps, fast_grid);
+    println!(
+        "  {:>10} | {:>9} | {:>9} | {:>9} | {:>9} | {:>8} | {:>8} | {}",
+        param.unit(),
+        "T_max °C",
+        "T_fl °C",
+        "R_th K/W",
+        "dP Pa",
+        "Q_rad W",
+        "Fan CFM",
+        "Verdict"
+    );
+    println!("  {}", "-".repeat(86));
+    for r in &rows {
+        let rt = r
+            .thermal_resistance_k_w
+            .map(|v| format!("{v:>9.4}"))
+            .unwrap_or_else(|| format!("{:>9}", "-"));
+        println!(
+            "  {:>10.3} | {:>9.2} | {:>9.2} | {} | {:>9.2} | {:>8.2} | {:>8.1} | {}",
+            r.param_value,
+            r.max_temp_c,
+            r.mean_fluid_temp_c,
+            rt,
+            r.pressure_drop_pa,
+            r.radiation_heat_watts,
+            r.fan_flow_cfm,
+            r.verdict.label(false)
+        );
+    }
+
+    if let Some(cp) = out_csv {
+        std::fs::write(&cp, export_sweep_csv(param, &rows)).map_err(|e| e.to_string())?;
+        println!("  wrote Sweep CSV -> {cp}");
+    }
     Ok(())
 }

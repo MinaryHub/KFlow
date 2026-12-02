@@ -25,16 +25,16 @@ struct Params {
     gx: f32,
     gy: f32,
     gz: f32,
-    flags: u32, // bit 0: buoyancy, bit 1: wall_bl, bit 2: radiation, bit 3: multiphase_vof
+    flags: u32, // bit 0: buoyancy, bit 1: wall_bl, bit 2: radiation, bit 3: multiphase_vof, bit 4: transient_thermal
 
     rad_ambient_k: f32,
     vof_liquid_density: f32,
     vof_surface_tension: f32,
-    _pad0: f32,
+    thermal_dt_s: f32,
 }
 
 @group(0) @binding(0) var<uniform> params: Params;
-@group(0) @binding(1) var<storage, read> cell_info: array<u32>; // low 8: cell_type, bit 8: fixed_temp
+@group(0) @binding(1) var<storage, read> cell_info: array<u32>; // low 8: cell_type, bit 8: fixed_temp, bits 16..31: part_index
 @group(0) @binding(2) var<storage, read> cell_props: array<vec4<f32>>; // x: cond, y: q_w_m3, z: presc_temp, w: porous_loss or fan u_max
 @group(0) @binding(3) var<storage, read> presc_vel: array<vec4<f32>>; // xyz: inlet vel or fan axis, w: emissivity (solid) or fan a_max (fan)
 @group(0) @binding(4) var<storage, read> f_src: array<f32>;
@@ -44,6 +44,8 @@ struct Params {
 @group(0) @binding(8) var<storage, read_write> temp_dst: array<f32>;
 @group(0) @binding(9) var<storage, read_write> nut_buf: array<f32>;
 @group(0) @binding(10) var<storage, read> fan_swirl_alpha: array<vec4<f32>>; // xyz: fan swirl [m/s], w: VOF liquid alpha
+@group(0) @binding(11) var<storage, read> thermal_props: array<vec2<f32>>; // x: rho_cp [J/(m^3*K)], y: contact_res [m^2*K/W]
+@group(0) @binding(12) var<storage, read_write> temp_prev: array<f32>;
 
 const Q: u32 = 19u;
 const SIGMA_SB: f32 = 5.670374e-8;
@@ -415,6 +417,8 @@ fn thermal_cell(gid: vec3<u32>, color: u32) {
     let inv_nu = 1.0 / max(params.nu_phys, 1e-12);
     let bl_enhance = (params.flags & 2u) != 0u;
     let rad_enabled = (params.flags & 4u) != 0u;
+    let transient = (params.flags & 16u) != 0u;
+    let part_idx = info >> 16u;
     let t_rad_k = params.rad_ambient_k;
     let eps_solid = presc_vel[idx].w;
     let t_old = temp_src[idx];
@@ -450,6 +454,7 @@ fn thermal_cell(gid: vec3<u32>, color: u32) {
         let nb = cell_idx(u32(nxi), u32(nyi), u32(nzi));
         let info_nb = cell_info[nb];
         let ct_nb = info_nb & 0xffu;
+        let part_idx_nb = info_nb >> 16u;
         let props_nb = cell_props[nb];
 
         if ct_nb == 1u && (info_nb & 0x100u) == 0u && props_nb.x < 1e-4 {
@@ -475,7 +480,14 @@ fn thermal_cell(gid: vec3<u32>, color: u32) {
             }
         }
 
-        let d_face = k_harm * area / dx;
+        var d_face = k_harm * area / dx;
+        if ct == 1u && ct_nb == 1u && part_idx != 0xffffu && part_idx_nb != 0xffffu && part_idx != part_idx_nb {
+            let r_c = max(thermal_props[idx].y, thermal_props[nb].y);
+            if r_c > 0.0 {
+                d_face = area / (dx / max(k_harm, 1e-12) + r_c);
+            }
+        }
+
         var f_face = 0.0;
         if ct != 1u && ct_nb != 1u {
             let vel_nb = macro_vel_p[nb].xyz;
@@ -513,14 +525,30 @@ fn thermal_cell(gid: vec3<u32>, color: u32) {
     }
 
     let source_w = props.y * vol;
-    let a_p = sum_a_nb + max(net_f, 0.0);
+    var a_p0 = 0.0;
+    if transient {
+        a_p0 = thermal_props[idx].x * vol / max(params.thermal_dt_s, 1e-4);
+    }
+    let a_p = sum_a_nb + max(net_f, 0.0) + a_p0;
     if a_p > 1e-15 {
-        let t_target = clamp((sum_a_t + max(net_f, 0.0) * t_old + source_w) / a_p, -100.0, 1200.0);
-        let cell_omega = select(0.85, 1.4025, ct == 1u);
+        let t_target = clamp((sum_a_t + max(net_f, 0.0) * t_old + a_p0 * temp_prev[idx] + source_w) / a_p, -100.0, 1200.0);
+        let steady_omega = select(0.85, 1.4025, ct == 1u);
+        let mu = clamp(sum_a_nb / a_p, 0.0, 0.995);
+        let tr_omega = clamp(2.0 / (1.0 + sqrt(max(1.0 - mu * mu, 0.0))), 1.0, 1.72);
+        let cell_omega = select(steady_omega, select(0.95, tr_omega, ct == 1u), transient);
         temp_dst[idx] = clamp((1.0 - cell_omega) * t_old + cell_omega * t_target, -100.0, 1200.0);
     } else {
         temp_dst[idx] = t_old;
     }
+}
+
+@compute @workgroup_size(4, 4, 4)
+fn snapshot_temp_prev(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if gid.x >= params.nx || gid.y >= params.ny || gid.z >= params.nz {
+        return;
+    }
+    let idx = cell_idx(gid.x, gid.y, gid.z);
+    temp_prev[idx] = temp_src[idx];
 }
 
 @compute @workgroup_size(4, 4, 4)
