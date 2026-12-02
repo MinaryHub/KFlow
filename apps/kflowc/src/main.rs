@@ -20,7 +20,7 @@ fn print_help() {
            kflowc presets\n\
            kflowc validate\n\
            kflowc run [--preset <ID> | --file <PATH>] [--steps <N>] [--grid fast|standard|fine|ultra]\n\
-                      [--cpu] [--save <OUT.kflow>] [--vtk <OUT.vtk>] [--csv <OUT.csv>] [--report <OUT.md>] [--png <OUT.png>]\n\
+                      [--cpu] [--vectors] [--no-contours] [--save <OUT.kflow>] [--vtk <OUT.vtk>] [--csv <OUT.csv>] [--report <OUT.md>] [--png <OUT.png>]\n\
            kflowc sweep [--preset <ID> | --file <PATH>] --param <inlet_velocity|heat_scale|ambient_temp_c|contact_resistance>\n\
                         --values <v1,v2,...> [--steps <N>] [--full-grid] [--csv <OUT.csv>]\n\
            kflowc grid-study [--preset <ID> | --file <PATH>] [--steps <N>] [--csv <OUT.csv>]\n",
@@ -89,6 +89,8 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     let mut out_report: Option<String> = None;
     let mut out_png: Option<String> = None;
     let mut field_str = "temperature".to_string();
+    let mut show_vectors = false;
+    let mut show_contours = true;
 
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -112,6 +114,8 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
                 });
             }
             "--cpu" => force_cpu = true,
+            "--vectors" => show_vectors = true,
+            "--no-contours" => show_contours = false,
             "--save" => out_save = Some(it.next().ok_or("--save needs PATH")?.clone()),
             "--field" => field_str = it.next().ok_or("--field needs name")?.clone(),
             "--vtk" => out_vtk = Some(it.next().ok_or("--vtk needs PATH")?.clone()),
@@ -223,6 +227,8 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     }
     if let Some(pp) = out_png {
         let mut vs = ViewportSettings::default();
+        vs.show_vectors = show_vectors;
+        vs.show_contours = show_contours;
         vs.field = match field_str.as_str() {
             "velocity" => FieldKind::VelocityMag,
             "pressure" => FieldKind::Pressure,

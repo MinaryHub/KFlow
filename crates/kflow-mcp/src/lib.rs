@@ -732,6 +732,18 @@ pub fn execute_on_parts(
             if let Some(sl) = params.get("show_streamlines").and_then(Value::as_bool) {
                 view.show_streamlines = sl;
             }
+            if let Some(v) = params.get("show_vectors").and_then(Value::as_bool) {
+                view.show_vectors = v;
+            }
+            if let Some(c) = params.get("show_contours").and_then(Value::as_bool) {
+                view.show_contours = c;
+            }
+            if let Some(h) = params.get("show_hotspot").and_then(Value::as_bool) {
+                view.show_hotspot = h;
+            }
+            if let Some(op) = params.get("slice_opacity").and_then(Value::as_f64) {
+                view.slice_opacity = (op as f32).clamp(0.15, 0.98);
+            }
             if let Some(iso) = params.get("show_isosurface").and_then(Value::as_bool) {
                 view.show_isosurface = iso;
             }
@@ -1075,6 +1087,10 @@ pub fn tools_schema() -> Value {
                     "colormap": { "type": "string", "enum": ["thermal", "turbo", "viridis", "coolwarm"] },
                     "slice_axis": { "type": "string", "enum": ["x", "y", "z"] },
                     "slice_pos": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                    "slice_opacity": { "type": "number", "minimum": 0.15, "maximum": 0.98 },
+                    "show_contours": { "type": "boolean" },
+                    "show_vectors": { "type": "boolean" },
+                    "show_hotspot": { "type": "boolean" },
                     "show_streamlines": { "type": "boolean" },
                     "show_isosurface": { "type": "boolean" },
                     "part_mode": { "type": "string", "enum": ["thermal", "solid", "xray"] },

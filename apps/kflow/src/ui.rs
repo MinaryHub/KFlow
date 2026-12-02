@@ -101,6 +101,8 @@ pub struct UiState {
     pub bridge_port: Option<u16>,
     pub field_min: f32,
     pub field_max: f32,
+    pub hotspot_pos: Option<[f32; 3]>,
+    pub hotspot_temp_c: f32,
     pub can_undo: bool,
     pub can_redo: bool,
     pub probe_mode: bool,
@@ -140,6 +142,8 @@ impl Default for UiState {
             bridge_port: None,
             field_min: 20.0,
             field_max: 80.0,
+            hotspot_pos: None,
+            hotspot_temp_c: 0.0,
             can_undo: false,
             can_redo: false,
             probe_mode: false,
@@ -483,37 +487,70 @@ pub fn draw_shell(
                 Color32::WHITE,
             );
 
-            // Floating 3D Virtual Thermocouple Labels projected into viewport screen-space
-            if view.show_probes && !summary.probe_readings.is_empty() {
+            // Floating 3D Virtual Thermocouple Labels & Peak Hotspot Pill projected into screen-space
+            {
                 let aspect = rect.width() / rect.height().max(1.0);
                 let painter = ui.painter().with_clip_rect(rect);
-                for pr in &summary.probe_readings {
-                    if let Some(uv) = camera.project_to_uv(pr.probe.position, aspect) {
-                        let px = rect.left() + uv[0] * rect.width();
-                        let py = rect.top() + uv[1] * rect.height() - 18.0;
-                        let text = format!("{}: {:.1} °C", pr.name, pr.probe.temperature_c);
-                        let galley = painter.layout_no_wrap(
-                            text,
-                            egui::FontId::monospace(11.0),
-                            Color32::WHITE,
-                        );
-                        let pad = Vec2::new(6.0, 3.0);
-                        let pill = Rect::from_center_size(
-                            egui::pos2(px, py),
-                            galley.size() + pad * 2.0,
-                        );
-                        painter.rect_filled(
-                            pill,
-                            CornerRadius::same(4),
-                            Color32::from_rgba_unmultiplied(15, 22, 34, 215),
-                        );
-                        painter.rect_stroke(
-                            pill,
-                            CornerRadius::same(4),
-                            Stroke::new(1.0, pal.accent),
-                            egui::StrokeKind::Outside,
-                        );
-                        painter.galley(pill.min + pad, galley, Color32::WHITE);
+                if view.show_probes && !summary.probe_readings.is_empty() {
+                    for pr in &summary.probe_readings {
+                        if let Some(uv) = camera.project_to_uv(pr.probe.position, aspect) {
+                            let px = rect.left() + uv[0] * rect.width();
+                            let py = rect.top() + uv[1] * rect.height() - 18.0;
+                            let text = format!("{}: {:.1} °C", pr.name, pr.probe.temperature_c);
+                            let galley = painter.layout_no_wrap(
+                                text,
+                                egui::FontId::monospace(11.0),
+                                Color32::WHITE,
+                            );
+                            let pad = Vec2::new(6.0, 3.0);
+                            let pill = Rect::from_center_size(
+                                egui::pos2(px, py),
+                                galley.size() + pad * 2.0,
+                            );
+                            painter.rect_filled(
+                                pill,
+                                CornerRadius::same(4),
+                                Color32::from_rgba_unmultiplied(15, 22, 34, 220),
+                            );
+                            painter.rect_stroke(
+                                pill,
+                                CornerRadius::same(4),
+                                Stroke::new(1.0, pal.accent),
+                                egui::StrokeKind::Outside,
+                            );
+                            painter.galley(pill.min + pad, galley, Color32::WHITE);
+                        }
+                    }
+                }
+                if view.show_hotspot {
+                    if let Some(hp) = state.hotspot_pos {
+                        if let Some(uv) = camera.project_to_uv(hp, aspect) {
+                            let px = rect.left() + uv[0] * rect.width();
+                            let py = rect.top() + uv[1] * rect.height() - 20.0;
+                            let text = format!("Peak {:.1} °C", state.hotspot_temp_c);
+                            let galley = painter.layout_no_wrap(
+                                text,
+                                egui::FontId::monospace(11.0),
+                                Color32::WHITE,
+                            );
+                            let pad = Vec2::new(6.0, 3.0);
+                            let pill = Rect::from_center_size(
+                                egui::pos2(px, py),
+                                galley.size() + pad * 2.0,
+                            );
+                            painter.rect_filled(
+                                pill,
+                                CornerRadius::same(4),
+                                Color32::from_rgba_unmultiplied(150, 28, 22, 225),
+                            );
+                            painter.rect_stroke(
+                                pill,
+                                CornerRadius::same(4),
+                                Stroke::new(1.1, Color32::from_rgb(255, 165, 92)),
+                                egui::StrokeKind::Outside,
+                            );
+                            painter.galley(pill.min + pad, galley, Color32::WHITE);
+                        }
                     }
                 }
             }
@@ -557,6 +594,11 @@ pub fn draw_shell(
 
             // Floating Top-Left Visualization HUD inside the viewport
             draw_viewport_hud(ui, pal, rect, state, view, actions, ko, narrow);
+
+            // Floating Top-Right Interactive 3D XYZ Orientation Triad Gizmo
+            if !narrow {
+                draw_orientation_gizmo(ui, pal, rect, camera, actions);
+            }
 
             // Floating Bottom-Left Click-to-Probe Readout Card
             draw_probe_hud(ui, pal, rect, state, view, actions, ko);
@@ -2482,7 +2524,9 @@ fn draw_viewport_hud(
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(Margin::symmetric(10, 7))
                 .show(ui, |ui| {
+                    let mut viz_dirty = false;
                     ui.horizontal_wrapped(|ui| {
+                        let prev_field = view.field;
                         egui::ComboBox::from_id_salt("hud_field")
                             .selected_text(view.field.label(ko))
                             .width(128.0)
@@ -2491,42 +2535,133 @@ fn draw_viewport_hud(
                                     ui.selectable_value(&mut view.field, f, f.label(ko));
                                 }
                             });
+                        if view.field != prev_field {
+                            viz_dirty = true;
+                        }
 
                         if !narrow {
+                            let prev_cmap = view.colormap;
                             egui::ComboBox::from_id_salt("hud_cmap")
                                 .selected_text(view.colormap.label(ko))
-                                .width(118.0)
+                                .width(114.0)
                                 .show_ui(ui, |ui| {
                                     for cm in ColormapKind::ALL {
                                         ui.selectable_value(&mut view.colormap, cm, cm.label(ko));
                                     }
                                 });
+                            if view.colormap != prev_cmap {
+                                viz_dirty = true;
+                            }
                         }
 
-                        ui.checkbox(&mut view.show_slice, if ko { "단면" } else { "Slice" });
+                        if ui
+                            .checkbox(&mut view.show_slice, if ko { "단면" } else { "Slice" })
+                            .changed()
+                        {
+                            viz_dirty = true;
+                        }
                         if view.show_slice {
                             for (ax, lbl) in [
                                 (SliceAxis::X, "X"),
                                 (SliceAxis::Y, "Y"),
                                 (SliceAxis::Z, "Z"),
                             ] {
-                                if ui.selectable_label(view.slice_axis == ax, lbl).clicked() {
+                                if ui.selectable_label(view.slice_axis == ax, lbl).clicked()
+                                    && view.slice_axis != ax
+                                {
                                     view.slice_axis = ax;
+                                    viz_dirty = true;
                                 }
                             }
-                            ui.add(
-                                egui::Slider::new(&mut view.slice_pos, 0.05..=0.95)
-                                    .show_value(false)
-                                    .max_decimals(2),
-                            );
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut view.slice_pos, 0.05..=0.95)
+                                        .show_value(false)
+                                        .max_decimals(2),
+                                )
+                                .changed()
+                            {
+                                viz_dirty = true;
+                            }
+                            if !narrow {
+                                if ui
+                                    .checkbox(
+                                        &mut view.show_contours,
+                                        if ko { "등고선" } else { "Contours" },
+                                    )
+                                    .changed()
+                                {
+                                    viz_dirty = true;
+                                }
+                                ui.label(
+                                    RichText::new(if ko { "투명" } else { "α" })
+                                        .size(11.0)
+                                        .color(pal.text_muted),
+                                );
+                                if ui
+                                    .add_sized(
+                                        [56.0, 16.0],
+                                        egui::Slider::new(&mut view.slice_opacity, 0.20..=0.98)
+                                            .show_value(false),
+                                    )
+                                    .on_hover_text(if ko {
+                                        "단면 불투명도 조절"
+                                    } else {
+                                        "Slice plane opacity"
+                                    })
+                                    .changed()
+                                {
+                                    viz_dirty = true;
+                                }
+                            }
                         }
                     });
 
                     ui.horizontal_wrapped(|ui| {
-                        ui.checkbox(&mut view.show_streamlines, if ko { "유선" } else { "Lines" });
-                        ui.checkbox(&mut view.show_particles, if ko { "입자" } else { "Flow" });
-                        ui.checkbox(&mut view.show_isosurface, if ko { "등온/와류면" } else { "Iso" });
-                        ui.checkbox(&mut view.show_probes, if ko { "센서핀" } else { "Pins" });
+                        if ui
+                            .checkbox(&mut view.show_streamlines, if ko { "유선" } else { "Lines" })
+                            .changed()
+                        {
+                            viz_dirty = true;
+                        }
+                        if ui
+                            .checkbox(&mut view.show_vectors, if ko { "벡터(→)" } else { "Vec" })
+                            .changed()
+                        {
+                            viz_dirty = true;
+                        }
+                        if ui
+                            .checkbox(&mut view.show_particles, if ko { "입자" } else { "Flow" })
+                            .changed()
+                        {
+                            viz_dirty = true;
+                        }
+                        if ui
+                            .checkbox(
+                                &mut view.show_isosurface,
+                                if ko { "등온/와류면" } else { "Iso" },
+                            )
+                            .changed()
+                        {
+                            viz_dirty = true;
+                        }
+                        if ui
+                            .checkbox(&mut view.show_probes, if ko { "센서핀" } else { "Pins" })
+                            .changed()
+                        {
+                            viz_dirty = true;
+                        }
+                        if ui
+                            .checkbox(&mut view.show_hotspot, if ko { "핫스팟" } else { "Peak" })
+                            .on_hover_text(if ko {
+                                "최고 온도 지점(T_max) 자동 3D 비콘 표시"
+                            } else {
+                                "Highlight 3D peak thermal hotspot (T_max)"
+                            })
+                            .changed()
+                        {
+                            viz_dirty = true;
+                        }
 
                         let probe_btn = egui::Button::new(
                             RichText::new(if ko { "📍 프로브" } else { "📍 Probe" })
@@ -2553,8 +2688,10 @@ fn draw_viewport_hud(
                                 if ko { "열화상 CAD" } else { "Thermal CAD" },
                             )
                             .clicked()
+                            && view.part_mode != PartShadeMode::ThermalSurface
                         {
                             view.part_mode = PartShadeMode::ThermalSurface;
+                            viz_dirty = true;
                         }
                         if ui
                             .selectable_label(
@@ -2562,25 +2699,161 @@ fn draw_viewport_hud(
                                 "X-Ray",
                             )
                             .clicked()
+                            && view.part_mode != PartShadeMode::TranslucentXray
                         {
                             view.part_mode = PartShadeMode::TranslucentXray;
+                            viz_dirty = true;
                         }
 
                         if !narrow {
                             ui.separator();
-                            for (cmd, lbl) in [
-                                ("iso", "ISO"),
-                                ("front", if ko { "정면" } else { "Front" }),
-                                ("top", if ko { "평면" } else { "Top" }),
-                            ] {
-                                if ui.small_button(lbl).clicked() {
-                                    actions.push(UiAction::StandardView(cmd));
-                                }
-                            }
                             if ui.small_button("Fit").clicked() {
                                 actions.push(UiAction::FitCamera);
                             }
                         }
+                    });
+
+                    if viz_dirty {
+                        actions.push(UiAction::MarkGeomDirty);
+                    }
+                });
+        });
+}
+
+/// Interactive top-right 3D XYZ Orientation Triad Gizmo with quick-snap camera view buttons.
+fn draw_orientation_gizmo(
+    ui: &mut egui::Ui,
+    pal: Palette,
+    vp_rect: Rect,
+    camera: &OrbitCamera,
+    actions: &mut Vec<UiAction>,
+) {
+    let gizmo_w = 104.0f32;
+    let pos = egui::pos2(vp_rect.right() - gizmo_w - 12.0, vp_rect.top() + 10.0);
+    egui::Area::new(egui::Id::new("kflow_orient_gizmo"))
+        .fixed_pos(pos)
+        .show(ui.ctx(), |ui| {
+            Frame::NONE
+                .fill(pal.bg_card.linear_multiply(0.84))
+                .stroke(Stroke::new(1.0, pal.border))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::symmetric(6, 6))
+                .show(ui, |ui| {
+                    ui.vertical_centered(|ui| {
+                        let (dial_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(82.0, 82.0), Sense::hover());
+                        let painter = ui.painter_at(dial_rect);
+                        let center = dial_rect.center();
+                        let outer_r = 37.0f32;
+                        let shaft_r = 25.0f32;
+
+                        // Frosted studio compass disc
+                        painter.circle_filled(
+                            center,
+                            outer_r,
+                            Color32::from_rgba_unmultiplied(12, 18, 28, 175),
+                        );
+                        painter.circle_stroke(
+                            center,
+                            outer_r,
+                            Stroke::new(1.0, pal.border.linear_multiply(1.15)),
+                        );
+
+                        let (right, up, fwd) = camera.basis_axes();
+                        let dot3 = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+
+                        struct AxisDraw {
+                            label: &'static str,
+                            dir: [f32; 3],
+                            color: Color32,
+                            depth: f32,
+                            sx: f32,
+                            sy: f32,
+                        }
+
+                        let mut axes = [
+                            (
+                                "X",
+                                [1.0, 0.0, 0.0],
+                                Color32::from_rgb(239, 83, 80),
+                            ),
+                            (
+                                "Y",
+                                [0.0, 1.0, 0.0],
+                                Color32::from_rgb(76, 175, 80),
+                            ),
+                            (
+                                "Z",
+                                [0.0, 0.0, 1.0],
+                                Color32::from_rgb(66, 165, 245),
+                            ),
+                        ]
+                        .map(|(label, dir, color)| {
+                            let sx = dot3(dir, right);
+                            let sy = -dot3(dir, up);
+                            let depth = dot3(dir, fwd);
+                            AxisDraw {
+                                label,
+                                dir,
+                                color,
+                                depth,
+                                sx,
+                                sy,
+                            }
+                        });
+
+                        // Sort back-to-front (larger dot(dir, fwd) is further into the screen)
+                        axes.sort_by(|a, b| {
+                            b.depth
+                                .partial_cmp(&a.depth)
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                        });
+
+                        // Subtle negative axis stubs for depth cue
+                        for a in &axes {
+                            let neg_tip = center - Vec2::new(a.sx, a.sy) * (shaft_r * 0.42);
+                            painter.line_segment(
+                                [center, neg_tip],
+                                Stroke::new(1.1, a.color.linear_multiply(0.32)),
+                            );
+                        }
+
+                        // Origin hub
+                        painter.circle_filled(center, 2.6, Color32::from_rgb(210, 222, 238));
+
+                        // Positive axes + circular end-cap badges
+                        for a in &axes {
+                            let _ = a.dir;
+                            let tip = center + Vec2::new(a.sx, a.sy) * shaft_r;
+                            let front_boost = if a.depth <= 0.0 { 1.0 } else { 0.65 };
+                            let col = a.color.linear_multiply(front_boost);
+                            painter.line_segment([center, tip], Stroke::new(2.2, col));
+                            painter.circle_filled(tip, 7.2, col);
+                            painter.text(
+                                tip,
+                                egui::Align2::CENTER_CENTER,
+                                a.label,
+                                egui::FontId::proportional(9.5),
+                                Color32::WHITE,
+                            );
+                        }
+
+                        ui.add_space(3.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            for (cmd, lbl) in [
+                                ("iso", "ISO"),
+                                ("front", "F"),
+                                ("right", "R"),
+                                ("top", "T"),
+                            ] {
+                                let btn = egui::Button::new(RichText::new(lbl).size(9.5))
+                                    .min_size(Vec2::new(19.0, 16.0));
+                                if ui.add(btn).clicked() {
+                                    actions.push(UiAction::StandardView(cmd));
+                                }
+                            }
+                        });
                     });
                 });
         });

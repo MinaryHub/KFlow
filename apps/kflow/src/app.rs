@@ -965,6 +965,8 @@ impl KFlowApp {
             );
             self.ui_state.field_min = geom.field_min;
             self.ui_state.field_max = geom.field_max;
+            self.ui_state.hotspot_pos = geom.hotspot_pos;
+            self.ui_state.hotspot_temp_c = geom.hotspot_temp_c;
             self.cached_geom = Some(geom);
             self.geom_dirty = false;
         }
@@ -979,6 +981,7 @@ impl KFlowApp {
                 &self.camera,
                 geom,
                 self.view.dark_background,
+                self.view.show_contours,
             );
         }
 
