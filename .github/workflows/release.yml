@@ -125,14 +125,18 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_name }}
         run: |
+          cat > RELEASE_NOTES.md <<EOF
+          ### KFlow ${TAG} — 3D Multiphysics CFD & Conjugate Heat Transfer Simulator
+
+          - **Solver**: 3D D3Q19 Regularized LBM + Smagorinsky LES + Harmonic-Interface CHT (2-color Red-Black SOR) + Stefan-Boltzmann Surface Radiation + Rotating Axial Fan (P-Q + Swirl) + 3D MULES VOF + CSF Surface Tension + CO₂ Passive Scalar Species Transport
+          - **Kreate Integration**: Live \`bridge.json\` sync, \`kreate-collab\` session follower, and native \`.kreate\` / CAD reader
+          - **MCP Server**: \`kflow-mcp\` (stdio JSON-RPC 2.0 + Streamable HTTP) with 19 CFD/viewport tools
+          - **Included Builds**: Windows x86_64 (\`.zip\`), macOS Apple Silicon & Intel (\`.dmg\` / \`.zip\`), Linux x86_64 (\`.tar.gz\`), Android arm64-v8a Vulkan (\`.apk\`), and \`SHA256SUMS.txt\`.
+          EOF
+          sed -i 's/^          //' RELEASE_NOTES.md
           cd release-assets
           sha256sum * > SHA256SUMS.txt
           ls -lh
           gh release create "$TAG" * \
             --title "KFlow $TAG (Windows · macOS · Linux · Android)" \
-            --notes "### KFlow $TAG — 3D Multiphysics CFD & Conjugate Heat Transfer Simulator
-
-- **Solver**: 3D D3Q19 Regularized LBM + Smagorinsky LES + Harmonic-Interface CHT (2-color Red-Black SOR) + Stefan-Boltzmann Surface Radiation + Rotating Axial Fan (P-Q + Swirl) + 3D MULES VOF + CSF Surface Tension + CO₂ Passive Scalar Species Transport
-- **Kreate Integration**: Live \`bridge.json\` sync, \`kreate-collab\` session follower, and native \`.kreate\` / CAD reader
-- **MCP Server**: \`kflow-mcp\` (stdio JSON-RPC 2.0 + Streamable HTTP) with 19 CFD/viewport tools
-- **Included Builds**: Windows x86_64 (\`.zip\`), macOS Apple Silicon & Intel (\`.dmg\` / \`.zip\`), Linux x86_64 (\`.tar.gz\`), Android arm64-v8a Vulkan (\`.apk\`), and \`SHA256SUMS.txt\`."
+            --notes-file ../RELEASE_NOTES.md
