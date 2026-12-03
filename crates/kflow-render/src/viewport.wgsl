@@ -7,7 +7,7 @@
 struct CameraUniform {
     view_proj: mat4x4<f32>,
     eye_pos: vec4<f32>,
-    light_dir: vec4<f32>,
+    light_dir: vec4<f32>,       // xyz: key light direction, w: continuous anim_phase
     bg_top: vec4<f32>,
     bg_bottom: vec4<f32>,
     viewport_params: vec4<f32>, // x: width, y: height, z: contours_enabled (0/1), w: dark_bg (0/1)
@@ -20,7 +20,9 @@ struct MeshVertexIn {
     @location(1) normal: vec3<f32>,
     @location(2) color: vec4<f32>,
     @location(3) uv: vec2<f32>,
-    @location(4) mode: u32, // 0: lit studio surface, 1: unlit line, 2: scalar slice plane, 3: glowing emissive beacon/particle
+    // 0: lit studio CAD, 1: unlit line, 2: scalar slice plane,
+    // 3: emissive comet/beacon, 4: silky animated fluid filament, 5: glassy VOF water surface
+    @location(4) mode: u32,
 }
 
 struct MeshVertexOut {
@@ -95,54 +97,127 @@ fn fs_main(in: MeshVertexOut) -> @location(0) vec4<f32> {
     }
 
     if in.mode == 3u {
-        // Glowing emissive flow dart / hotspot beacon with subtle Fresnel core boost
+        // Glowing emissive flow comet droplet / wake trail / hotspot beacon
         let n = normalize(in.normal);
         let v = normalize(cam.eye_pos.xyz - in.world_pos);
         let ndv = abs(dot(n, v));
-        let core = mix(0.85, 1.38, pow(ndv, 0.7));
+        let core = mix(0.92, 1.62, pow(ndv, 0.65));
         let col = aces_tonemap(base_lin * core);
         return vec4<f32>(col, in.color.a);
     }
 
     if in.mode == 2u {
-        // Scientific colormap slice plane with anti-aliased major & minor iso-contour lines
+        // Scientific colormap slice plane with refined anti-aliased major & minor iso-contour lines
         var rgb_srgb = in.color.rgb;
         if cam.viewport_params.z > 0.5 && in.uv.y < 0.5 {
             let s = clamp(in.uv.x, 0.0, 1.0);
             let grad = fwidth(s);
-            let grad_ok = smoothstep(0.0005, 0.0032, grad)
-                * smoothstep(0.015, 0.045, s)
-                * smoothstep(0.985, 0.955, s);
+            let grad_ok = smoothstep(0.00035, 0.0025, grad)
+                * smoothstep(0.012, 0.04, s)
+                * smoothstep(0.988, 0.96, s);
 
-            // 16 minor contours + 4 bold major contours (only where field varies)
-            let bands_minor = s * 16.0;
+            // 20 delicate minor contours + 5 crisp major contours
+            let bands_minor = s * 20.0;
             let dist_minor = abs(fract(bands_minor + 0.5) - 0.5);
-            let fw_minor = max(fwidth(bands_minor), 0.004);
-            let minor_mask = (1.0 - smoothstep(0.0, fw_minor * 1.15, dist_minor)) * grad_ok;
+            let fw_minor = max(fwidth(bands_minor), 0.0035);
+            let minor_mask = (1.0 - smoothstep(0.0, fw_minor * 1.08, dist_minor)) * grad_ok;
 
-            let bands_major = s * 4.0;
+            let bands_major = s * 5.0;
             let dist_major = abs(fract(bands_major + 0.5) - 0.5);
-            let fw_major = max(fwidth(bands_major), 0.004);
-            let major_mask = (1.0 - smoothstep(0.0, fw_major * 1.50, dist_major)) * grad_ok;
+            let fw_major = max(fwidth(bands_major), 0.0035);
+            let major_mask = (1.0 - smoothstep(0.0, fw_major * 1.42, dist_major)) * grad_ok;
 
             let luma = dot(rgb_srgb, vec3<f32>(0.299, 0.587, 0.114));
-            let line_col = select(vec3<f32>(0.95, 0.97, 1.0), vec3<f32>(0.04, 0.06, 0.10), luma > 0.48);
-            rgb_srgb = mix(rgb_srgb, line_col, minor_mask * 0.24);
-            rgb_srgb = mix(rgb_srgb, line_col, major_mask * 0.56);
+            let line_col = select(vec3<f32>(0.96, 0.98, 1.0), vec3<f32>(0.03, 0.05, 0.09), luma > 0.48);
+            rgb_srgb = mix(rgb_srgb, line_col, minor_mask * 0.20);
+            rgb_srgb = mix(rgb_srgb, line_col, major_mask * 0.50);
         }
         return vec4<f32>(srgb_to_linear(rgb_srgb), in.color.a);
     }
 
-    // 3-point + hemisphere studio PBR-inspired lighting for CAD parts & 3D streamlines
     let n = normalize(in.normal);
     let v = normalize(cam.eye_pos.xyz - in.world_pos);
     let n2 = select(-n, n, dot(n, v) >= -0.05);
+    let ndv = max(dot(n2, v), 0.0);
 
     let key_dir = normalize(vec3<f32>(0.52, -0.60, 0.80));
     let fill_dir = normalize(vec3<f32>(-0.72, 0.48, 0.36));
     let rim_dir = normalize(vec3<f32>(-0.28, 0.82, 0.42));
     let hemi = 0.5 + 0.5 * n2.z;
 
+    if in.mode == 4u {
+        // Silky animated 3D fluid streamline filament with traveling energy pulses & soft tip fade
+        let u = clamp(in.uv.x, 0.0, 1.0);
+        let spd = clamp(in.uv.y, 0.0, 1.0);
+        let anim = cam.light_dir.w;
+
+        // Asymmetric downstream wave packets (sharp leading head, smooth fading trail)
+        let p1 = fract(u * 3.2 - anim * (0.48 + 0.92 * spd));
+        let wave1 = pow(p1, 4.5) * smoothstep(1.0, 0.88, p1);
+        let p2 = fract(u * 7.5 - anim * (0.82 + 1.38 * spd));
+        let wave2 = pow(p2, 6.5) * smoothstep(1.0, 0.86, p2);
+        let pulse = clamp(wave1 * 1.15 + wave2 * 0.48, 0.0, 1.45);
+
+        let diff_key = max(dot(n2, key_dir), 0.0);
+        let diff_fill = max(dot(n2, fill_dir), 0.0);
+        let h_key = normalize(key_dir + v);
+        let spec_silk = pow(max(dot(n2, h_key), 0.0), 56.0) * (0.38 + 0.28 * pulse);
+        let fresnel = pow(1.0 - ndv, 2.2);
+
+        let ambient = mix(vec3<f32>(0.18, 0.21, 0.26), vec3<f32>(0.34, 0.38, 0.44), hemi);
+        let light_sum = ambient
+            + vec3<f32>(1.04, 1.01, 0.98) * (0.88 * diff_key)
+            + vec3<f32>(0.76, 0.88, 1.04) * (0.36 * diff_fill);
+
+        // Luminous fluid pulse core lifts filament gently toward crisp cyan-white along wave crests
+        let pulse_tint = mix(base_lin, vec3<f32>(0.90, 0.97, 1.0), 0.56);
+        let hdr = base_lin * light_sum
+            + pulse_tint * (pulse * (0.58 + 0.42 * spd))
+            + vec3<f32>(0.84, 0.94, 1.0) * (spec_silk + fresnel * (0.24 + 0.18 * pulse));
+
+        let tip_fade = smoothstep(0.0, 0.065, u) * smoothstep(0.0, 0.11, 1.0 - u);
+        let alpha = clamp((0.62 + 0.22 * spd + 0.28 * pulse + 0.14 * fresnel) * tip_fade * in.color.a, 0.0, 0.98);
+        return vec4<f32>(aces_tonemap(hdr * 1.12), alpha);
+    }
+
+    if in.mode == 5u {
+        // Physical glassy VOF water / liquid free-surface with Schlick Fresnel & dual-lobe specular
+        let fresnel = 0.035 + 0.965 * pow(1.0 - ndv, 4.0);
+        let refl_dir = reflect(-v, n2);
+        let env_t = smoothstep(-0.25, 0.85, refl_dir.z);
+        let env_col = mix(vec3<f32>(0.24, 0.48, 0.68), vec3<f32>(0.90, 0.96, 1.0), env_t);
+
+        let diff_key = max(dot(n2, key_dir), 0.0);
+        let diff_fill = max(dot(n2, fill_dir), 0.0);
+
+        // Deep-to-shallow Beer-Lambert turquoise tint
+        let deep_col = base_lin * vec3<f32>(0.36, 0.68, 1.04);
+        let shallow_col = mix(base_lin, vec3<f32>(0.18, 0.86, 0.96), 0.48);
+        let body = mix(deep_col, shallow_col, pow(1.0 - ndv, 1.35) * 0.65 + hemi * 0.35);
+        let lit_body = body * (vec3<f32>(0.26, 0.32, 0.38)
+            + vec3<f32>(1.04, 1.02, 0.98) * (0.85 * diff_key)
+            + vec3<f32>(0.72, 0.88, 1.02) * (0.38 * diff_fill));
+
+        // Dual-lobe crisp water glints + gentle crest micro-foam
+        let h_key = normalize(key_dir + v);
+        let spec_sharp = pow(max(dot(n2, h_key), 0.0), 128.0) * 1.15;
+        let spec_broad = pow(max(dot(n2, h_key), 0.0), 22.0) * 0.24;
+        let h_fill = normalize(fill_dir + v);
+        let spec_fill = pow(max(dot(n2, h_fill), 0.0), 48.0) * 0.18;
+
+        let steepness = 1.0 - abs(n2.z);
+        let foam = smoothstep(0.32, 0.76, steepness) * smoothstep(0.05, 0.55, n2.z) * 0.32;
+
+        let surface_col = mix(lit_body, env_col, fresnel * 0.72)
+            + vec3<f32>(1.0, 0.99, 0.97) * (spec_sharp + spec_broad)
+            + vec3<f32>(0.78, 0.92, 1.0) * spec_fill
+            + vec3<f32>(0.92, 0.97, 1.0) * foam;
+
+        let alpha = clamp(in.color.a * 0.72 + fresnel * 0.44 + foam * 0.20, 0.46, 0.96);
+        return vec4<f32>(aces_tonemap(surface_col * 1.08), alpha);
+    }
+
+    // 3-point + hemisphere studio PBR-inspired lighting for CAD parts & solid iso-surfaces
     let diff_key = max(dot(n2, key_dir), 0.0);
     let diff_fill = max(dot(n2, fill_dir), 0.0);
     let diff_rim = max(dot(n2, rim_dir), 0.0);
@@ -163,7 +238,7 @@ fn fs_main(in: MeshVertexOut) -> @location(0) vec4<f32> {
     let spec_rim = pow(max(dot(n2, h_rim), 0.0), 24.0) * 0.12 * diff_rim;
 
     // Subtle Fresnel grazing rim so silhouettes separate cleanly from the studio backdrop
-    let fresnel = pow(1.0 - max(dot(n2, v), 0.0), 3.2) * 0.14;
+    let fresnel = pow(1.0 - ndv, 3.2) * 0.14;
 
     let hdr = base_lin * (ambient + key_col + fill_col)
         + vec3<f32>(1.0, 0.99, 0.96) * spec_key

@@ -1219,14 +1219,14 @@ impl KFlowApp {
         gfx.vp_target
             .ensure_size(&gfx.device, &mut gfx.egui_renderer, vp_w, vp_h);
 
-        let anim_phase = (self.started_at.elapsed().as_secs_f32() * 0.25).fract();
+        let anim_time = self.started_at.elapsed().as_secs_f32() * 0.42;
         if self.geom_dirty || self.view.show_particles || self.cached_geom.is_none() {
             let geom = build_scene_geometry(
                 &self.project,
                 self.engine.grid(),
                 self.engine.fields(),
                 &self.view,
-                anim_phase,
+                anim_time,
             );
             self.ui_state.field_min = geom.field_min;
             self.ui_state.field_max = geom.field_max;
@@ -1247,6 +1247,7 @@ impl KFlowApp {
                 geom,
                 self.view.dark_background,
                 self.view.show_contours,
+                anim_time,
             );
         }
 

@@ -1553,6 +1553,15 @@ fn draw_mobile_viz_sheet(
                             .changed();
                     });
 
+                    if view.show_streamlines || view.show_particles {
+                        viz_dirty |= ui
+                            .add(
+                                egui::Slider::new(&mut view.streamline_count, 16..=96)
+                                    .text(if ko { "유선 밀도" } else { "Flow Density" }),
+                            )
+                            .changed();
+                    }
+
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
                         for (mode, lko, len) in [
@@ -3744,6 +3753,27 @@ fn draw_viewport_hud(
                             .clicked()
                         {
                             state.probe_mode = !state.probe_mode;
+                        }
+
+                        if view.show_streamlines || view.show_particles {
+                            ui.separator();
+                            let prev_sw = ui.spacing().slider_width;
+                            ui.spacing_mut().slider_width = 64.0;
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut view.streamline_count, 16..=96)
+                                        .text(if ko { "유선" } else { "Flow" }),
+                                )
+                                .on_hover_text(if ko {
+                                    "3D 유선 및 와류 스트리머 밀도 조절 (16~96)"
+                                } else {
+                                    "Adjust 3D streamline & wake ribbon density (16..96)"
+                                })
+                                .changed()
+                            {
+                                viz_dirty = true;
+                            }
+                            ui.spacing_mut().slider_width = prev_sw;
                         }
 
                         ui.separator();

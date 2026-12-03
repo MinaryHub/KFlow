@@ -17,7 +17,7 @@ use image::{ImageBuffer, Rgba};
 use kflow_model::{FaceBoundary, PartShape, Project};
 use kflow_solver::{
     compute_scalar_field, extract_isosurface_mesh, streamlines_to_tube_mesh, trace_streamlines,
-    ColormapKind, ColoredMesh, FieldKind, MacroFields, VoxelGrid, CELL_SOLID,
+    ColormapKind, ColoredMesh, FieldKind, MacroFields, StreamlinePoint, VoxelGrid, CELL_SOLID,
 };
 use serde::{Deserialize, Serialize};
 use wgpu::util::DeviceExt;
@@ -113,7 +113,7 @@ impl Default for ViewportSettings {
             show_contours: true,
             show_vectors: false,
             show_streamlines: true,
-            streamline_count: 34,
+            streamline_count: 56,
             show_particles: true,
             show_isosurface: false,
             iso_level_norm: 0.55,
@@ -553,74 +553,7 @@ pub fn build_scene_geometry(
         }
     }
 
-    // 2. 3D Streamlines & Animated Glowing Flow Darts (colored by flow velocity)
-    let mut streamline_mesh = ColoredMesh {
-        positions: Vec::new(),
-        normals: Vec::new(),
-        colors: Vec::new(),
-        indices: Vec::new(),
-    };
-    if settings.show_streamlines || settings.show_particles {
-        let lines = trace_streamlines(grid, fields, settings.streamline_count.max(8));
-        if settings.show_streamlines && !lines.is_empty() {
-            let radius = (grid.dx * 0.20).max(0.00055);
-            streamline_mesh = streamlines_to_tube_mesh(
-                &lines,
-                radius,
-                v_min,
-                v_max,
-                settings.colormap,
-            );
-            if settings.dark_background {
-                for c in &mut streamline_mesh.colors {
-                    let luma = 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
-                    if luma < 0.24 {
-                        let lift = (1.0 - luma / 0.24).clamp(0.0, 1.0);
-                        c[0] = (c[0] + 0.18 * lift).min(1.0);
-                        c[1] = (c[1] + 0.34 * lift).min(1.0);
-                        c[2] = (c[2] + 0.56 * lift).min(1.0);
-                    }
-                }
-            }
-            append_colored_mesh(&mut opaque_verts, &mut opaque_indices, &streamline_mesh, 0);
-        }
-
-        if settings.show_particles && !lines.is_empty() {
-            let p_rad = (grid.dx * 0.38).max(0.0009);
-            for (li, line) in lines.iter().enumerate() {
-                if line.len() < 5 {
-                    continue;
-                }
-                for seed_k in 0..3 {
-                    let frac = (anim_phase + (li as f32) * 0.17 + (seed_k as f32) * 0.33).fract();
-                    let pos_idx = ((frac * (line.len() - 1) as f32) as usize).min(line.len() - 1);
-                    let pt = &line[pos_idx];
-                    let next_pt = &line[(pos_idx + 1).min(line.len() - 1)];
-                    let dir = (Vec3::from_array(next_pt.pos) - Vec3::from_array(pt.pos))
-                        .normalize_or_zero();
-                    let nv = ((pt.speed - v_min) / v_span).clamp(0.0, 1.0);
-                    let c = settings.colormap.sample(nv);
-                    let dart_col = [
-                        (c[0] * 0.45 + 0.55).min(1.0),
-                        (c[1] * 0.45 + 0.55).min(1.0),
-                        (c[2] * 0.45 + 0.55).min(1.0),
-                        1.0,
-                    ];
-                    push_arrow_diamond(
-                        &mut opaque_verts,
-                        &mut opaque_indices,
-                        Vec3::from_array(pt.pos),
-                        dir,
-                        p_rad,
-                        dart_col,
-                        3,
-                    );
-                }
-            }
-        }
-    }
-
-    // 3. Cross-Section Colormap Slice Plane (mode = 2 with anti-aliased major/minor contours)
+    // 2. Cross-Section Colormap Slice Plane (mode = 2 with 2x sub-cell smooth contours)
     if settings.show_slice {
         append_slice_plane(
             &mut alpha_verts,
@@ -634,7 +567,7 @@ pub fn build_scene_geometry(
         );
     }
 
-    // 3b. Optional 3D Velocity Vector Arrows on Active Slice Plane
+    // 2b. Optional 3D Velocity Vector Arrows on Active Slice Plane
     if settings.show_vectors {
         append_velocity_vectors(
             &mut opaque_verts,
@@ -646,18 +579,18 @@ pub fn build_scene_geometry(
         );
     }
 
-    // 4. Live Dynamic 3D VOF Free-Surface Water Iso-Mesh
+    // 3. Live Dynamic 3D VOF Free-Surface Water Iso-Mesh (Taubin-smoothed glassy Fresnel water, mode = 5)
     if project.domain.multiphase_vof {
         let water_mesh = extract_isosurface_mesh(
             &fields.liquid_alpha,
             grid,
             0.5,
-            [0.10, 0.56, 0.96, 0.74],
+            [0.10, 0.56, 0.94, 0.78],
         );
-        append_colored_mesh(&mut alpha_verts, &mut alpha_indices, &water_mesh, 0);
+        append_colored_mesh(&mut alpha_verts, &mut alpha_indices, &water_mesh, 5);
     }
 
-    // 5. Optional 3D Iso-Surface (vortex core / high-speed jet / CO2 cloud)
+    // 4. Optional 3D Iso-Surface (Taubin-smoothed vortex core / high-speed jet / CO2 cloud)
     if settings.show_isosurface {
         let thresh = f_min + settings.iso_level_norm.clamp(0.05, 0.95) * f_span;
         let rgb = settings
@@ -666,6 +599,99 @@ pub fn build_scene_geometry(
         let iso_mesh =
             extract_isosurface_mesh(&scalar, grid, thresh, [rgb[0], rgb[1], rgb[2], 0.44]);
         append_colored_mesh(&mut alpha_verts, &mut alpha_indices, &iso_mesh, 0);
+    }
+
+    // 5. Silky 3D Streamline Filaments (mode = 4 animated pulses) & Continuous Sub-Vertex Comet Streaks
+    let mut streamline_mesh = ColoredMesh {
+        positions: Vec::new(),
+        normals: Vec::new(),
+        colors: Vec::new(),
+        uvs: Vec::new(),
+        indices: Vec::new(),
+    };
+    if settings.show_streamlines || settings.show_particles {
+        let lines = trace_streamlines(grid, fields, settings.streamline_count.max(8));
+        if settings.show_streamlines && !lines.is_empty() {
+            let radius = (grid.dx * 0.14).max(0.00045);
+            streamline_mesh = streamlines_to_tube_mesh(
+                &lines,
+                radius,
+                v_min,
+                v_max,
+                settings.colormap,
+            );
+            if settings.dark_background {
+                for c in &mut streamline_mesh.colors {
+                    let luma = 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
+                    if luma < 0.28 {
+                        let lift = (1.0 - luma / 0.28).clamp(0.0, 1.0);
+                        c[0] = (c[0] + 0.16 * lift).min(1.0);
+                        c[1] = (c[1] + 0.34 * lift).min(1.0);
+                        c[2] = (c[2] + 0.58 * lift).min(1.0);
+                    }
+                }
+            }
+            append_colored_mesh(&mut alpha_verts, &mut alpha_indices, &streamline_mesh, 4);
+        }
+
+        if settings.show_particles && !lines.is_empty() {
+            let head_r = (grid.dx * 0.19).max(0.00055);
+            for (li, line) in lines.iter().enumerate() {
+                if line.len() < 6 {
+                    continue;
+                }
+                let total_t = line.last().map(|p| p.time_s).unwrap_or(0.0);
+                if total_t <= 1e-5 {
+                    continue;
+                }
+                let comet_count = if line.len() >= 48 { 5 } else { 4 };
+                for seed_k in 0..comet_count {
+                    let phase_u = (anim_phase * 0.85
+                        + (li as f32) * 0.618_034
+                        + (seed_k as f32) / (comet_count as f32))
+                        .fract();
+                    let t_head = phase_u * total_t;
+                    let (head_pos, head_dir, head_spd) = sample_streamline_at_time(line, t_head);
+                    let nv = ((head_spd - v_min) / v_span).clamp(0.0, 1.0);
+                    let c = settings.colormap.sample(nv);
+                    let head_col = [
+                        (c[0] * 0.34 + 0.66).min(1.0),
+                        (c[1] * 0.34 + 0.66).min(1.0),
+                        (c[2] * 0.34 + 0.66).min(1.0),
+                        0.98,
+                    ];
+                    let tail_base_col = [
+                        (c[0] * 0.62 + 0.38).min(1.0),
+                        (c[1] * 0.62 + 0.38).min(1.0),
+                        (c[2] * 0.62 + 0.38).min(1.0),
+                        1.0,
+                    ];
+
+                    // Long gossamer comet wake ribbon following exact streamline curvature
+                    let tail_dt = total_t * (0.14 + 0.10 * nv);
+                    push_comet_tail(
+                        &mut alpha_verts,
+                        &mut alpha_indices,
+                        line,
+                        t_head,
+                        tail_dt,
+                        head_r * 0.88,
+                        tail_base_col,
+                    );
+
+                    // Sleek glowing teardrop comet head
+                    push_arrow_diamond(
+                        &mut alpha_verts,
+                        &mut alpha_indices,
+                        head_pos,
+                        head_dir,
+                        head_r,
+                        head_col,
+                        3,
+                    );
+                }
+            }
+        }
     }
 
     // 6. Domain Box, Floor Grid & 3D Inlet/Outlet Boundary Cones
@@ -854,12 +880,124 @@ fn append_colored_mesh(
             pos: mesh.positions[i],
             normal: mesh.normals[i],
             color: mesh.colors[i],
-            uv: [0.0, 0.0],
+            uv: mesh.uvs.get(i).copied().unwrap_or([0.0, 0.0]),
             mode,
         });
     }
     for &idx in &mesh.indices {
         indices.push(base + idx);
+    }
+}
+
+/// Samples exact sub-vertex position, flow tangent, and local speed along a streamline at physical time `t_query`.
+fn sample_streamline_at_time(line: &[StreamlinePoint], t_query: f32) -> (Vec3, Vec3, f32) {
+    let n = line.len();
+    if n == 0 {
+        return (Vec3::ZERO, Vec3::X, 0.0);
+    }
+    if n == 1 || t_query <= line[0].time_s {
+        let p0 = Vec3::from_array(line[0].pos);
+        let dir = if n > 1 {
+            (Vec3::from_array(line[1].pos) - p0).normalize_or_zero()
+        } else {
+            Vec3::X
+        };
+        return (p0, dir, line[0].speed);
+    }
+    let last = n - 1;
+    if t_query >= line[last].time_s {
+        let p1 = Vec3::from_array(line[last].pos);
+        let dir = (p1 - Vec3::from_array(line[last - 1].pos)).normalize_or_zero();
+        return (p1, dir, line[last].speed);
+    }
+    let hi = line.partition_point(|pt| pt.time_s < t_query).clamp(1, last);
+    let lo = hi - 1;
+    let dt = (line[hi].time_s - line[lo].time_s).max(1e-6);
+    let f = ((t_query - line[lo].time_s) / dt).clamp(0.0, 1.0);
+    let p0 = Vec3::from_array(line[lo].pos);
+    let p1 = Vec3::from_array(line[hi].pos);
+    let pos = p0.lerp(p1, f);
+    let dir = (p1 - p0).normalize_or_zero();
+    let spd = line[lo].speed + (line[hi].speed - line[lo].speed) * f;
+    (pos, dir, spd)
+}
+
+/// Emits a sleek 4-sided tapered luminous comet wake trailing smoothly along exact streamline curvature.
+#[allow(clippy::too_many_arguments)]
+fn push_comet_tail(
+    verts: &mut Vec<GpuVertex>,
+    indices: &mut Vec<u32>,
+    line: &[StreamlinePoint],
+    t_head: f32,
+    tail_dt: f32,
+    max_radius: f32,
+    base_col: [f32; 4],
+) {
+    const SEGS: usize = 8;
+    const SIDES: usize = 4;
+    if tail_dt <= 1e-6 || t_head <= 1e-6 {
+        return;
+    }
+    let t_start = (t_head - tail_dt).max(0.0);
+    let span = t_head - t_start;
+    if span <= 1e-6 {
+        return;
+    }
+
+    let base_v = verts.len() as u32;
+    let mut prev_up = Vec3::Z;
+    let mut rings = 0u32;
+
+    for s_idx in 0..=SEGS {
+        let u = s_idx as f32 / SEGS as f32; // 0 = far tail tip, 1 = just behind droplet head
+        let t_q = t_start + span * u;
+        let (pos, tangent, _) = sample_streamline_at_time(line, t_q);
+        if tangent.length_squared() < 1e-4 {
+            continue;
+        }
+        let mut up = prev_up - tangent * prev_up.dot(tangent);
+        if up.length_squared() < 1e-4 {
+            let fb = if tangent.z.abs() < 0.85 { Vec3::Z } else { Vec3::X };
+            up = fb - tangent * fb.dot(tangent);
+        }
+        up = up.normalize_or_zero();
+        let right = tangent.cross(up).normalize_or_zero();
+        up = right.cross(tangent).normalize_or_zero();
+        prev_up = up;
+
+        // Smooth needle-thin wake widening toward head with bright core fade-in
+        let r = max_radius * (0.14 + 0.86 * u * u);
+        let alpha = 0.82 * u * u;
+        let lift = 0.35 * u;
+        let col = [
+            (base_col[0] + (1.0 - base_col[0]) * lift).min(1.0),
+            (base_col[1] + (1.0 - base_col[1]) * lift).min(1.0),
+            (base_col[2] + (1.0 - base_col[2]) * lift).min(1.0),
+            alpha,
+        ];
+
+        for k in 0..SIDES {
+            let ang = (k as f32) * std::f32::consts::TAU / (SIDES as f32);
+            let n = right * ang.cos() + up * ang.sin();
+            verts.push(GpuVertex {
+                pos: (pos + n * r).to_array(),
+                normal: n.to_array(),
+                color: col,
+                uv: [u, 0.0],
+                mode: 3,
+            });
+        }
+        rings += 1;
+    }
+
+    for r in 0..rings.saturating_sub(1) {
+        let r0 = base_v + r * (SIDES as u32);
+        let r1 = r0 + (SIDES as u32);
+        for s in 0..(SIDES as u32) {
+            let sn = (s + 1) % (SIDES as u32);
+            indices.extend_from_slice(&[r0 + s, r1 + s, r1 + sn]);
+            indices.extend_from_slice(&[r0 + s, r1 + sn, r0 + sn]);
+        }
     }
 }
 
@@ -879,26 +1017,70 @@ fn append_slice_plane(
     let pos_norm = settings.slice_pos.clamp(0.0, 1.0);
     let alpha = settings.slice_opacity.clamp(0.15, 0.98);
 
-    let cell_color = |idx: usize| -> ([f32; 4], [f32; 2]) {
-        if grid.cell_type[idx] == CELL_SOLID {
+    // Fluid-aware trilinear sampling prevents solid-cell zero bleeding while yielding silky 2x contours
+    let sample_fluid_color = |fx: f32, fy: f32, fz: f32| -> ([f32; 4], [f32; 2]) {
+        let ix_n = (fx.round() as isize).clamp(0, nx as isize - 1) as usize;
+        let iy_n = (fy.round() as isize).clamp(0, ny as isize - 1) as usize;
+        let iz_n = (fz.round() as isize).clamp(0, nz as isize - 1) as usize;
+        let near_idx = grid.idx(ix_n, iy_n, iz_n);
+        if grid.cell_type[near_idx] == CELL_SOLID {
             return ([0.14, 0.17, 0.22, alpha * 0.45], [0.0, 1.0]);
         }
-        let s = ((scalar[idx] - f_min) / f_span).clamp(0.0, 1.0);
+
+        let x0 = (fx.floor() as usize).min(nx.saturating_sub(1));
+        let y0 = (fy.floor() as usize).min(ny.saturating_sub(1));
+        let z0 = (fz.floor() as usize).min(nz.saturating_sub(1));
+        let x1 = (x0 + 1).min(nx.saturating_sub(1));
+        let y1 = (y0 + 1).min(ny.saturating_sub(1));
+        let z1 = (z0 + 1).min(nz.saturating_sub(1));
+        let tx = (fx - x0 as f32).clamp(0.0, 1.0);
+        let ty = (fy - y0 as f32).clamp(0.0, 1.0);
+        let tz = (fz - z0 as f32).clamp(0.0, 1.0);
+
+        let mut w_sum = 0.0f32;
+        let mut v_sum = 0.0f32;
+        let xs = [(x0, 1.0 - tx), (x1, tx)];
+        let ys = [(y0, 1.0 - ty), (y1, ty)];
+        let zs = [(z0, 1.0 - tz), (z1, tz)];
+        for &(cz, wz) in &zs {
+            for &(cy, wy) in &ys {
+                for &(cx, wx) in &xs {
+                    let w = wx * wy * wz;
+                    if w <= 0.0 {
+                        continue;
+                    }
+                    let idx = grid.idx(cx, cy, cz);
+                    if grid.cell_type[idx] != CELL_SOLID {
+                        w_sum += w;
+                        v_sum += scalar[idx] * w;
+                    }
+                }
+            }
+        }
+        let val = if w_sum > 1e-6 {
+            v_sum / w_sum
+        } else {
+            scalar[near_idx]
+        };
+        let s = ((val - f_min) / f_span).clamp(0.0, 1.0);
         let rgb = settings.colormap.sample(s);
         ([rgb[0], rgb[1], rgb[2], alpha], [s, 0.0])
     };
 
     match settings.slice_axis {
         SliceAxis::X => {
-            let ix = ((pos_norm * (nx - 1) as f32).round() as usize).min(nx - 1);
-            let x = grid.origin[0] + (ix as f32 + 0.5) * dx;
+            let fx = pos_norm * nx.saturating_sub(1) as f32;
+            let x = grid.origin[0] + (fx + 0.5) * dx;
+            let sy = (2 * ny).saturating_sub(1).max(1);
+            let sz = (2 * nz).saturating_sub(1).max(1);
             let base = verts.len() as u32;
-            for iz in 0..nz {
-                for iy in 0..ny {
-                    let idx = grid.idx(ix, iy, iz);
-                    let (col, uv) = cell_color(idx);
-                    let y = grid.origin[1] + (iy as f32 + 0.5) * dx;
-                    let z = grid.origin[2] + (iz as f32 + 0.5) * dx;
+            for iz in 0..sz {
+                let fz = iz as f32 * 0.5;
+                let z = grid.origin[2] + (fz + 0.5) * dx;
+                for iy in 0..sy {
+                    let fy = iy as f32 * 0.5;
+                    let y = grid.origin[1] + (fy + 0.5) * dx;
+                    let (col, uv) = sample_fluid_color(fx, fy, fz);
                     verts.push(GpuVertex {
                         pos: [x, y, z],
                         normal: [1.0, 0.0, 0.0],
@@ -908,11 +1090,11 @@ fn append_slice_plane(
                     });
                 }
             }
-            for iz in 0..nz.saturating_sub(1) {
-                for iy in 0..ny.saturating_sub(1) {
-                    let i00 = base + (iz * ny + iy) as u32;
+            for iz in 0..sz.saturating_sub(1) {
+                for iy in 0..sy.saturating_sub(1) {
+                    let i00 = base + (iz * sy + iy) as u32;
                     let i10 = i00 + 1;
-                    let i01 = base + ((iz + 1) * ny + iy) as u32;
+                    let i01 = base + ((iz + 1) * sy + iy) as u32;
                     let i11 = i01 + 1;
                     indices.extend_from_slice(&[i00, i10, i11, i00, i11, i01]);
                 }
@@ -926,15 +1108,18 @@ fn append_slice_plane(
             );
         }
         SliceAxis::Y => {
-            let iy = ((pos_norm * (ny - 1) as f32).round() as usize).min(ny - 1);
-            let y = grid.origin[1] + (iy as f32 + 0.5) * dx;
+            let fy = pos_norm * ny.saturating_sub(1) as f32;
+            let y = grid.origin[1] + (fy + 0.5) * dx;
+            let sx = (2 * nx).saturating_sub(1).max(1);
+            let sz = (2 * nz).saturating_sub(1).max(1);
             let base = verts.len() as u32;
-            for iz in 0..nz {
-                for ix in 0..nx {
-                    let idx = grid.idx(ix, iy, iz);
-                    let (col, uv) = cell_color(idx);
-                    let x = grid.origin[0] + (ix as f32 + 0.5) * dx;
-                    let z = grid.origin[2] + (iz as f32 + 0.5) * dx;
+            for iz in 0..sz {
+                let fz = iz as f32 * 0.5;
+                let z = grid.origin[2] + (fz + 0.5) * dx;
+                for ix in 0..sx {
+                    let fx = ix as f32 * 0.5;
+                    let x = grid.origin[0] + (fx + 0.5) * dx;
+                    let (col, uv) = sample_fluid_color(fx, fy, fz);
                     verts.push(GpuVertex {
                         pos: [x, y, z],
                         normal: [0.0, 1.0, 0.0],
@@ -944,11 +1129,11 @@ fn append_slice_plane(
                     });
                 }
             }
-            for iz in 0..nz.saturating_sub(1) {
-                for ix in 0..nx.saturating_sub(1) {
-                    let i00 = base + (iz * nx + ix) as u32;
+            for iz in 0..sz.saturating_sub(1) {
+                for ix in 0..sx.saturating_sub(1) {
+                    let i00 = base + (iz * sx + ix) as u32;
                     let i10 = i00 + 1;
-                    let i01 = base + ((iz + 1) * nx + ix) as u32;
+                    let i01 = base + ((iz + 1) * sx + ix) as u32;
                     let i11 = i01 + 1;
                     indices.extend_from_slice(&[i00, i10, i11, i00, i11, i01]);
                 }
@@ -962,15 +1147,18 @@ fn append_slice_plane(
             );
         }
         SliceAxis::Z => {
-            let iz = ((pos_norm * (nz - 1) as f32).round() as usize).min(nz - 1);
-            let z = grid.origin[2] + (iz as f32 + 0.5) * dx;
+            let fz = pos_norm * nz.saturating_sub(1) as f32;
+            let z = grid.origin[2] + (fz + 0.5) * dx;
+            let sx = (2 * nx).saturating_sub(1).max(1);
+            let sy = (2 * ny).saturating_sub(1).max(1);
             let base = verts.len() as u32;
-            for iy in 0..ny {
-                for ix in 0..nx {
-                    let idx = grid.idx(ix, iy, iz);
-                    let (col, uv) = cell_color(idx);
-                    let x = grid.origin[0] + (ix as f32 + 0.5) * dx;
-                    let y = grid.origin[1] + (iy as f32 + 0.5) * dx;
+            for iy in 0..sy {
+                let fy = iy as f32 * 0.5;
+                let y = grid.origin[1] + (fy + 0.5) * dx;
+                for ix in 0..sx {
+                    let fx = ix as f32 * 0.5;
+                    let x = grid.origin[0] + (fx + 0.5) * dx;
+                    let (col, uv) = sample_fluid_color(fx, fy, fz);
                     verts.push(GpuVertex {
                         pos: [x, y, z],
                         normal: [0.0, 0.0, 1.0],
@@ -980,11 +1168,11 @@ fn append_slice_plane(
                     });
                 }
             }
-            for iy in 0..ny.saturating_sub(1) {
-                for ix in 0..nx.saturating_sub(1) {
-                    let i00 = base + (iy * nx + ix) as u32;
+            for iy in 0..sy.saturating_sub(1) {
+                for ix in 0..sx.saturating_sub(1) {
+                    let i00 = base + (iy * sx + ix) as u32;
                     let i10 = i00 + 1;
-                    let i01 = base + ((iy + 1) * nx + ix) as u32;
+                    let i01 = base + ((iy + 1) * sx + ix) as u32;
                     let i11 = i01 + 1;
                     indices.extend_from_slice(&[i00, i10, i11, i00, i11, i01]);
                 }
@@ -1000,7 +1188,7 @@ fn append_slice_plane(
     }
 }
 
-/// Renders 3D velocity vector arrows sampled cleanly across the active cross-section slice plane.
+/// Renders fine 3D velocity vector arrows sampled smoothly across the active cross-section slice plane.
 fn append_velocity_vectors(
     verts: &mut Vec<GpuVertex>,
     indices: &mut Vec<u32>,
@@ -1025,8 +1213,8 @@ fn append_velocity_vectors(
         return;
     }
 
-    let stride = (nx.max(ny).max(nz) / 14).clamp(2, 6);
-    let max_len = dx * (stride as f32) * 0.92;
+    let stride = (nx.max(ny).max(nz) / 18).clamp(2, 5);
+    let max_len = dx * (stride as f32) * 0.90;
 
     let mut emit_cell = |ix: usize, iy: usize, iz: usize| {
         let idx = grid.idx(ix, iy, iz);
@@ -1035,16 +1223,22 @@ fn append_velocity_vectors(
         }
         let v = Vec3::from_array(fields.velocity[idx]);
         let spd = v.length();
-        if spd < v_max * 0.03 {
+        if spd < v_max * 0.025 {
             return;
         }
         let norm = (spd / v_max).clamp(0.0, 1.0);
         let dir = v / spd;
-        let len = max_len * (0.28 + 0.72 * norm.sqrt());
+        let len = max_len * (0.24 + 0.76 * norm.sqrt());
         let p0 = Vec3::from_array(grid.cell_center(ix, iy, iz));
-        let rgb = ColormapKind::Turbo.sample(norm);
-        let col = [rgb[0], rgb[1], rgb[2], 1.0];
-        push_cone_arrow(verts, indices, lines, p0, dir, len, dx * 0.30, col);
+        let rgb = settings.colormap.sample(norm);
+        let lift = 0.20 * norm;
+        let col = [
+            (rgb[0] + (1.0 - rgb[0]) * lift).min(1.0),
+            (rgb[1] + (1.0 - rgb[1]) * lift).min(1.0),
+            (rgb[2] + (1.0 - rgb[2]) * lift).min(1.0),
+            0.48 + 0.52 * norm,
+        ];
+        push_cone_arrow(verts, indices, lines, p0, dir, len, dx * 0.22, col);
     };
 
     match settings.slice_axis {
@@ -1718,6 +1912,7 @@ impl ViewportRenderer {
         geom: &SceneGeometryBuffers,
         dark_bg: bool,
         show_contours: bool,
+        anim_phase: f32,
     ) {
         let w = width.max(1);
         let h = height.max(1);
@@ -1733,7 +1928,7 @@ impl ViewportRenderer {
         let u_cam = CameraUniform {
             view_proj: camera.view_proj(aspect).to_cols_array_2d(),
             eye_pos: [eye.x, eye.y, eye.z, 1.0],
-            light_dir: [0.52, -0.60, 0.80, 0.0],
+            light_dir: [0.52, -0.60, 0.80, anim_phase],
             bg_top,
             bg_bottom: bg_bot,
             viewport_params: [
@@ -1960,6 +2155,7 @@ pub fn render_png_with_device(
         &geom,
         settings.dark_background,
         settings.show_contours,
+        0.35,
     );
 
     let padded_bpr = (w * 4).div_ceil(256) * 256;

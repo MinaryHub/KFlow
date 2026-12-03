@@ -330,6 +330,8 @@ fn sample_trilinear_vec3(arr: &[[f32; 3]], dims: [usize; 3], fx: f32, fy: f32, f
 pub struct StreamlinePoint {
     pub pos: [f32; 3],
     pub speed: f32,
+    /// Accumulated physical advection travel time along this streamline [s].
+    pub time_s: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -337,65 +339,100 @@ pub struct ColoredMesh {
     pub positions: Vec<[f32; 3]>,
     pub normals: Vec<[f32; 3]>,
     pub colors: Vec<[f32; 4]>,
+    /// Optional per-vertex UV attributes (e.g. `[arc_progress, speed_norm]` on streamlines).
+    pub uvs: Vec<[f32; 2]>,
     pub indices: Vec<u32>,
 }
 
-/// Integrates 3D streamlines using 4th-order Runge-Kutta (`RK4`) from inlets, axial fans, and active flow zones.
+fn smoothstep_f32(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0).max(1e-6)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn recompute_streamline_time(pts: &mut [StreamlinePoint]) {
+    if pts.is_empty() {
+        return;
+    }
+    pts[0].time_s = 0.0;
+    for i in 1..pts.len() {
+        let p0 = Vec3::from_array(pts[i - 1].pos);
+        let p1 = Vec3::from_array(pts[i].pos);
+        let seg_len = (p1 - p0).length();
+        let avg_spd = (0.5 * (pts[i - 1].speed + pts[i].speed)).max(1e-3);
+        pts[i].time_s = pts[i - 1].time_s + seg_len / avg_spd;
+    }
+}
+
+fn smooth_streamline(pts: Vec<StreamlinePoint>) -> Vec<StreamlinePoint> {
+    if pts.len() < 4 {
+        return pts;
+    }
+    // 1. Endpoint-preserving Chaikin subdivision when length is moderate for silky aerodynamics
+    let mut cur = if pts.len() <= 150 {
+        let mut sub = Vec::with_capacity(pts.len() * 2);
+        sub.push(pts[0].clone());
+        for w in pts.windows(2) {
+            let p0 = Vec3::from_array(w[0].pos);
+            let p1 = Vec3::from_array(w[1].pos);
+            sub.push(StreamlinePoint {
+                pos: p0.lerp(p1, 0.25).to_array(),
+                speed: w[0].speed * 0.75 + w[1].speed * 0.25,
+                time_s: 0.0,
+            });
+            sub.push(StreamlinePoint {
+                pos: p0.lerp(p1, 0.75).to_array(),
+                speed: w[0].speed * 0.25 + w[1].speed * 0.75,
+                time_s: 0.0,
+            });
+        }
+        sub.push(pts[pts.len() - 1].clone());
+        sub
+    } else {
+        pts
+    };
+
+    // 2. Two gentle endpoint-preserving Laplacian passes remove RK4 micro-kinks around corners
+    let n = cur.len();
+    let mut next_pos = vec![[0.0f32; 3]; n];
+    let mut next_spd = vec![0.0f32; n];
+    for _ in 0..2 {
+        next_pos[0] = cur[0].pos;
+        next_spd[0] = cur[0].speed;
+        next_pos[n - 1] = cur[n - 1].pos;
+        next_spd[n - 1] = cur[n - 1].speed;
+        for i in 1..n - 1 {
+            let pm = Vec3::from_array(cur[i - 1].pos);
+            let pc = Vec3::from_array(cur[i].pos);
+            let pp = Vec3::from_array(cur[i + 1].pos);
+            next_pos[i] = (pm * 0.22 + pc * 0.56 + pp * 0.22).to_array();
+            next_spd[i] = cur[i - 1].speed * 0.22 + cur[i].speed * 0.56 + cur[i + 1].speed * 0.22;
+        }
+        for i in 0..n {
+            cur[i].pos = next_pos[i];
+            cur[i].speed = next_spd[i];
+        }
+    }
+    recompute_streamline_time(&mut cur);
+    cur
+}
+
+/// Integrates fine 3D streamlines using 4th-order Runge-Kutta (`RK4`) with organic jittered
+/// inlet/fan seeding, automatic high-vorticity bidirectional wake/eddy seeding, physical travel
+/// time tracking, and Chaikin + Laplacian curve smoothing.
 pub fn trace_streamlines(
     grid: &VoxelGrid,
     fields: &MacroFields,
     max_lines: usize,
 ) -> Vec<Vec<StreamlinePoint>> {
+    let target_lines = max_lines.max(4);
     let [nx, ny, nz] = grid.dims;
     let dx = grid.dx;
-    let lo = Vec3::from_array(grid.origin) + Vec3::splat(dx * 0.6);
+    let lo = Vec3::from_array(grid.origin) + Vec3::splat(dx * 0.55);
     let hi = Vec3::new(
-        grid.origin[0] + (nx as f32 - 0.6) * dx,
-        grid.origin[1] + (ny as f32 - 0.6) * dx,
-        grid.origin[2] + (nz as f32 - 0.6) * dx,
+        grid.origin[0] + (nx as f32 - 0.55) * dx,
+        grid.origin[1] + (ny as f32 - 0.55) * dx,
+        grid.origin[2] + (nz as f32 - 0.55) * dx,
     );
-
-    let mut seeds = Vec::new();
-    let stride = ((nx.max(ny).max(nz)) / 8).max(2);
-    for iz in (1..nz.saturating_sub(1)).step_by(stride) {
-        for iy in (1..ny.saturating_sub(1)).step_by(stride) {
-            for ix in 0..nx {
-                let idx = grid.idx(ix, iy, iz);
-                let ct = grid.cell_type[idx];
-                if ct == CELL_INLET || ct == CELL_FAN_DISK {
-                    let c = grid.cell_center(ix, iy, iz);
-                    let v = Vec3::from_array(grid.prescribed_vel[idx]);
-                    let nudge = v.normalize_or_zero() * (dx * 1.1);
-                    seeds.push((Vec3::from_array(c) + nudge).clamp(lo, hi));
-                }
-            }
-        }
-    }
-
-    if seeds.len() < max_lines / 2 {
-        let s2 = ((nx.max(ny).max(nz)) / 5).max(2);
-        for iz in (2..nz.saturating_sub(2)).step_by(s2) {
-            for iy in (2..ny.saturating_sub(2)).step_by(s2) {
-                for ix in (2..nx.saturating_sub(2)).step_by(s2) {
-                    let idx = grid.idx(ix, iy, iz);
-                    if grid.cell_type[idx] == CELL_SOLID {
-                        continue;
-                    }
-                    let v = fields.velocity[idx];
-                    if v[0] * v[0] + v[1] * v[1] + v[2] * v[2] > 1e-6 {
-                        seeds.push(Vec3::from_array(grid.cell_center(ix, iy, iz)));
-                    }
-                }
-            }
-        }
-    }
-
-    if seeds.len() > max_lines {
-        let step = (seeds.len() as f32 / max_lines as f32).max(1.0);
-        seeds = (0..max_lines)
-            .map(|i| seeds[((i as f32 * step) as usize).min(seeds.len() - 1)])
-            .collect();
-    }
 
     let sample_v = |p: Vec3| -> Option<Vec3> {
         if p.cmplt(lo).any() || p.cmpgt(hi).any() {
@@ -419,14 +456,183 @@ pub fn trace_streamlines(
         )))
     };
 
-    let max_steps = (nx + ny + nz) * 2;
-    let step_len = dx * 0.65;
-    let mut lines = Vec::new();
+    // (seed_pos, bidirectional)
+    let mut seeds: Vec<(Vec3, bool)> = Vec::with_capacity(target_lines);
 
-    for seed in seeds {
-        let mut pts = Vec::with_capacity(max_steps);
-        let mut p = seed;
-        for _ in 0..max_steps {
+    // 1. Primary Inlet & Axial Fan seeds (~72% quota) with organic golden-ratio sub-cell jitter
+    let mut inlet_candidates = Vec::new();
+    for iz in 1..nz.saturating_sub(1) {
+        for iy in 1..ny.saturating_sub(1) {
+            for ix in 0..nx {
+                let idx = grid.idx(ix, iy, iz);
+                let ct = grid.cell_type[idx];
+                if ct == CELL_INLET || ct == CELL_FAN_DISK {
+                    let c = Vec3::from_array(grid.cell_center(ix, iy, iz));
+                    let v = Vec3::from_array(grid.prescribed_vel[idx]);
+                    let nudge = v.normalize_or_zero() * (dx * 1.05);
+                    inlet_candidates.push(((c + nudge).clamp(lo, hi), v.normalize_or_zero()));
+                }
+            }
+        }
+    }
+
+    let inlet_quota = ((target_lines as f32) * 0.72).round().max(1.0) as usize;
+    if !inlet_candidates.is_empty() {
+        let count = inlet_candidates.len().min(inlet_quota);
+        // True 2D/3D farthest-point blue-noise sampling guarantees uniform cross-section coverage
+        // (avoids 1D array-stride aliasing bands on rectangular inlets and circular fan disks).
+        let centroid = inlet_candidates
+            .iter()
+            .fold(Vec3::ZERO, |acc, (p, _)| acc + *p)
+            / (inlet_candidates.len() as f32);
+        let first_idx = inlet_candidates
+            .iter()
+            .enumerate()
+            .min_by(|(_, (a, _)), (_, (b, _))| {
+                (*a - centroid)
+                    .length_squared()
+                    .total_cmp(&(*b - centroid).length_squared())
+            })
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+
+        let mut chosen_indices = Vec::with_capacity(count);
+        let mut min_d2 = vec![f32::INFINITY; inlet_candidates.len()];
+        let mut last = first_idx;
+        for step_i in 0..count {
+            chosen_indices.push(last);
+            let p_last = inlet_candidates[last].0;
+            let mut best_idx = 0usize;
+            let mut best_d2 = -1.0f32;
+            for (ci, (pc, _)) in inlet_candidates.iter().enumerate() {
+                let d2 = (*pc - p_last).length_squared();
+                if d2 < min_d2[ci] {
+                    min_d2[ci] = d2;
+                }
+                if min_d2[ci] > best_d2 {
+                    best_d2 = min_d2[ci];
+                    best_idx = ci;
+                }
+            }
+            if step_i + 1 < count {
+                last = best_idx;
+            }
+        }
+
+        for (i, idx) in chosen_indices.into_iter().enumerate() {
+            let (base_p, dir) = inlet_candidates[idx];
+            // Subtle deterministic golden-ratio transverse jitter keeps ribbons organic
+            let j1 = ((i as f32 * 0.618_034).fract() - 0.5) * 0.56 * dx;
+            let j2 = ((i as f32 * 0.381_966 + 0.27).fract() - 0.5) * 0.56 * dx;
+            let ref_up = if dir.z.abs() < 0.85 { Vec3::Z } else { Vec3::X };
+            let t1 = if dir.length_squared() > 0.1 {
+                dir.cross(ref_up).normalize_or_zero()
+            } else {
+                Vec3::Y
+            };
+            let t2 = if dir.length_squared() > 0.1 {
+                t1.cross(dir).normalize_or_zero()
+            } else {
+                Vec3::Z
+            };
+            let jittered = (base_p + t1 * j1 + t2 * j2).clamp(lo, hi);
+            let p = if sample_v(jittered).is_some() {
+                jittered
+            } else {
+                base_p
+            };
+            seeds.push((p, false));
+        }
+    }
+
+    // 2. High-vorticity wake & eddy seeds (~28% quota, traced bidirectionally so vortices form sleek loops)
+    let wake_quota = target_lines.saturating_sub(seeds.len());
+    if wake_quota > 0 && nx >= 4 && ny >= 4 && nz >= 4 {
+        let mut vort_candidates: Vec<(f32, Vec3)> = Vec::new();
+        let inv2dx = 0.5 / dx.max(1e-6);
+        let stride = if nx * ny * nz > 120_000 { 2 } else { 1 };
+        for iz in (2..nz.saturating_sub(2)).step_by(stride) {
+            for iy in (2..ny.saturating_sub(2)).step_by(stride) {
+                for ix in (2..nx.saturating_sub(2)).step_by(stride) {
+                    let idx = grid.idx(ix, iy, iz);
+                    if grid.cell_type[idx] == CELL_SOLID {
+                        continue;
+                    }
+                    let vc = fields.velocity[idx];
+                    let spd2 = vc[0] * vc[0] + vc[1] * vc[1] + vc[2] * vc[2];
+                    if spd2 < 1e-5 {
+                        continue;
+                    }
+                    let vxp = fields.velocity[grid.idx(ix + 1, iy, iz)];
+                    let vxm = fields.velocity[grid.idx(ix - 1, iy, iz)];
+                    let vyp = fields.velocity[grid.idx(ix, iy + 1, iz)];
+                    let vym = fields.velocity[grid.idx(ix, iy - 1, iz)];
+                    let vzp = fields.velocity[grid.idx(ix, iy, iz + 1)];
+                    let vzm = fields.velocity[grid.idx(ix, iy, iz - 1)];
+                    let wx = (vyp[2] - vym[2] - (vzp[1] - vzm[1])) * inv2dx;
+                    let wy = (vzp[0] - vzm[0] - (vxp[2] - vxm[2])) * inv2dx;
+                    let wz = (vxp[1] - vxm[1] - (vyp[0] - vym[0])) * inv2dx;
+                    let omega = (wx * wx + wy * wy + wz * wz).sqrt();
+                    if omega > 1e-3 {
+                        vort_candidates.push((omega, Vec3::from_array(grid.cell_center(ix, iy, iz))));
+                    }
+                }
+            }
+        }
+        vort_candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let min_sep2 = (dx * 2.5).powi(2);
+        let mut wake_added = 0usize;
+        let mut wake_pts: Vec<Vec3> = Vec::with_capacity(wake_quota);
+        for (_, p) in vort_candidates {
+            if wake_added >= wake_quota {
+                break;
+            }
+            if wake_pts.iter().all(|q| (*q - p).length_squared() >= min_sep2) {
+                wake_pts.push(p);
+                seeds.push((p, true));
+                wake_added += 1;
+            }
+        }
+    }
+
+    // 3. Fallback active interior seeds (e.g., closed dam-break tank or buoyancy-driven domains without inlets)
+    if seeds.len() < target_lines / 2 {
+        let mut active_candidates: Vec<(f32, Vec3)> = Vec::new();
+        let s2 = ((nx.max(ny).max(nz)) / 8).max(2);
+        for iz in (2..nz.saturating_sub(2)).step_by(s2) {
+            for iy in (2..ny.saturating_sub(2)).step_by(s2) {
+                for ix in (2..nx.saturating_sub(2)).step_by(s2) {
+                    let idx = grid.idx(ix, iy, iz);
+                    if grid.cell_type[idx] == CELL_SOLID {
+                        continue;
+                    }
+                    let v = fields.velocity[idx];
+                    let spd2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+                    if spd2 > 1e-6 {
+                        active_candidates.push((spd2, Vec3::from_array(grid.cell_center(ix, iy, iz))));
+                    }
+                }
+            }
+        }
+        active_candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let min_sep2 = (dx * 2.4).powi(2);
+        for (_, p) in active_candidates {
+            if seeds.len() >= target_lines {
+                break;
+            }
+            if seeds.iter().all(|(q, _)| (*q - p).length_squared() >= min_sep2) {
+                seeds.push((p, true));
+            }
+        }
+    }
+
+    let max_steps = (nx + ny + nz) * 4;
+    let step_len = dx * 0.36;
+
+    let integrate_one_dir = |start: Vec3, sign: f32, limit: usize| -> Vec<StreamlinePoint> {
+        let mut pts = Vec::with_capacity(limit.min(128));
+        let mut p = start;
+        for _ in 0..limit {
             let Some(v1) = sample_v(p) else { break };
             let sp = v1.length();
             if sp < 1e-4 {
@@ -435,29 +641,61 @@ pub fn trace_streamlines(
             pts.push(StreamlinePoint {
                 pos: p.to_array(),
                 speed: sp,
+                time_s: 0.0,
             });
 
-            let d1 = v1 / sp;
-            let Some(v2) = sample_v(p + d1 * (0.5 * step_len)) else { break };
-            let d2 = v2.normalize_or_zero();
-            let Some(v3) = sample_v(p + d2 * (0.5 * step_len)) else { break };
-            let d3 = v3.normalize_or_zero();
-            let Some(v4) = sample_v(p + d3 * step_len) else { break };
-            let d4 = v4.normalize_or_zero();
+            let d1 = (v1 / sp) * sign;
+            let Some(v2) = sample_v(p + d1 * (0.5 * step_len)) else {
+                break;
+            };
+            let d2 = v2.normalize_or_zero() * sign;
+            let Some(v3) = sample_v(p + d2 * (0.5 * step_len)) else {
+                break;
+            };
+            let d3 = v3.normalize_or_zero() * sign;
+            let Some(v4) = sample_v(p + d3 * step_len) else {
+                break;
+            };
+            let d4 = v4.normalize_or_zero() * sign;
             let dir = (d1 + 2.0 * d2 + 2.0 * d3 + d4) * (1.0 / 6.0);
             if dir.length_squared() < 1e-6 {
                 break;
             }
             p += dir.normalize() * step_len;
         }
-        if pts.len() >= 4 {
-            lines.push(pts);
+        pts
+    };
+
+    let mut lines = Vec::with_capacity(seeds.len());
+    for (seed, bidirectional) in seeds {
+        let raw = if bidirectional {
+            let half = (max_steps / 2).max(24);
+            let mut back = integrate_one_dir(seed, -1.0, half);
+            let fwd = integrate_one_dir(seed, 1.0, half);
+            if back.len() > 1 {
+                back.reverse();
+                // Avoid duplicating the shared seed point
+                if !fwd.is_empty() {
+                    back.pop();
+                }
+                back.extend(fwd);
+                back
+            } else {
+                fwd
+            }
+        } else {
+            integrate_one_dir(seed, 1.0, max_steps)
+        };
+
+        if raw.len() >= 5 {
+            lines.push(smooth_streamline(raw));
         }
     }
     lines
 }
 
-/// Converts 3D streamlines into a lit hexagonal-section 3D tube mesh colored by local flow speed.
+/// Converts 3D streamlines into sleek 8-sided parallel-transport fluid filaments with tapered
+/// needle tips, speed-modulated girth, and `[arc_progress, speed_norm]` UVs for GPU flow-wave shading.
 pub fn streamlines_to_tube_mesh(
     lines: &[Vec<StreamlinePoint>],
     radius: f32,
@@ -465,11 +703,12 @@ pub fn streamlines_to_tube_mesh(
     val_max: f32,
     cmap: ColormapKind,
 ) -> ColoredMesh {
-    const SIDES: usize = 6;
+    const SIDES: usize = 8;
     let mut mesh = ColoredMesh {
         positions: Vec::new(),
         normals: Vec::new(),
         colors: Vec::new(),
+        uvs: Vec::new(),
         indices: Vec::new(),
     };
     let denom = (val_max - val_min).abs().max(1e-6);
@@ -478,35 +717,59 @@ pub fn streamlines_to_tube_mesh(
         if line.len() < 2 {
             continue;
         }
+        let mut arc = Vec::with_capacity(line.len());
+        arc.push(0.0f32);
+        for i in 1..line.len() {
+            let d = (Vec3::from_array(line[i].pos) - Vec3::from_array(line[i - 1].pos)).length();
+            arc.push(arc[i - 1] + d);
+        }
+        let total_len = arc.last().copied().unwrap_or(1.0).max(1e-6);
+
         let base_v = mesh.positions.len() as u32;
         let mut prev_up = Vec3::Z;
 
         for (i, pt) in line.iter().enumerate() {
             let p = Vec3::from_array(pt.pos);
-            let tangent = if i + 1 < line.len() {
-                (Vec3::from_array(line[i + 1].pos) - p).normalize_or_zero()
+            let tangent = if i == 0 {
+                (Vec3::from_array(line[1].pos) - p).normalize_or_zero()
+            } else if i + 1 < line.len() {
+                (Vec3::from_array(line[i + 1].pos) - Vec3::from_array(line[i - 1].pos))
+                    .normalize_or_zero()
             } else {
                 (p - Vec3::from_array(line[i - 1].pos)).normalize_or_zero()
             };
             if tangent.abs_diff_eq(Vec3::ZERO, 1e-6) {
                 continue;
             }
-            if tangent.dot(prev_up).abs() > 0.92 {
-                prev_up = if tangent.x.abs() < 0.8 { Vec3::X } else { Vec3::Y };
+            // Parallel-transport frame prevents sudden twisting around tight vortex bends
+            let mut up = prev_up - tangent * prev_up.dot(tangent);
+            if up.length_squared() < 1e-4 {
+                let fallback = if tangent.z.abs() < 0.85 { Vec3::Z } else { Vec3::X };
+                up = fallback - tangent * fallback.dot(tangent);
             }
-            let right = tangent.cross(prev_up).normalize_or_zero();
-            let up = right.cross(tangent).normalize_or_zero();
+            up = up.normalize_or_zero();
+            let right = tangent.cross(up).normalize_or_zero();
+            up = right.cross(tangent).normalize_or_zero();
             prev_up = up;
 
+            let u = (arc[i] / total_len).clamp(0.0, 1.0);
             let t = ((pt.speed - val_min) / denom).clamp(0.0, 1.0);
             let rgb = cmap.sample(t);
+
+            // Delicate needle taper at inlet start & downstream tail + subtle speed-girth modulation
+            let head_taper = smoothstep_f32(0.0, 0.075, u);
+            let tail_taper = smoothstep_f32(0.0, 0.12, 1.0 - u);
+            let taper = 0.22 + 0.78 * (head_taper * tail_taper);
+            let speed_mod = 0.78 + 0.38 * t;
+            let local_r = radius * taper * speed_mod;
 
             for s in 0..SIDES {
                 let ang = (s as f32) * std::f32::consts::TAU / (SIDES as f32);
                 let n = right * ang.cos() + up * ang.sin();
-                mesh.positions.push((p + n * radius).to_array());
+                mesh.positions.push((p + n * local_r).to_array());
                 mesh.normals.push(n.to_array());
-                mesh.colors.push([rgb[0], rgb[1], rgb[2], 1.0]);
+                mesh.colors.push([rgb[0], rgb[1], rgb[2], 0.94]);
+                mesh.uvs.push([u, t]);
             }
         }
 
@@ -524,7 +787,8 @@ pub fn streamlines_to_tube_mesh(
     mesh
 }
 
-/// Extracts a smooth voxel-boundary iso-surface mesh for `scalar >= threshold` in fluid cells.
+/// Extracts a continuous sub-voxel Surface Nets iso-surface mesh with volume-preserving Taubin
+/// fairing and smooth area-weighted vertex normals for `scalar >= threshold` in fluid cells.
 pub fn extract_isosurface_mesh(
     scalar: &[f32],
     grid: &VoxelGrid,
@@ -533,82 +797,285 @@ pub fn extract_isosurface_mesh(
 ) -> ColoredMesh {
     let [nx, ny, nz] = grid.dims;
     let dx = grid.dx;
-    let mut mesh = ColoredMesh {
-        positions: Vec::new(),
-        normals: Vec::new(),
-        colors: Vec::new(),
-        indices: Vec::new(),
-    };
+    if nx < 3 || ny < 3 || nz < 3 {
+        return ColoredMesh {
+            positions: Vec::new(),
+            normals: Vec::new(),
+            colors: Vec::new(),
+            uvs: Vec::new(),
+            indices: Vec::new(),
+        };
+    }
 
-    let active = |ix: isize, iy: isize, iz: isize| -> bool {
-        if ix < 0 || ix >= nx as isize || iy < 0 || iy >= ny as isize || iz < 0 || iz >= nz as isize
-        {
-            return false;
+    let sample_val = |ix: usize, iy: usize, iz: usize| -> f32 {
+        let i = grid.idx(ix, iy, iz);
+        if grid.cell_type[i] == CELL_SOLID {
+            // Treat solid wall/obstacle boundaries slightly below threshold so the iso-surface
+            // closes cleanly against tank walls without shrinking away.
+            threshold - 0.55
+        } else {
+            scalar[i]
         }
-        let i = grid.idx(ix as usize, iy as usize, iz as usize);
-        grid.cell_type[i] != CELL_SOLID && scalar[i] >= threshold
     };
 
-    let mut add_quad = |verts: [[f32; 3]; 4], normal: [f32; 3]| {
-        let base = mesh.positions.len() as u32;
-        mesh.positions.extend_from_slice(&verts);
-        mesh.normals.extend_from_slice(&[normal; 4]);
-        mesh.colors.extend_from_slice(&[rgba; 4]);
-        mesh.indices
-            .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
-    };
+    const EDGES: [(usize, usize); 12] = [
+        (0, 1),
+        (2, 3),
+        (4, 5),
+        (6, 7), // X
+        (0, 2),
+        (1, 3),
+        (4, 6),
+        (5, 7), // Y
+        (0, 4),
+        (1, 5),
+        (2, 6),
+        (3, 7), // Z
+    ];
 
-    for iz in 1..nz.saturating_sub(1) as isize {
-        for iy in 1..ny.saturating_sub(1) as isize {
-            for ix in 1..nx.saturating_sub(1) as isize {
-                if !active(ix, iy, iz) {
+    let cx_n = nx - 1;
+    let cy_n = ny - 1;
+    let cz_n = nz - 1;
+    let cube_idx = |cx: usize, cy: usize, cz: usize| -> usize { (cz * cy_n + cy) * cx_n + cx };
+    let mut cube_vert = vec![u32::MAX; cx_n * cy_n * cz_n];
+    let mut positions: Vec<[f32; 3]> = Vec::new();
+    let mut pin_mask: Vec<u8> = Vec::new();
+
+    // 1. Place one sub-voxel dual vertex inside every 2x2x2 cube containing an iso-crossing
+    for cz in 0..cz_n {
+        for cy in 0..cy_n {
+            for cx in 0..cx_n {
+                let mut vals = [0.0f32; 8];
+                let mut mask = 0u8;
+                let mut touches_solid = false;
+                for c in 0..8 {
+                    let ox = c & 1;
+                    let oy = (c >> 1) & 1;
+                    let oz = (c >> 2) & 1;
+                    let ix = cx + ox;
+                    let iy = cy + oy;
+                    let iz = cz + oz;
+                    if grid.cell_type[grid.idx(ix, iy, iz)] == CELL_SOLID {
+                        touches_solid = true;
+                    }
+                    let v = sample_val(ix, iy, iz);
+                    vals[c] = v;
+                    if v >= threshold {
+                        mask |= 1 << c;
+                    }
+                }
+                if mask == 0 || mask == 255 {
                     continue;
                 }
-                let x0 = grid.origin[0] + ix as f32 * dx;
-                let y0 = grid.origin[1] + iy as f32 * dx;
-                let z0 = grid.origin[2] + iz as f32 * dx;
-                let (x1, y1, z1) = (x0 + dx, y0 + dx, z0 + dx);
 
-                if !active(ix - 1, iy, iz) {
-                    add_quad(
-                        [[x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [x0, y1, z0]],
-                        [-1.0, 0.0, 0.0],
+                let mut sum = Vec3::ZERO;
+                let mut cross_n = 0u32;
+                for &(a, b) in &EDGES {
+                    let in_a = (mask & (1 << a)) != 0;
+                    let in_b = (mask & (1 << b)) != 0;
+                    if in_a == in_b {
+                        continue;
+                    }
+                    let va = vals[a];
+                    let vb = vals[b];
+                    let denom = vb - va;
+                    let t = if denom.abs() > 1e-6 {
+                        ((threshold - va) / denom).clamp(0.05, 0.95)
+                    } else {
+                        0.5
+                    };
+                    let pa = Vec3::new(
+                        (cx + (a & 1)) as f32 + 0.5,
+                        (cy + ((a >> 1) & 1)) as f32 + 0.5,
+                        (cz + ((a >> 2) & 1)) as f32 + 0.5,
                     );
+                    let pb = Vec3::new(
+                        (cx + (b & 1)) as f32 + 0.5,
+                        (cy + ((b >> 1) & 1)) as f32 + 0.5,
+                        (cz + ((b >> 2) & 1)) as f32 + 0.5,
+                    );
+                    sum += pa.lerp(pb, t);
+                    cross_n += 1;
                 }
-                if !active(ix + 1, iy, iz) {
-                    add_quad(
-                        [[x1, y0, z0], [x1, y1, z0], [x1, y1, z1], [x1, y0, z1]],
-                        [1.0, 0.0, 0.0],
-                    );
+                if cross_n == 0 {
+                    continue;
                 }
-                if !active(ix, iy - 1, iz) {
-                    add_quad(
-                        [[x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1]],
-                        [0.0, -1.0, 0.0],
-                    );
+                let avg = sum / (cross_n as f32);
+                let world_p = [
+                    grid.origin[0] + avg.x * dx,
+                    grid.origin[1] + avg.y * dx,
+                    grid.origin[2] + avg.z * dx,
+                ];
+                let id = positions.len() as u32;
+                positions.push(world_p);
+
+                // Pin wall-hugging vertices along wall axes so liquid stays flush with glass tank walls
+                let mut pm = 0u8;
+                if cx == 0 || cx + 1 == cx_n {
+                    pm |= 1;
                 }
-                if !active(ix, iy + 1, iz) {
-                    add_quad(
-                        [[x0, y1, z0], [x0, y1, z1], [x1, y1, z1], [x1, y1, z0]],
-                        [0.0, 1.0, 0.0],
-                    );
+                if cy == 0 || cy + 1 == cy_n {
+                    pm |= 2;
                 }
-                if !active(ix, iy, iz - 1) {
-                    add_quad(
-                        [[x0, y0, z0], [x0, y1, z0], [x1, y1, z0], [x1, y0, z0]],
-                        [0.0, 0.0, -1.0],
-                    );
+                if cz == 0 || cz + 1 == cz_n {
+                    pm |= 4;
                 }
-                if !active(ix, iy, iz + 1) {
-                    add_quad(
-                        [[x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]],
-                        [0.0, 0.0, 1.0],
-                    );
+                if touches_solid {
+                    pm |= 8;
+                }
+                pin_mask.push(pm);
+                cube_vert[cube_idx(cx, cy, cz)] = id;
+            }
+        }
+    }
+
+    // 2. Emit outward-oriented dual quads for every sign-changing grid edge
+    let mut indices: Vec<u32> = Vec::new();
+    let mut emit_quad = |v0: u32, v1: u32, v2: u32, v3: u32, flip: bool| {
+        if v0 == u32::MAX || v1 == u32::MAX || v2 == u32::MAX || v3 == u32::MAX {
+            return;
+        }
+        if !flip {
+            indices.extend_from_slice(&[v0, v1, v2, v0, v2, v3]);
+        } else {
+            indices.extend_from_slice(&[v0, v3, v2, v0, v2, v1]);
+        }
+    };
+
+    // X-edges: (x, y, z) -> (x+1, y, z)
+    for z in 1..nz - 1 {
+        for y in 1..ny - 1 {
+            for x in 0..nx - 1 {
+                let in0 = sample_val(x, y, z) >= threshold;
+                let in1 = sample_val(x + 1, y, z) >= threshold;
+                if in0 != in1 {
+                    let v0 = cube_vert[cube_idx(x, y - 1, z - 1)];
+                    let v1 = cube_vert[cube_idx(x, y, z - 1)];
+                    let v2 = cube_vert[cube_idx(x, y, z)];
+                    let v3 = cube_vert[cube_idx(x, y - 1, z)];
+                    emit_quad(v0, v1, v2, v3, !in0);
                 }
             }
         }
     }
-    mesh
+
+    // Y-edges: (x, y, z) -> (x, y+1, z)
+    for z in 1..nz - 1 {
+        for y in 0..ny - 1 {
+            for x in 1..nx - 1 {
+                let in0 = sample_val(x, y, z) >= threshold;
+                let in1 = sample_val(x, y + 1, z) >= threshold;
+                if in0 != in1 {
+                    let v0 = cube_vert[cube_idx(x - 1, y, z - 1)];
+                    let v1 = cube_vert[cube_idx(x - 1, y, z)];
+                    let v2 = cube_vert[cube_idx(x, y, z)];
+                    let v3 = cube_vert[cube_idx(x, y, z - 1)];
+                    emit_quad(v0, v1, v2, v3, !in0);
+                }
+            }
+        }
+    }
+
+    // Z-edges: (x, y, z) -> (x, y, z+1)
+    for z in 0..nz - 1 {
+        for y in 1..ny - 1 {
+            for x in 1..nx - 1 {
+                let in0 = sample_val(x, y, z) >= threshold;
+                let in1 = sample_val(x, y, z + 1) >= threshold;
+                if in0 != in1 {
+                    let v0 = cube_vert[cube_idx(x - 1, y - 1, z)];
+                    let v1 = cube_vert[cube_idx(x, y - 1, z)];
+                    let v2 = cube_vert[cube_idx(x, y, z)];
+                    let v3 = cube_vert[cube_idx(x - 1, y, z)];
+                    emit_quad(v0, v1, v2, v3, !in0);
+                }
+            }
+        }
+    }
+
+    let vcount = positions.len();
+    if vcount > 0 && !indices.is_empty() {
+        let mut adj: Vec<Vec<u32>> = vec![Vec::new(); vcount];
+        for tri in indices.chunks_exact(3) {
+            let (a, b, c) = (tri[0], tri[1], tri[2]);
+            for &(u, v) in &[(a, b), (b, c), (c, a)] {
+                let lu = &mut adj[u as usize];
+                if !lu.contains(&v) {
+                    lu.push(v);
+                }
+                let lv = &mut adj[v as usize];
+                if !lv.contains(&u) {
+                    lv.push(u);
+                }
+            }
+        }
+
+        // 3 gentle passes of Taubin volume-preserving fairing for liquid-smooth free surfaces
+        let mut scratch = positions.clone();
+        for _ in 0..3 {
+            for &factor in &[0.38f32, -0.40f32] {
+                for i in 0..vcount {
+                    let nbrs = &adj[i];
+                    if nbrs.is_empty() {
+                        scratch[i] = positions[i];
+                        continue;
+                    }
+                    let mut avg = Vec3::ZERO;
+                    for &nb in nbrs {
+                        avg += Vec3::from_array(positions[nb as usize]);
+                    }
+                    avg /= nbrs.len() as f32;
+                    let cur = Vec3::from_array(positions[i]);
+                    let mask = pin_mask[i];
+                    // Dampen smoothing slightly near solid obstacles while allowing free-surface ripples to fair smoothly
+                    let eff = if (mask & 8) != 0 { factor * 0.45 } else { factor };
+                    let mut moved = cur + (avg - cur) * eff;
+                    if (mask & 1) != 0 {
+                        moved.x = cur.x;
+                    }
+                    if (mask & 2) != 0 {
+                        moved.y = cur.y;
+                    }
+                    if (mask & 4) != 0 {
+                        moved.z = cur.z;
+                    }
+                    scratch[i] = moved.to_array();
+                }
+                std::mem::swap(&mut positions, &mut scratch);
+            }
+        }
+    }
+
+    // Recompute smooth area-weighted per-vertex normals
+    let mut acc_normals = vec![Vec3::ZERO; vcount];
+    for tri in indices.chunks_exact(3) {
+        let (ia, ib, ic) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        let pa = Vec3::from_array(positions[ia]);
+        let pb = Vec3::from_array(positions[ib]);
+        let pc = Vec3::from_array(positions[ic]);
+        let fnrm = (pb - pa).cross(pc - pa);
+        acc_normals[ia] += fnrm;
+        acc_normals[ib] += fnrm;
+        acc_normals[ic] += fnrm;
+    }
+    let normals: Vec<[f32; 3]> = acc_normals
+        .into_iter()
+        .map(|n| {
+            if n.length_squared() > 1e-12 {
+                n.normalize().to_array()
+            } else {
+                [0.0, 0.0, 1.0]
+            }
+        })
+        .collect();
+
+    ColoredMesh {
+        positions,
+        normals,
+        colors: vec![rgba; vcount],
+        uvs: vec![[0.0, 0.0]; vcount],
+        indices,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
