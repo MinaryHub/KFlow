@@ -101,7 +101,7 @@ jobs:
           java-version: "17"
       - name: Build & Sign Android APK
         env:
-          KFLOW_VERSION_CODE: "5"
+          KFLOW_VERSION_CODE: "6"
         run: |
           chmod +x scripts/build-android.sh
           ./scripts/build-android.sh
