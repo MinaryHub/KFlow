@@ -10,8 +10,8 @@ use kflow_model::{
 };
 use kflow_render::{OrbitCamera, PartShadeMode, SliceAxis, ViewportSettings};
 use kflow_solver::{
-    ColormapKind, FieldKind, GridStudyRow, PointProbe, ProbeHistoryPoint, ResidualPoint,
-    SafetyVerdict, SimulationSummary, SweepParam, SweepRow,
+    ColormapKind, FieldKind, GridStudyRow, LineRakePoint, PointProbe, ProbeHistoryPoint,
+    ResidualPoint, SafetyVerdict, SimulationSummary, SweepParam, SweepRow,
 };
 use kflow_updater::{InstallOutcome, ReleaseInfo, TargetPlatform, CURRENT_VERSION};
 
@@ -88,6 +88,9 @@ pub enum UiAction {
     RebuildSolver,
     StepOnce(usize),
     ResetSolver,
+    ResetTimeAverages,
+    SampleLineRake,
+    ExportLineRakeCsv,
     Undo,
     Redo,
     FitCamera,
@@ -184,6 +187,11 @@ pub struct UiState {
     pub can_redo: bool,
     pub probe_mode: bool,
     pub last_click_probe: Option<PointProbe>,
+    pub rake_show_3d: bool,
+    pub rake_norm_a: [f32; 3],
+    pub rake_norm_b: [f32; 3],
+    pub rake_metric: u8,
+    pub rake_points: Vec<LineRakePoint>,
     pub sweep_param: SweepParam,
     pub sweep_values_str: String,
     pub sweep_steps: usize,
@@ -231,6 +239,11 @@ impl Default for UiState {
             can_redo: false,
             probe_mode: false,
             last_click_probe: None,
+            rake_show_3d: false,
+            rake_norm_a: [0.06, 0.5, 0.5],
+            rake_norm_b: [0.94, 0.5, 0.5],
+            rake_metric: 0,
+            rake_points: Vec::new(),
             sweep_param: SweepParam::InletVelocity,
             sweep_values_str: SweepParam::InletVelocity.default_values_str().into(),
             sweep_steps: 80,
@@ -2959,8 +2972,15 @@ fn draw_step_physics(
         dirty |= ui
             .radio_value(
                 &mut project.domain.turbulence,
+                TurbulenceModel::WaleLes,
+                TurbulenceModel::WaleLes.label(ko),
+            )
+            .changed();
+        dirty |= ui
+            .radio_value(
+                &mut project.domain.turbulence,
                 TurbulenceModel::SmagorinskyLes,
-                if ko { "Smagorinsky LES (권장 · 전문가용)" } else { "Smagorinsky LES (Recommended)" },
+                TurbulenceModel::SmagorinskyLes.label(ko),
             )
             .changed();
         dirty |= ui
@@ -3308,9 +3328,111 @@ fn draw_step_results(
                 }
                 row(if ko { "환기 ACH / 공기연령" } else { "ACH / Air Age" }, format!("{:.1} / {:.1} s", summary.air_changes_per_hour, summary.mean_air_age_s));
                 row(if ko { "정체 구역 (Dead-zone)" } else { "Dead-zone %" }, format!("{:.1} %", summary.dead_zone_pct));
+                row(if ko { "벽면 y+ / 최대 τ_w" } else { "Wall y+ / Max WSS" }, format!("{:.1} / {:.3} Pa", summary.mean_y_plus, summary.max_wss_pa));
                 row(if ko { "질량 보존 오차" } else { "Mass Bal. Err" }, format!("{:.1} %", summary.mass_balance_err_pct));
             });
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(if ko {
+                    format!("시간 평균 누적: {} 샘플", summary.avg_samples)
+                } else {
+                    format!("Time-Avg Samples: {}", summary.avg_samples)
+                })
+                .size(11.0)
+                .color(pal.text_muted),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui
+                    .small_button(if ko { "🔄 통계 초기화" } else { "🔄 Reset Avg" })
+                    .clicked()
+                {
+                    actions.push(UiAction::ResetTimeAverages);
+                }
+            });
+        });
     });
+
+    ui.add_space(6.0);
+    card(
+        ui,
+        pal,
+        if ko { "📈 라인 프로파일 (Line Rake XY)" } else { "📈 Line Rake XY Profile" },
+        None,
+        state,
+        |ui, state| {
+            let mut changed = false;
+            ui.horizontal_wrapped(|ui| {
+                if ui.small_button(if ko { "중심선 X" } else { "Center X" }).clicked() {
+                    state.rake_norm_a = [0.06, 0.5, 0.5];
+                    state.rake_norm_b = [0.94, 0.5, 0.5];
+                    state.rake_show_3d = true;
+                    changed = true;
+                }
+                if ui.small_button(if ko { "횡단면 Y" } else { "Cross Y" }).clicked() {
+                    state.rake_norm_a = [0.65, 0.06, 0.5];
+                    state.rake_norm_b = [0.65, 0.94, 0.5];
+                    state.rake_show_3d = true;
+                    changed = true;
+                }
+                if ui.small_button(if ko { "경계층 Z" } else { "Vert Z" }).clicked() {
+                    state.rake_norm_a = [0.65, 0.5, 0.04];
+                    state.rake_norm_b = [0.65, 0.5, 0.96];
+                    state.rake_show_3d = true;
+                    changed = true;
+                }
+                if ui
+                    .checkbox(&mut state.rake_show_3d, if ko { "3D 표시" } else { "Show 3D" })
+                    .changed()
+                {
+                    changed = true;
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                for (id, lko, len) in [
+                    (0u8, "|u|", "|u|"),
+                    (1u8, "평균 |ū|", "Mean |ū|"),
+                    (2u8, "정압 Δp", "Δp"),
+                    (3u8, "난류 u'_rms", "u'_rms"),
+                ] {
+                    if ui
+                        .selectable_label(state.rake_metric == id, if ko { lko } else { len })
+                        .clicked()
+                    {
+                        state.rake_metric = id;
+                    }
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if !state.rake_points.is_empty()
+                        && ui.small_button(if ko { "CSV" } else { "CSV" }).clicked()
+                    {
+                        actions.push(UiAction::ExportLineRakeCsv);
+                    }
+                    if ui.small_button(if ko { "샘플링" } else { "Sample" }).clicked() {
+                        changed = true;
+                    }
+                });
+            });
+            if changed {
+                actions.push(UiAction::SampleLineRake);
+                actions.push(UiAction::MarkGeomDirty);
+            }
+            if state.rake_points.len() >= 2 {
+                ui.add_space(4.0);
+                draw_line_rake_chart(ui, pal, &state.rake_points, state.rake_metric, ko);
+            } else {
+                ui.label(
+                    RichText::new(if ko {
+                        "위 프리셋(중심선 X / 횡단면 Y / 경계층 Z)을 누르면 3D 레이저 라인과 XY 그래프가 표시됩니다."
+                    } else {
+                        "Click a preset above to inspect 1D velocity/pressure/RMS profiles along a 3D laser line."
+                    })
+                    .size(11.0)
+                    .color(pal.text_muted),
+                );
+            }
+        },
+    );
 
     if !summary.part_summaries.is_empty() {
         ui.add_space(6.0);
@@ -3547,7 +3669,14 @@ fn draw_step_results(
             if ui.button(if ko { "📝 보고서 (.md)" } else { "📝 Report (.md)" }).clicked() {
                 actions.push(UiAction::ExportDialog("md"));
             }
-            if ui.button("ParaView (.vtk)").clicked() {
+            if ui.button("ParaView (.vti)").on_hover_text(if ko {
+                "압축 바이너리 VTK XML — ParaView에서 모든 유동·벽면 y+·WSS 필드를 빠르게 로드"
+            } else {
+                "Zlib-compressed binary VTK XML ImageData with all fluid, mean, RMS, WSS & y+ fields"
+            }).clicked() {
+                actions.push(UiAction::ExportDialog("vti"));
+            }
+            if ui.button("VTK (.vtk)").clicked() {
                 actions.push(UiAction::ExportDialog("vtk"));
             }
             if ui.button(if ko { "단면 CSV" } else { "Slice CSV" }).clicked() {
@@ -4313,3 +4442,173 @@ fn verdict_color(v: SafetyVerdict, pal: Palette) -> Color32 {
         SafetyVerdict::Critical => pal.critical,
     }
 }
+
+fn draw_line_rake_chart(
+    ui: &mut egui::Ui,
+    pal: Palette,
+    points: &[LineRakePoint],
+    metric: u8,
+    ko: bool,
+) {
+    let (label, unit, line_col) = match metric {
+        1 => (
+            if ko { "시간평균 |ū|" } else { "Mean |ū|" },
+            "m/s",
+            Color32::from_rgb(56, 211, 159),
+        ),
+        2 => (
+            if ko { "정압 Δp" } else { "Pressure Δp" },
+            "Pa",
+            Color32::from_rgb(245, 176, 65),
+        ),
+        3 => (
+            if ko { "난류 u'_rms" } else { "Turb u'_rms" },
+            "m/s",
+            Color32::from_rgb(236, 98, 168),
+        ),
+        _ => (
+            if ko { "유속 |u|" } else { "Speed |u|" },
+            "m/s",
+            pal.accent,
+        ),
+    };
+
+    let sample_val = |pt: &LineRakePoint| -> f32 {
+        match metric {
+            1 => pt.mean_speed,
+            2 => pt.pressure_pa,
+            3 => pt.vel_rms,
+            _ => pt.speed,
+        }
+    };
+
+    let mut lo = f32::INFINITY;
+    let mut hi = f32::NEG_INFINITY;
+    let mut sum = 0.0f64;
+    let mut fluid_cnt = 0usize;
+    for pt in points {
+        if !pt.in_solid {
+            let v = sample_val(pt);
+            if v.is_finite() {
+                lo = lo.min(v);
+                hi = hi.max(v);
+                sum += v as f64;
+                fluid_cnt += 1;
+            }
+        }
+    }
+    if !lo.is_finite() || !hi.is_finite() {
+        lo = 0.0;
+        hi = 1.0;
+    }
+    let mean = if fluid_cnt > 0 {
+        (sum / fluid_cnt as f64) as f32
+    } else {
+        0.0
+    };
+    let span = (hi - lo).abs().max(1e-4);
+    let pad_y = span * 0.08;
+    let y_min = if metric == 2 { lo - pad_y } else { (lo - pad_y).max(0.0) };
+    let y_max = hi + pad_y;
+    let y_span = (y_max - y_min).max(1e-4);
+
+    let total_len_mm = points.last().map(|p| p.s_m * 1000.0).unwrap_or(0.0);
+
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).strong().size(11.0).color(line_col));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.label(
+                RichText::new(format!(
+                    "max {hi:.2} · avg {mean:.2} {unit}"
+                ))
+                .monospace()
+                .size(10.5)
+                .color(pal.text_muted),
+            );
+        });
+    });
+
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 96.0), Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, CornerRadius::same(5), pal.bg_panel);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(5),
+        Stroke::new(1.0, pal.border),
+        egui::StrokeKind::Inside,
+    );
+
+    let inner = rect.shrink2(Vec2::new(6.0, 8.0));
+    if inner.width() <= 4.0 || inner.height() <= 4.0 || points.len() < 2 {
+        return;
+    }
+
+    // Horizontal reference gridlines (25%, 50%, 75%)
+    for frac in [0.25f32, 0.5, 0.75] {
+        let gy = inner.bottom() - inner.height() * frac;
+        painter.line_segment(
+            [egui::pos2(inner.left(), gy), egui::pos2(inner.right(), gy)],
+            Stroke::new(0.7, pal.border.linear_multiply(0.65)),
+        );
+    }
+
+    let n = points.len();
+    let dx_px = inner.width() / (n - 1) as f32;
+
+    // Shaded solid obstacle intersection bands
+    for (i, pt) in points.iter().enumerate() {
+        if pt.in_solid {
+            let x0 = (inner.left() + (i as f32 - 0.5) * dx_px).max(inner.left());
+            let x1 = (inner.left() + (i as f32 + 0.5) * dx_px).min(inner.right());
+            let band = Rect::from_min_max(egui::pos2(x0, inner.top()), egui::pos2(x1, inner.bottom()));
+            painter.rect_filled(
+                band,
+                CornerRadius::ZERO,
+                Color32::from_rgba_unmultiplied(120, 130, 148, 55),
+            );
+        }
+    }
+
+    // Continuous fluid polyline segments (split cleanly across solid bodies)
+    let mut seg: Vec<egui::Pos2> = Vec::with_capacity(n);
+    for (i, pt) in points.iter().enumerate() {
+        if pt.in_solid {
+            if seg.len() >= 2 {
+                painter.add(egui::Shape::line(std::mem::take(&mut seg), Stroke::new(2.0, line_col)));
+            } else {
+                seg.clear();
+            }
+            continue;
+        }
+        let x = inner.left() + i as f32 * dx_px;
+        let y = inner.bottom() - inner.height() * ((sample_val(pt) - y_min) / y_span).clamp(0.0, 1.0);
+        seg.push(egui::pos2(x, y));
+    }
+    if seg.len() >= 2 {
+        painter.add(egui::Shape::line(seg, Stroke::new(2.0, line_col)));
+    }
+
+    // Axis corner labels
+    painter.text(
+        egui::pos2(inner.left() + 2.0, inner.top() + 1.0),
+        egui::Align2::LEFT_TOP,
+        format!("{hi:.2} {unit}"),
+        egui::FontId::monospace(9.5),
+        pal.text_muted,
+    );
+    painter.text(
+        egui::pos2(inner.left() + 2.0, inner.bottom() - 1.0),
+        egui::Align2::LEFT_BOTTOM,
+        format!("{lo:.2}"),
+        egui::FontId::monospace(9.5),
+        pal.text_muted,
+    );
+    painter.text(
+        egui::pos2(inner.right() - 2.0, inner.bottom() - 1.0),
+        egui::Align2::RIGHT_BOTTOM,
+        format!("0 → {total_len_mm:.0} mm"),
+        egui::FontId::monospace(9.5),
+        pal.text_muted,
+    );
+}
+

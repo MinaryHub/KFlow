@@ -15,9 +15,13 @@ use crate::voxel::{VoxelGrid, CELL_FAN_DISK, CELL_INLET, CELL_OUTLET, CELL_SOLID
 pub enum FieldKind {
     #[default]
     VelocityMag,
+    MeanVelocityMag,
     Pressure,
     Vorticity,
     QCriterion,
+    TurbulenceRms,
+    WallShearStress,
+    YPlus,
     TurbulentViscosity,
     AirAge,
     LiquidFraction,
@@ -25,11 +29,15 @@ pub enum FieldKind {
 }
 
 impl FieldKind {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 12] = [
         Self::VelocityMag,
+        Self::MeanVelocityMag,
         Self::Pressure,
         Self::Vorticity,
         Self::QCriterion,
+        Self::TurbulenceRms,
+        Self::WallShearStress,
+        Self::YPlus,
         Self::TurbulentViscosity,
         Self::AirAge,
         Self::LiquidFraction,
@@ -40,12 +48,20 @@ impl FieldKind {
         match (self, ko) {
             (Self::VelocityMag, true) => "유속 |u| (m/s)",
             (Self::VelocityMag, false) => "Velocity |u| (m/s)",
+            (Self::MeanVelocityMag, true) => "평균 유속 |ū| (m/s)",
+            (Self::MeanVelocityMag, false) => "Mean Velocity |ū| (m/s)",
             (Self::Pressure, true) => "정압 Δp (Pa)",
             (Self::Pressure, false) => "Gauge Pressure (Pa)",
             (Self::Vorticity, true) => "와도 |ω| (1/s)",
             (Self::Vorticity, false) => "Vorticity |ω| (1/s)",
             (Self::QCriterion, true) => "와류 핵 Q-기준 (1/s²)",
             (Self::QCriterion, false) => "Q-Criterion (1/s²)",
+            (Self::TurbulenceRms, true) => "난류 변동 u'_rms (m/s)",
+            (Self::TurbulenceRms, false) => "Turbulence u'_rms (m/s)",
+            (Self::WallShearStress, true) => "벽면 전단응력 τ_w (Pa)",
+            (Self::WallShearStress, false) => "Wall Shear Stress τ_w (Pa)",
+            (Self::YPlus, true) => "벽면 무차원 거리 y+",
+            (Self::YPlus, false) => "Wall Distance y+",
             (Self::TurbulentViscosity, true) => "난류 점성비 νt/ν",
             (Self::TurbulentViscosity, false) => "Eddy Viscosity νt/ν",
             (Self::AirAge, true) => "공기 연령 τ (s)",
@@ -59,10 +75,11 @@ impl FieldKind {
 
     pub fn unit(self) -> &'static str {
         match self {
-            Self::VelocityMag => "m/s",
-            Self::Pressure => "Pa",
+            Self::VelocityMag | Self::MeanVelocityMag | Self::TurbulenceRms => "m/s",
+            Self::Pressure | Self::WallShearStress => "Pa",
             Self::Vorticity => "1/s",
             Self::QCriterion => "1/s²",
+            Self::YPlus => "y+",
             Self::TurbulentViscosity => "×ν",
             Self::AirAge => "s",
             Self::LiquidFraction => "α",
@@ -150,6 +167,18 @@ pub fn compute_scalar_field(
     fields: &MacroFields,
     nu_phys: f32,
 ) -> (Vec<f32>, f32, f32) {
+    compute_scalar_field_full(kind, grid, fields, nu_phys, 1.204)
+}
+
+/// Computes any fluid scalar field with explicit physical fluid density `rho_phys` [kg/m³]
+/// (used for accurate Wall Shear Stress `τ_w` in Pa across air, water, and oil).
+pub fn compute_scalar_field_full(
+    kind: FieldKind,
+    grid: &VoxelGrid,
+    fields: &MacroFields,
+    nu_phys: f32,
+    rho_phys: f32,
+) -> (Vec<f32>, f32, f32) {
     let [nx, ny, nz] = grid.dims;
     let total = nx * ny * nz;
     let mut out = vec![0.0f32; total];
@@ -164,9 +193,52 @@ pub fn compute_scalar_field(
                         let v = fields.velocity[idx];
                         (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
                     }
+                    FieldKind::MeanVelocityMag => {
+                        let v = fields
+                            .mean_velocity
+                            .get(idx)
+                            .copied()
+                            .unwrap_or(fields.velocity[idx]);
+                        (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
+                    }
                     FieldKind::Pressure => fields.pressure_pa[idx],
+                    FieldKind::TurbulenceRms => fields.vel_rms.get(idx).copied().unwrap_or(0.0),
                     FieldKind::TurbulentViscosity => {
                         fields.eddy_viscosity[idx] / nu_phys.max(1e-12)
+                    }
+                    FieldKind::WallShearStress | FieldKind::YPlus => {
+                        if grid.cell_type[idx] == CELL_SOLID {
+                            0.0
+                        } else {
+                            let near_wall = (ix > 0
+                                && grid.cell_type[grid.idx(ix - 1, iy, iz)] == CELL_SOLID)
+                                || (ix + 1 < nx
+                                    && grid.cell_type[grid.idx(ix + 1, iy, iz)] == CELL_SOLID)
+                                || (iy > 0
+                                    && grid.cell_type[grid.idx(ix, iy - 1, iz)] == CELL_SOLID)
+                                || (iy + 1 < ny
+                                    && grid.cell_type[grid.idx(ix, iy + 1, iz)] == CELL_SOLID)
+                                || (iz > 0
+                                    && grid.cell_type[grid.idx(ix, iy, iz - 1)] == CELL_SOLID)
+                                || (iz + 1 < nz
+                                    && grid.cell_type[grid.idx(ix, iy, iz + 1)] == CELL_SOLID);
+                            if !near_wall {
+                                0.0
+                            } else {
+                                let v = fields.velocity[idx];
+                                let spd = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+                                let y_wall =
+                                    (grid.solid_sdf_dx[idx].clamp(0.10, 1.0) * grid.dx).max(1e-6);
+                                let nu_eff = nu_phys.max(1e-12) + fields.eddy_viscosity[idx].max(0.0);
+                                let tau_over_rho = nu_eff * spd / y_wall;
+                                if kind == FieldKind::WallShearStress {
+                                    rho_phys.max(0.1) * tau_over_rho
+                                } else {
+                                    let u_tau = tau_over_rho.max(0.0).sqrt();
+                                    y_wall * u_tau / nu_phys.max(1e-12)
+                                }
+                            }
+                        }
                     }
                     FieldKind::AirAge => fields.air_age_s[idx],
                     FieldKind::LiquidFraction => fields.liquid_alpha[idx],
@@ -282,6 +354,119 @@ pub fn probe_at_point(pos: [f32; 3], grid: &VoxelGrid, fields: &MacroFields) -> 
         liquid_alpha: alpha,
         species_ppm: species,
     }
+}
+
+/// Single trilinearly-sampled fluid point along a 3D Line Rake profile (`start -> end`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LineRakePoint {
+    /// Distance along the rake from `start` [m].
+    pub s_m: f32,
+    pub pos: [f32; 3],
+    pub in_solid: bool,
+    pub velocity: [f32; 3],
+    pub speed: f32,
+    pub mean_speed: f32,
+    pub pressure_pa: f32,
+    pub vel_rms: f32,
+    pub liquid_alpha: f32,
+    pub species_ppm: f32,
+}
+
+/// Samples a smooth trilinear 1D engineering XY profile along any 3D segment `[start, end]`.
+pub fn sample_line_rake(
+    start: [f32; 3],
+    end: [f32; 3],
+    samples: usize,
+    grid: &VoxelGrid,
+    fields: &MacroFields,
+) -> Vec<LineRakePoint> {
+    let n = samples.clamp(2, 512);
+    let [nx, ny, nz] = grid.dims;
+    let p0 = Vec3::from_array(start);
+    let p1 = Vec3::from_array(end);
+    let total_len = (p1 - p0).length();
+    let has_mean = fields.mean_velocity.len() == fields.velocity.len();
+    let has_rms = fields.vel_rms.len() == fields.velocity.len();
+    let mut out = Vec::with_capacity(n);
+
+    for i in 0..n {
+        let t = i as f32 / (n - 1) as f32;
+        let p = p0.lerp(p1, t);
+        let fx = ((p.x - grid.origin[0]) / grid.dx - 0.5).clamp(0.0, (nx - 1) as f32);
+        let fy = ((p.y - grid.origin[1]) / grid.dx - 0.5).clamp(0.0, (ny - 1) as f32);
+        let fz = ((p.z - grid.origin[2]) / grid.dx - 0.5).clamp(0.0, (nz - 1) as f32);
+        let ix = fx.round() as usize;
+        let iy = fy.round() as usize;
+        let iz = fz.round() as usize;
+        let in_solid = grid.cell_type[grid.idx(ix, iy, iz)] == CELL_SOLID;
+
+        let v = if in_solid {
+            [0.0; 3]
+        } else {
+            sample_trilinear_vec3(&fields.velocity, grid.dims, fx, fy, fz)
+        };
+        let mv = if in_solid {
+            [0.0; 3]
+        } else if has_mean {
+            sample_trilinear_vec3(&fields.mean_velocity, grid.dims, fx, fy, fz)
+        } else {
+            v
+        };
+        let p_pa = if in_solid {
+            0.0
+        } else {
+            sample_trilinear_f32(&fields.pressure_pa, grid.dims, fx, fy, fz)
+        };
+        let rms = if in_solid || !has_rms {
+            0.0
+        } else {
+            sample_trilinear_f32(&fields.vel_rms, grid.dims, fx, fy, fz)
+        };
+        let alpha = sample_trilinear_f32(&fields.liquid_alpha, grid.dims, fx, fy, fz);
+        let species = sample_trilinear_f32(&fields.species_ppm, grid.dims, fx, fy, fz);
+
+        out.push(LineRakePoint {
+            s_m: t * total_len,
+            pos: p.to_array(),
+            in_solid,
+            velocity: v,
+            speed: (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt(),
+            mean_speed: (mv[0] * mv[0] + mv[1] * mv[1] + mv[2] * mv[2]).sqrt(),
+            pressure_pa: p_pa,
+            vel_rms: rms,
+            liquid_alpha: alpha,
+            species_ppm: species,
+        });
+    }
+    out
+}
+
+/// Exports a sampled 3D Line Rake profile to CSV for Excel / MATLAB / Python post-processing.
+pub fn export_line_rake_csv(points: &[LineRakePoint]) -> String {
+    let mut csv = String::from(
+        "s_m,x_m,y_m,z_m,in_solid,ux_m_s,uy_m_s,uz_m_s,speed_m_s,mean_speed_m_s,pressure_Pa,vel_rms_m_s,liquid_alpha,species_ppm\n",
+    );
+    for pt in points {
+        let _ = writeln!(
+            csv,
+            "{:.6},{:.6},{:.6},{:.6},{},{:.5},{:.5},{:.5},{:.5},{:.5},{:.4},{:.5},{:.4},{:.2}",
+            pt.s_m,
+            pt.pos[0],
+            pt.pos[1],
+            pt.pos[2],
+            u8::from(pt.in_solid),
+            pt.velocity[0],
+            pt.velocity[1],
+            pt.velocity[2],
+            pt.speed,
+            pt.mean_speed,
+            pt.pressure_pa,
+            pt.vel_rms,
+            pt.liquid_alpha,
+            pt.species_ppm,
+        );
+    }
+    csv
 }
 
 fn sample_trilinear_f32(arr: &[f32], dims: [usize; 3], fx: f32, fy: f32, fz: f32) -> f32 {
@@ -1153,6 +1338,12 @@ pub struct SimulationSummary {
     pub mean_air_age_s: f32,
     /// Fraction of fluid volume with near-stagnant flow [%]
     pub dead_zone_pct: f32,
+    /// Mean near-wall dimensionless distance `y+` across solid obstacle & wall cells
+    pub mean_y_plus: f32,
+    /// Peak wall shear stress `τ_w` [Pa] on solid obstacle & wall surfaces
+    pub max_wss_pa: f32,
+    /// Number of time-averaging samples accumulated in `mean_velocity` / `vel_rms`
+    pub avg_samples: u32,
     pub overall_verdict: SafetyVerdict,
     pub headline_ko: String,
     pub headline_en: String,
@@ -1489,6 +1680,38 @@ pub fn summarize_simulation(
         mean_species_ppm,
     );
 
+    let (yplus_field, _, _) = compute_scalar_field_full(
+        FieldKind::YPlus,
+        grid,
+        fields,
+        fluid.kinematic_viscosity,
+        fluid.density,
+    );
+    let (wss_field, _, _) = compute_scalar_field_full(
+        FieldKind::WallShearStress,
+        grid,
+        fields,
+        fluid.kinematic_viscosity,
+        fluid.density,
+    );
+    let mut sum_yp = 0.0f64;
+    let mut cnt_yp = 0usize;
+    let mut max_wss_pa = 0.0f32;
+    for (&yp, &wss) in yplus_field.iter().zip(wss_field.iter()) {
+        if yp > 0.0 {
+            sum_yp += yp as f64;
+            cnt_yp += 1;
+        }
+        if wss > max_wss_pa {
+            max_wss_pa = wss;
+        }
+    }
+    let mean_y_plus = if cnt_yp > 0 {
+        (sum_yp / cnt_yp as f64) as f32
+    } else {
+        0.0
+    };
+
     SimulationSummary {
         steps,
         sim_time_s: fields.sim_time_s,
@@ -1515,6 +1738,9 @@ pub fn summarize_simulation(
         air_changes_per_hour: ach,
         mean_air_age_s: mean_age,
         dead_zone_pct,
+        mean_y_plus,
+        max_wss_pa,
+        avg_samples: fields.avg_samples,
         overall_verdict,
         headline_ko,
         headline_en,
@@ -1707,6 +1933,136 @@ pub fn export_vtk(grid: &VoxelGrid, fields: &MacroFields) -> String {
         let _ = writeln!(s, "{vx:.5} {vy:.5} {vz:.5}");
     }
     s
+}
+
+fn encode_vti_zlib_base64(raw: &[u8]) -> String {
+    use base64::Engine as _;
+    use flate2::write::ZlibEncoder;
+    use flate2::Compression;
+    use std::io::Write as _;
+
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+    let _ = enc.write_all(raw);
+    let compressed = enc.finish().unwrap_or_default();
+
+    let header: [u32; 4] = [1, raw.len() as u32, 0, compressed.len() as u32];
+    let mut header_bytes = [0u8; 16];
+    for (i, &w) in header.iter().enumerate() {
+        header_bytes[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    let engine = base64::engine::general_purpose::STANDARD;
+    let mut out = String::with_capacity(32 + (compressed.len() * 4) / 3 + 8);
+    out.push_str(&engine.encode(header_bytes));
+    out.push_str(&engine.encode(&compressed));
+    out
+}
+
+/// Exports all 3D fluid & wall-resolution fields as ParaView-standard zlib-compressed binary
+/// VTK XML ImageData (`.vti`), ~5–10× smaller and faster to load than Legacy ASCII `.vtk`.
+pub fn export_vti_xml(
+    grid: &VoxelGrid,
+    fields: &MacroFields,
+    nu_phys: f32,
+    rho_phys: f32,
+) -> String {
+    let [nx, ny, nz] = grid.dims;
+    let total = nx * ny * nz;
+    let (vort, _, _) = compute_scalar_field_full(FieldKind::Vorticity, grid, fields, nu_phys, rho_phys);
+    let (wss, _, _) =
+        compute_scalar_field_full(FieldKind::WallShearStress, grid, fields, nu_phys, rho_phys);
+    let (yplus, _, _) = compute_scalar_field_full(FieldKind::YPlus, grid, fields, nu_phys, rho_phys);
+    let (nut_ratio, _, _) = compute_scalar_field_full(
+        FieldKind::TurbulentViscosity,
+        grid,
+        fields,
+        nu_phys,
+        rho_phys,
+    );
+
+    let pack_f32 = |slice: &[f32]| -> Vec<u8> {
+        let mut buf = Vec::with_capacity(slice.len() * 4);
+        for &v in slice {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        buf
+    };
+    let pack_vec3 = |slice: &[[f32; 3]]| -> Vec<u8> {
+        let mut buf = Vec::with_capacity(slice.len() * 12);
+        for &[x, y, z] in slice {
+            buf.extend_from_slice(&x.to_le_bytes());
+            buf.extend_from_slice(&y.to_le_bytes());
+            buf.extend_from_slice(&z.to_le_bytes());
+        }
+        buf
+    };
+
+    let mut xml = String::with_capacity(total * 16);
+    let _ = writeln!(xml, r#"<?xml version="1.0"?>"#);
+    let _ = writeln!(
+        xml,
+        r#"<VTKFile type="ImageData" version="0.1" byte_order="LittleEndian" header_type="UInt32" compressor="vtkZLibDataCompressor">"#
+    );
+    let _ = writeln!(
+        xml,
+        r#"  <ImageData WholeExtent="0 {} 0 {} 0 {}" Origin="{:.6} {:.6} {:.6}" Spacing="{:.6} {:.6} {:.6}">"#,
+        nx.saturating_sub(1),
+        ny.saturating_sub(1),
+        nz.saturating_sub(1),
+        grid.origin[0] + 0.5 * grid.dx,
+        grid.origin[1] + 0.5 * grid.dx,
+        grid.origin[2] + 0.5 * grid.dx,
+        grid.dx,
+        grid.dx,
+        grid.dx
+    );
+    let _ = writeln!(
+        xml,
+        r#"    <Piece Extent="0 {} 0 {} 0 {}">"#,
+        nx.saturating_sub(1),
+        ny.saturating_sub(1),
+        nz.saturating_sub(1)
+    );
+    let _ = writeln!(xml, r#"      <PointData Vectors="Velocity" Scalars="Pressure_Pa">"#);
+
+    let mut write_arr = |name: &str, typ: &str, comps: u32, raw: &[u8]| {
+        let b64 = encode_vti_zlib_base64(raw);
+        let _ = writeln!(
+            xml,
+            r#"        <DataArray type="{typ}" Name="{name}" NumberOfComponents="{comps}" format="binary">{b64}</DataArray>"#
+        );
+    };
+
+    write_arr("Velocity", "Float32", 3, &pack_vec3(&fields.velocity));
+    if fields.mean_velocity.len() == total {
+        write_arr("MeanVelocity", "Float32", 3, &pack_vec3(&fields.mean_velocity));
+    }
+    write_arr("Pressure_Pa", "Float32", 1, &pack_f32(&fields.pressure_pa));
+    if fields.mean_pressure_pa.len() == total {
+        write_arr(
+            "MeanPressure_Pa",
+            "Float32",
+            1,
+            &pack_f32(&fields.mean_pressure_pa),
+        );
+    }
+    if fields.vel_rms.len() == total {
+        write_arr("VelRMS_m_s", "Float32", 1, &pack_f32(&fields.vel_rms));
+    }
+    write_arr("Vorticity_1_s", "Float32", 1, &pack_f32(&vort));
+    write_arr("WSS_Pa", "Float32", 1, &pack_f32(&wss));
+    write_arr("YPlus", "Float32", 1, &pack_f32(&yplus));
+    write_arr("EddyViscosityRatio", "Float32", 1, &pack_f32(&nut_ratio));
+    write_arr("AirAge_s", "Float32", 1, &pack_f32(&fields.air_age_s));
+    write_arr("LiquidAlpha", "Float32", 1, &pack_f32(&fields.liquid_alpha));
+    write_arr("Species_ppm", "Float32", 1, &pack_f32(&fields.species_ppm));
+    write_arr("CellType", "UInt8", 1, &grid.cell_type);
+
+    let _ = writeln!(xml, "      </PointData>");
+    let _ = writeln!(xml, "      <CellData/>");
+    let _ = writeln!(xml, "    </Piece>");
+    let _ = writeln!(xml, "  </ImageData>");
+    let _ = writeln!(xml, "</VTKFile>");
+    xml
 }
 
 /// Exports a 2D slice plane (`axis`: 0=X, 1=Y, 2=Z; `index`: slice index) to CSV.

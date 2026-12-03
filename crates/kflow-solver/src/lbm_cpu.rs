@@ -63,6 +63,7 @@ pub struct LatticeScaling {
     pub tau0: f32,
     pub nu_lb: f32,
     pub cs_les: f32,
+    pub wale_les: bool,
     pub rho_phys: f32,
     pub nu_phys: f32,
     pub gravity_phys: [f32; 3],
@@ -117,9 +118,12 @@ impl LatticeScaling {
         let nu_lb = fluid.kinematic_viscosity * dt / (dx * dx);
         let tau0 = (0.5 + 3.0 * nu_lb).clamp(0.508, 1.45);
 
-        let cs_les = match project.domain.turbulence {
-            TurbulenceModel::SmagorinskyLes => project.domain.smagorinsky_cs.clamp(0.05, 0.25),
-            TurbulenceModel::Laminar => 0.0,
+        let (cs_les, wale_les) = match project.domain.turbulence {
+            TurbulenceModel::WaleLes => (0.0, true),
+            TurbulenceModel::SmagorinskyLes => {
+                (project.domain.smagorinsky_cs.clamp(0.05, 0.25), false)
+            }
+            TurbulenceModel::Laminar => (0.0, false),
         };
 
         Self {
@@ -129,6 +133,7 @@ impl LatticeScaling {
             tau0,
             nu_lb,
             cs_les,
+            wale_les,
             rho_phys: fluid.density,
             nu_phys: fluid.kinematic_viscosity,
             gravity_phys: project.domain.gravity,
@@ -166,10 +171,75 @@ pub struct MacroFields {
     pub liquid_alpha: Vec<f32>,
     /// Passive scalar species concentration [ppm] (e.g. CO₂ / smoke)
     pub species_ppm: Vec<f32>,
+    /// Running time-averaged physical velocity `ū` [m/s]
+    pub mean_velocity: Vec<[f32; 3]>,
+    /// Running time-averaged static gauge pressure `p̄` [Pa]
+    pub mean_pressure_pa: Vec<f32>,
+    /// Running RMS velocity fluctuation `u'_rms = sqrt(⟨|u - ū|²⟩ / 3)` [m/s]
+    pub vel_rms: Vec<f32>,
+    /// Internal Welford sum-of-squares accumulator for numerically stable `vel_rms`
+    pub vel_m2: Vec<f32>,
+    /// Number of samples accumulated into `mean_velocity` / `vel_rms`
+    pub avg_samples: u32,
     /// Integrated aerodynamic force `[Fx, Fy, Fz]` [N] on interior solid obstacles
     pub aero_force_n: [f32; 3],
     /// Accumulated physical simulation time [s]
     pub sim_time_s: f32,
+}
+
+impl MacroFields {
+    /// Accumulates current velocity & pressure into online Welford time-averaging statistics.
+    pub fn update_time_averages(&mut self, grid: &VoxelGrid) {
+        let total = self.velocity.len();
+        if self.mean_velocity.len() != total {
+            self.mean_velocity = self.velocity.clone();
+            self.mean_pressure_pa = self.pressure_pa.clone();
+            self.vel_rms = vec![0.0; total];
+            self.vel_m2 = vec![0.0; total];
+            self.avg_samples = 1;
+            return;
+        }
+        self.avg_samples = self.avg_samples.saturating_add(1);
+        let n = self.avg_samples as f32;
+        let inv_n = 1.0 / n;
+        let inv_3n = 1.0 / (3.0 * n);
+        for i in 0..total {
+            if grid.cell_type[i] == CELL_SOLID {
+                self.mean_velocity[i] = [0.0; 3];
+                self.mean_pressure_pa[i] = 0.0;
+                self.vel_rms[i] = 0.0;
+                self.vel_m2[i] = 0.0;
+                continue;
+            }
+            let v = self.velocity[i];
+            let m = self.mean_velocity[i];
+            let d0 = [v[0] - m[0], v[1] - m[1], v[2] - m[2]];
+            let m_new = [
+                m[0] + d0[0] * inv_n,
+                m[1] + d0[1] * inv_n,
+                m[2] + d0[2] * inv_n,
+            ];
+            let d1 = [v[0] - m_new[0], v[1] - m_new[1], v[2] - m_new[2]];
+            self.mean_velocity[i] = m_new;
+            self.vel_m2[i] += d0[0] * d1[0] + d0[1] * d1[1] + d0[2] * d1[2];
+            self.vel_rms[i] = if self.avg_samples > 1 {
+                (self.vel_m2[i].max(0.0) * inv_3n).sqrt()
+            } else {
+                0.0
+            };
+            self.mean_pressure_pa[i] += (self.pressure_pa[i] - self.mean_pressure_pa[i]) * inv_n;
+        }
+    }
+
+    /// Resets running time-averaging & RMS turbulence statistics (e.g. after initial transient washout).
+    pub fn reset_time_averages(&mut self) {
+        let total = self.velocity.len();
+        self.mean_velocity = self.velocity.clone();
+        self.mean_pressure_pa = self.pressure_pa.clone();
+        self.vel_rms = vec![0.0; total];
+        self.vel_m2 = vec![0.0; total];
+        self.avg_samples = 0;
+    }
 }
 
 pub struct CpuSolver {
@@ -222,6 +292,7 @@ impl CpuSolver {
 
         let liquid_alpha = grid.initial_alpha.clone();
         let species_ppm = vec![scaling.species_ambient_ppm; total];
+        let mean_velocity = velocity.clone();
 
         Self {
             f_next: f_curr.clone(),
@@ -237,6 +308,11 @@ impl CpuSolver {
                 air_age_s: vec![0.0; total],
                 liquid_alpha,
                 species_ppm,
+                mean_velocity,
+                mean_pressure_pa: vec![0.0; total],
+                vel_rms: vec![0.0; total],
+                vel_m2: vec![0.0; total],
+                avg_samples: 0,
                 aero_force_n: [0.0; 3],
                 sim_time_s: 0.0,
             },
@@ -369,11 +445,42 @@ impl CpuSolver {
                     } else {
                         let nb = (sz as usize * ny + sy as usize) * nx + sx as usize;
                         if grid.cell_type[nb] == CELL_SOLID {
-                            let bounced = f_curr[idx][OPP[k]];
+                            let opp = OPP[k];
+                            let f_out_wall = f_curr[idx][opp];
+                            let phi_f = grid.solid_sdf_dx[idx].max(0.02);
+                            let phi_s = grid.solid_sdf_dx[nb].min(-0.02);
+                            let q = (phi_f / (phi_f - phi_s)).clamp(0.10, 0.95);
+                            let bounced = if (q - 0.5).abs() < 0.02 {
+                                f_out_wall
+                            } else if q < 0.5 {
+                                let fx2 = ix as i32 + CX[k];
+                                let fy2 = iy as i32 + CY[k];
+                                let fz2 = iz as i32 + CZ[k];
+                                if fx2 >= 0
+                                    && fx2 < nx as i32
+                                    && fy2 >= 0
+                                    && fy2 < ny as i32
+                                    && fz2 >= 0
+                                    && fz2 < nz as i32
+                                {
+                                    let nb2 =
+                                        (fz2 as usize * ny + fy2 as usize) * nx + fx2 as usize;
+                                    if grid.cell_type[nb2] != CELL_SOLID {
+                                        (2.0 * q * f_out_wall + (1.0 - 2.0 * q) * f_curr[nb2][opp])
+                                            .max(0.0)
+                                    } else {
+                                        f_out_wall
+                                    }
+                                } else {
+                                    f_out_wall
+                                }
+                            } else {
+                                let inv_2q = 0.5 / q;
+                                (inv_2q * f_out_wall + (1.0 - inv_2q) * f_curr[idx][k]).max(0.0)
+                            };
                             f_in[k] = bounced;
                             if grid.part_index[nb] != u16::MAX {
-                                let opp = OPP[k];
-                                let impulse = (2.0 * bounced * force_link_scale) as f64;
+                                let impulse = ((f_out_wall + bounced) * force_link_scale) as f64;
                                 f_aero[0] += impulse * (CX[opp] as f64);
                                 f_aero[1] += impulse * (CY[opp] as f64);
                                 f_aero[2] += impulse * (CZ[opp] as f64);
@@ -629,14 +736,16 @@ impl CpuSolver {
                     p_yz += cy * cz * f_neq;
                 }
 
-                // 5. Analytical Smagorinsky SGS LES relaxation time
-                let pi_norm = (p_xx * p_xx
-                    + p_yy * p_yy
-                    + p_zz * p_zz
-                    + 2.0 * (p_xy * p_xy + p_xz * p_xz + p_yz * p_yz))
-                .sqrt();
-
-                let tau_eff = if sc.cs_les > 0.0 {
+                // 5. Subgrid LES relaxation time: WALE (Nicoud & Ducros 1999) or Smagorinsky SGS
+                let tau_eff = if sc.wale_les {
+                    let nu_t_lb = compute_wale_nut_lb(old_vel, grid, ix, iy, iz, inv_vs);
+                    sc.tau0 + 3.0 * nu_t_lb
+                } else if sc.cs_les > 0.0 {
+                    let pi_norm = (p_xx * p_xx
+                        + p_yy * p_yy
+                        + p_zz * p_zz
+                        + 2.0 * (p_xy * p_xy + p_xz * p_xz + p_yz * p_yz))
+                    .sqrt();
                     let c2 = sc.cs_les * sc.cs_les;
                     0.5 * (sc.tau0
                         + (sc.tau0 * sc.tau0
@@ -1046,4 +1155,86 @@ pub fn step_species_field(
 
         std::mem::swap(&mut fields.species_ppm, &mut next);
     }
+}
+
+/// Computes WALE (Wall-Adapting Local Eddy-Viscosity, Nicoud & Ducros 1999) turbulent kinematic
+/// viscosity in lattice units (`Δ = 1`, `C_w = 0.325`), naturally decaying as `O(y³)` at walls.
+#[inline]
+fn compute_wale_nut_lb(
+    vel: &[[f32; 3]],
+    grid: &VoxelGrid,
+    ix: usize,
+    iy: usize,
+    iz: usize,
+    inv_vs: f32,
+) -> f32 {
+    let [nx, ny, nz] = grid.dims;
+    let sample_u = |x: usize, y: usize, z: usize| -> [f32; 3] {
+        let i = grid.idx(x, y, z);
+        if grid.cell_type[i] == CELL_SOLID {
+            [0.0; 3]
+        } else {
+            let v = vel[i];
+            [v[0] * inv_vs, v[1] * inv_vs, v[2] * inv_vs]
+        }
+    };
+
+    let xm = ix.saturating_sub(1);
+    let xp = (ix + 1).min(nx - 1);
+    let ym = iy.saturating_sub(1);
+    let yp = (iy + 1).min(ny - 1);
+    let zm = iz.saturating_sub(1);
+    let zp = (iz + 1).min(nz - 1);
+
+    let inv_dx = if xp > xm { 1.0 / (xp - xm) as f32 } else { 0.0 };
+    let inv_dy = if yp > ym { 1.0 / (yp - ym) as f32 } else { 0.0 };
+    let inv_dz = if zp > zm { 1.0 / (zp - zm) as f32 } else { 0.0 };
+
+    let uxp = sample_u(xp, iy, iz);
+    let uxm = sample_u(xm, iy, iz);
+    let uyp = sample_u(ix, yp, iz);
+    let uym = sample_u(ix, ym, iz);
+    let uzp = sample_u(ix, iy, zp);
+    let uzm = sample_u(ix, iy, zm);
+
+    let g00 = (uxp[0] - uxm[0]) * inv_dx;
+    let g10 = (uxp[1] - uxm[1]) * inv_dx;
+    let g20 = (uxp[2] - uxm[2]) * inv_dx;
+
+    let g01 = (uyp[0] - uym[0]) * inv_dy;
+    let g11 = (uyp[1] - uym[1]) * inv_dy;
+    let g21 = (uyp[2] - uym[2]) * inv_dy;
+
+    let g02 = (uzp[0] - uzm[0]) * inv_dz;
+    let g12 = (uzp[1] - uzm[1]) * inv_dz;
+    let g22 = (uzp[2] - uzm[2]) * inv_dz;
+
+    let s2 = g00 * g00
+        + g11 * g11
+        + g22 * g22
+        + 0.5 * ((g01 + g10).powi(2) + (g02 + g20).powi(2) + (g12 + g21).powi(2));
+
+    let g2_00 = g00 * g00 + g01 * g10 + g02 * g20;
+    let g2_11 = g10 * g01 + g11 * g11 + g12 * g21;
+    let g2_22 = g20 * g02 + g21 * g12 + g22 * g22;
+    let tr3 = (g2_00 + g2_11 + g2_22) * (1.0 / 3.0);
+
+    let sd00 = g2_00 - tr3;
+    let sd11 = g2_11 - tr3;
+    let sd22 = g2_22 - tr3;
+    let sd01 = 0.5 * ((g00 * g01 + g01 * g11 + g02 * g21) + (g10 * g00 + g11 * g10 + g12 * g20));
+    let sd02 = 0.5 * ((g00 * g02 + g01 * g12 + g02 * g22) + (g20 * g00 + g21 * g10 + g22 * g20));
+    let sd12 = 0.5 * ((g10 * g02 + g11 * g12 + g12 * g22) + (g20 * g01 + g21 * g11 + g22 * g21));
+
+    let sd2 =
+        sd00 * sd00 + sd11 * sd11 + sd22 * sd22 + 2.0 * (sd01 * sd01 + sd02 * sd02 + sd12 * sd12);
+    if sd2 <= 1e-24 {
+        return 0.0;
+    }
+    let denom = s2.powf(2.5) + sd2.powf(1.25);
+    if denom <= 1e-18 {
+        return 0.0;
+    }
+    const CW2: f32 = 0.325 * 0.325;
+    (CW2 * sd2.powf(1.5) / denom).clamp(0.0, 0.25)
 }

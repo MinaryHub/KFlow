@@ -36,6 +36,10 @@ pub struct VoxelGrid {
     pub initial_alpha: Vec<f32>,
     /// Volumetric species / CO₂ source `[ppm / s]` inside `SpeciesSource` zones.
     pub species_source_ppm_s: Vec<f32>,
+    /// Sub-voxel signed distance to nearest solid obstacle wall in units of `dx`
+    /// (`> 0` in fluid, `< 0` inside solid). Enables Bouzidi (2001) curved-wall bounce-back
+    /// and accurate near-wall `y+` / wall shear stress (`WSS`).
+    pub solid_sdf_dx: Vec<f32>,
 }
 
 impl VoxelGrid {
@@ -71,6 +75,7 @@ impl VoxelGrid {
             fan_swirl_vel: vec![[0.0; 3]; total],
             initial_alpha: vec![0.0; total],
             species_source_ppm_s: vec![0.0; total],
+            solid_sdf_dx: vec![2.0; total],
         };
 
         // 1. Apply outer domain boundary conditions on the 6 faces.
@@ -181,10 +186,268 @@ impl VoxelGrid {
                     }
                 }
             }
+
+            if matches!(part.role, PartRole::SolidObstacle { .. }) {
+                accumulate_solid_sdf(&mut grid, &part.shape);
+            }
+        }
+
+        // 3. Enforce exact sign consistency for solid_sdf_dx (halfway ±0.5 on outer domain walls)
+        for i in 0..total {
+            if grid.cell_type[i] == CELL_SOLID {
+                if grid.part_index[i] == u16::MAX {
+                    grid.solid_sdf_dx[i] = -0.5;
+                } else {
+                    grid.solid_sdf_dx[i] = grid.solid_sdf_dx[i].min(-0.02);
+                }
+            } else {
+                grid.solid_sdf_dx[i] = grid.solid_sdf_dx[i].clamp(0.02, 2.0);
+            }
+        }
+        // Set halfway +0.5 distance on fluid cells bordering flat outer domain walls
+        for iz in 0..nz {
+            for iy in 0..ny {
+                for ix in 0..nx {
+                    let i = grid.idx(ix, iy, iz);
+                    if grid.cell_type[i] == CELL_SOLID {
+                        continue;
+                    }
+                    let borders_outer_wall = (ix > 0
+                        && grid.cell_type[grid.idx(ix - 1, iy, iz)] == CELL_SOLID
+                        && grid.part_index[grid.idx(ix - 1, iy, iz)] == u16::MAX)
+                        || (ix + 1 < nx
+                            && grid.cell_type[grid.idx(ix + 1, iy, iz)] == CELL_SOLID
+                            && grid.part_index[grid.idx(ix + 1, iy, iz)] == u16::MAX)
+                        || (iy > 0
+                            && grid.cell_type[grid.idx(ix, iy - 1, iz)] == CELL_SOLID
+                            && grid.part_index[grid.idx(ix, iy - 1, iz)] == u16::MAX)
+                        || (iy + 1 < ny
+                            && grid.cell_type[grid.idx(ix, iy + 1, iz)] == CELL_SOLID
+                            && grid.part_index[grid.idx(ix, iy + 1, iz)] == u16::MAX)
+                        || (iz > 0
+                            && grid.cell_type[grid.idx(ix, iy, iz - 1)] == CELL_SOLID
+                            && grid.part_index[grid.idx(ix, iy, iz - 1)] == u16::MAX)
+                        || (iz + 1 < nz
+                            && grid.cell_type[grid.idx(ix, iy, iz + 1)] == CELL_SOLID
+                            && grid.part_index[grid.idx(ix, iy, iz + 1)] == u16::MAX);
+                    if borders_outer_wall {
+                        grid.solid_sdf_dx[i] = grid.solid_sdf_dx[i].min(0.5);
+                    }
+                }
+            }
         }
 
         grid
     }
+}
+
+/// Evaluates analytical sub-voxel signed distance (in units of `dx`) around a solid obstacle
+/// so curved boundaries (`Sphere`, `Cylinder`, slanted `TriMesh`) get Bouzidi (2001) interpolation.
+fn accumulate_solid_sdf(grid: &mut VoxelGrid, shape: &PartShape) {
+    let [nx, ny, nz] = grid.dims;
+    let dx = grid.dx;
+    let (lo, hi) = shape.bounds();
+    let pad = 2.0 * dx;
+    let x0 = (((lo[0] - pad - grid.origin[0]) / dx).floor() as isize).clamp(0, nx as isize - 1)
+        as usize;
+    let x1 = (((hi[0] + pad - grid.origin[0]) / dx).ceil() as isize).clamp(0, nx as isize) as usize;
+    let y0 = (((lo[1] - pad - grid.origin[1]) / dx).floor() as isize).clamp(0, ny as isize - 1)
+        as usize;
+    let y1 = (((hi[1] + pad - grid.origin[1]) / dx).ceil() as isize).clamp(0, ny as isize) as usize;
+    let z0 = (((lo[2] - pad - grid.origin[2]) / dx).floor() as isize).clamp(0, nz as isize - 1)
+        as usize;
+    let z1 = (((hi[2] + pad - grid.origin[2]) / dx).ceil() as isize).clamp(0, nz as isize) as usize;
+
+    match shape {
+        PartShape::Sphere { center, radius } => {
+            let c = Vec3::from_array(*center);
+            let r = *radius;
+            for iz in z0..z1 {
+                for iy in y0..y1 {
+                    for ix in x0..x1 {
+                        let p = Vec3::from_array(grid.cell_center(ix, iy, iz));
+                        let sd_dx = ((p - c).length() - r) / dx;
+                        let idx = grid.idx(ix, iy, iz);
+                        grid.solid_sdf_dx[idx] = grid.solid_sdf_dx[idx].min(sd_dx);
+                    }
+                }
+            }
+        }
+        PartShape::Cylinder {
+            center_a,
+            center_b,
+            radius,
+        } => {
+            let a = Vec3::from_array(*center_a);
+            let b = Vec3::from_array(*center_b);
+            let ab = b - a;
+            let len = ab.length().max(1e-6);
+            let ax = ab / len;
+            let mid = 0.5 * (a + b);
+            let half_h = 0.5 * len;
+            let r = *radius;
+            for iz in z0..z1 {
+                for iy in y0..y1 {
+                    for ix in x0..x1 {
+                        let p = Vec3::from_array(grid.cell_center(ix, iy, iz)) - mid;
+                        let h_proj = p.dot(ax).abs() - half_h;
+                        let r_proj = (p - ax * p.dot(ax)).length() - r;
+                        let out_d = h_proj.max(0.0).hypot(r_proj.max(0.0));
+                        let in_d = h_proj.max(r_proj).min(0.0);
+                        let sd_dx = (out_d + in_d) / dx;
+                        let idx = grid.idx(ix, iy, iz);
+                        grid.solid_sdf_dx[idx] = grid.solid_sdf_dx[idx].min(sd_dx);
+                    }
+                }
+            }
+        }
+        PartShape::Box { min, max } => {
+            let c = Vec3::new(
+                0.5 * (min[0] + max[0]),
+                0.5 * (min[1] + max[1]),
+                0.5 * (min[2] + max[2]),
+            );
+            let he = Vec3::new(
+                0.5 * (max[0] - min[0]),
+                0.5 * (max[1] - min[1]),
+                0.5 * (max[2] - min[2]),
+            );
+            for iz in z0..z1 {
+                for iy in y0..y1 {
+                    for ix in x0..x1 {
+                        let q = (Vec3::from_array(grid.cell_center(ix, iy, iz)) - c).abs() - he;
+                        let out_d = q.max(Vec3::ZERO).length();
+                        let in_d = q.x.max(q.y.max(q.z)).min(0.0);
+                        let sd_dx = (out_d + in_d) / dx;
+                        let idx = grid.idx(ix, iy, iz);
+                        grid.solid_sdf_dx[idx] = grid.solid_sdf_dx[idx].min(sd_dx);
+                    }
+                }
+            }
+        }
+        PartShape::TriMesh {
+            vertices, indices, ..
+        } => {
+            // Evaluate exact unsigned distance to nearby triangles on surface-adjacent band cells
+            let tris: Vec<[Vec3; 3]> = indices
+                .iter()
+                .filter_map(|t| {
+                    let a = vertices.get(t[0] as usize)?;
+                    let b = vertices.get(t[1] as usize)?;
+                    let c = vertices.get(t[2] as usize)?;
+                    Some([Vec3::from_array(*a), Vec3::from_array(*b), Vec3::from_array(*c)])
+                })
+                .collect();
+            if tris.is_empty() || tris.len() > 20_000 {
+                // For very dense meshes, keep halfway ±0.5 SDF to maintain instant voxelization speed
+                for iz in z0..z1 {
+                    for iy in y0..y1 {
+                        for ix in x0..x1 {
+                            let idx = grid.idx(ix, iy, iz);
+                            if grid.cell_type[idx] == CELL_SOLID {
+                                grid.solid_sdf_dx[idx] = grid.solid_sdf_dx[idx].min(-0.5);
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+            for iz in z0..z1 {
+                for iy in y0..y1 {
+                    for ix in x0..x1 {
+                        let idx = grid.idx(ix, iy, iz);
+                        let is_solid = grid.cell_type[idx] == CELL_SOLID;
+                        // Only compute triangle distance on boundary-adjacent band (solid or touching solid)
+                        let mut near_interface = false;
+                        for (ox, oy, oz) in [
+                            (-1isize, 0, 0),
+                            (1, 0, 0),
+                            (0, -1, 0),
+                            (0, 1, 0),
+                            (0, 0, -1),
+                            (0, 0, 1),
+                        ] {
+                            let nx_i = ix as isize + ox;
+                            let ny_i = iy as isize + oy;
+                            let nz_i = iz as isize + oz;
+                            if nx_i >= 0
+                                && nx_i < nx as isize
+                                && ny_i >= 0
+                                && ny_i < ny as isize
+                                && nz_i >= 0
+                                && nz_i < nz as isize
+                            {
+                                let nb = grid.idx(nx_i as usize, ny_i as usize, nz_i as usize);
+                                if (grid.cell_type[nb] == CELL_SOLID) != is_solid {
+                                    near_interface = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if !near_interface {
+                            if is_solid {
+                                grid.solid_sdf_dx[idx] = grid.solid_sdf_dx[idx].min(-0.5);
+                            }
+                            continue;
+                        }
+                        let p = Vec3::from_array(grid.cell_center(ix, iy, iz));
+                        let mut best_d2 = (2.0 * dx) * (2.0 * dx);
+                        for tri in &tris {
+                            let d2 = point_tri_dist_sq(p, tri[0], tri[1], tri[2]);
+                            if d2 < best_d2 {
+                                best_d2 = d2;
+                            }
+                        }
+                        let dist_dx = best_d2.sqrt() / dx;
+                        let signed_dx = if is_solid { -dist_dx } else { dist_dx };
+                        grid.solid_sdf_dx[idx] = grid.solid_sdf_dx[idx].min(signed_dx);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn point_tri_dist_sq(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> f32 {
+    let ab = b - a;
+    let ac = c - a;
+    let ap = p - a;
+    let d1 = ab.dot(ap);
+    let d2 = ac.dot(ap);
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return ap.length_squared();
+    }
+    let bp = p - b;
+    let d3 = ab.dot(bp);
+    let d4 = ac.dot(bp);
+    if d3 >= 0.0 && d4 <= d3 {
+        return bp.length_squared();
+    }
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3).max(1e-12);
+        return (p - (a + ab * v)).length_squared();
+    }
+    let cp = p - c;
+    let d5 = ab.dot(cp);
+    let d6 = ac.dot(cp);
+    if d6 >= 0.0 && d5 <= d6 {
+        return cp.length_squared();
+    }
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6).max(1e-12);
+        return (p - (a + ac * w)).length_squared();
+    }
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6)).max(1e-12);
+        return (p - (b + (c - b) * w)).length_squared();
+    }
+    let denom = 1.0 / (va + vb + vc).max(1e-12);
+    let v = vb * denom;
+    let w = vc * denom;
+    (p - (a + ab * v + ac * w)).length_squared()
 }
 
 fn apply_domain_boundaries(grid: &mut VoxelGrid, domain: &DomainConfig) {

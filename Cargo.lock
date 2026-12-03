@@ -1406,7 +1406,9 @@ dependencies = [
 name = "kflow-solver"
 version = "0.7.0"
 dependencies = [
+ "base64 0.22.1",
  "bytemuck",
+ "flate2",
  "glam",
  "kflow-model",
  "pollster",

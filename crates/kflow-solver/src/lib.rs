@@ -1,5 +1,6 @@
 //! `kflow-solver`: Pure 3D Fluid Dynamics (CFD) Solver (CPU Rayon + GPU wgpu Compute).
 
+pub mod benchmarks;
 pub mod checkpoint;
 pub mod lbm_cpu;
 pub mod lbm_gpu;
@@ -12,6 +13,11 @@ use std::sync::Arc;
 use kflow_model::{Project, SolverBackendPref};
 use serde::{Deserialize, Serialize};
 
+pub use benchmarks::{
+    benchmark_backward_facing_step, benchmark_cylinder_bouzidi, benchmark_lid_driven_cavity,
+    benchmark_poiseuille_channel, export_vv_markdown_report, run_vv_benchmark_suite,
+    BenchmarkResult,
+};
 pub use checkpoint::{
     load_checkpoint_bytes, load_checkpoint_file, save_checkpoint_bytes, save_checkpoint_file,
     LoadedCheckpoint, ProbeHistoryPoint,
@@ -19,9 +25,10 @@ pub use checkpoint::{
 pub use lbm_cpu::{CpuSolver, LatticeScaling, MacroFields};
 pub use lbm_gpu::GpuSolver;
 pub use post::{
-    compute_scalar_field, export_colored_mesh_obj, export_markdown_report, export_slice_csv,
-    export_vtk, extract_isosurface_mesh, probe_at_point, streamlines_to_tube_mesh,
-    summarize_simulation, trace_streamlines, ColormapKind, ColoredMesh, FieldKind,
+    compute_scalar_field, compute_scalar_field_full, export_colored_mesh_obj,
+    export_line_rake_csv, export_markdown_report, export_slice_csv, export_vti_xml, export_vtk,
+    extract_isosurface_mesh, probe_at_point, sample_line_rake, streamlines_to_tube_mesh,
+    summarize_simulation, trace_streamlines, ColormapKind, ColoredMesh, FieldKind, LineRakePoint,
     PartFlowSummary, PointProbe, ProbeReading, SafetyVerdict, SimulationSummary, StreamlinePoint,
 };
 pub use sweep::{
@@ -191,10 +198,26 @@ impl SimulationEngine {
             .all(|pt| pt.velocity_residual <= v_tol)
     }
 
+    /// Resets running time-averaging (`ū`, `p̄`) and RMS turbulence (`u'_rms`) statistics.
+    pub fn reset_time_averages(&mut self) {
+        match &mut self.backend {
+            ActiveBackend::Gpu(g) => g.fields.reset_time_averages(),
+            ActiveBackend::Cpu(c) => c.fields.reset_time_averages(),
+        }
+    }
+
     pub fn step_n(&mut self, n_steps: usize) -> ResidualPoint {
         let vel_res = match &mut self.backend {
-            ActiveBackend::Gpu(g) => g.step_n(n_steps),
-            ActiveBackend::Cpu(c) => c.step_n(n_steps),
+            ActiveBackend::Gpu(g) => {
+                let r = g.step_n(n_steps);
+                g.fields.update_time_averages(&g.grid);
+                r
+            }
+            ActiveBackend::Cpu(c) => {
+                let r = c.step_n(n_steps);
+                c.fields.update_time_averages(&c.grid);
+                r
+            }
         };
 
         let fields = self.fields();

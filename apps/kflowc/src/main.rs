@@ -7,9 +7,10 @@ use kflow_kreate::read_kreate_or_cad_file;
 use kflow_model::{list_presets, preset_by_id, GridPreset, Language, Project, SolverBackendPref};
 use kflow_render::{render_headless_png, OrbitCamera, ViewportSettings};
 use kflow_solver::{
-    export_grid_study_csv, export_markdown_report, export_slice_csv, export_sweep_csv, export_vtk,
-    load_checkpoint_file, run_grid_independence_study, run_parametric_sweep, save_checkpoint_file,
-    FieldKind, SimulationEngine, SweepParam,
+    export_grid_study_csv, export_markdown_report, export_slice_csv, export_sweep_csv,
+    export_vti_xml, export_vtk, export_vv_markdown_report, load_checkpoint_file,
+    run_grid_independence_study, run_parametric_sweep, run_vv_benchmark_suite,
+    save_checkpoint_file, FieldKind, SimulationEngine, SweepParam,
 };
 use kflow_updater::{
     check_for_update, cleanup_previous_update, download_and_install_update, InstallOutcome,
@@ -22,11 +23,11 @@ fn print_help() {
          \n\
          USAGE:\n\
            kflowc presets\n\
-           kflowc validate\n\
+           kflowc validate [--report <OUT.md>]\n\
            kflowc update [--check] [--force]\n\
            kflowc run [--preset <ID> | --file <PATH>] [--steps <N>] [--grid fast|standard|fine|ultra]\n\
-                      [--cpu] [--field velocity|pressure|vorticity|air_age|liquid_alpha|species_ppm]\n\
-                      [--vectors] [--no-contours] [--save <OUT.kflow>] [--vtk <OUT.vtk>] [--csv <OUT.csv>] [--report <OUT.md>] [--png <OUT.png>]\n\
+                      [--cpu] [--field velocity|mean_velocity|pressure|vorticity|q_criterion|vel_rms|wss|y_plus|nut|air_age|liquid_alpha|species_ppm]\n\
+                      [--vectors] [--no-contours] [--save <OUT.kflow>] [--vti <OUT.vti>] [--vtk <OUT.vtk>] [--csv <OUT.csv>] [--report <OUT.md>] [--png <OUT.png>]\n\
            kflowc sweep [--preset <ID> | --file <PATH>] --param <inlet_velocity|fan_pressure|porous_resistance|altitude_m>\n\
                         --values <v1,v2,...> [--steps <N>] [--full-grid] [--csv <OUT.csv>]\n\
            kflowc grid-study [--preset <ID> | --file <PATH>] [--steps <N>] [--csv <OUT.csv>]\n",
@@ -53,7 +54,7 @@ fn main() {
             }
         }
         "validate" => {
-            if let Err(e) = run_validation_suite() {
+            if let Err(e) = run_validation_suite(&args[1..]) {
                 eprintln!("VALIDATION FAILED: {e}");
                 std::process::exit(1);
             }
@@ -97,6 +98,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     let mut grid_override: Option<GridPreset> = None;
     let mut force_cpu = false;
     let mut out_save: Option<String> = None;
+    let mut out_vti: Option<String> = None;
     let mut out_vtk: Option<String> = None;
     let mut out_csv: Option<String> = None;
     let mut out_report: Option<String> = None;
@@ -131,6 +133,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
             "--no-contours" => show_contours = false,
             "--save" => out_save = Some(it.next().ok_or("--save needs PATH")?.clone()),
             "--field" => field_str = it.next().ok_or("--field needs name")?.clone(),
+            "--vti" => out_vti = Some(it.next().ok_or("--vti needs PATH")?.clone()),
             "--vtk" => out_vtk = Some(it.next().ok_or("--vtk needs PATH")?.clone()),
             "--csv" => out_csv = Some(it.next().ok_or("--csv needs PATH")?.clone()),
             "--report" => out_report = Some(it.next().ok_or("--report needs PATH")?.clone()),
@@ -181,11 +184,12 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         println!("[KFlow] Restored checkpoint at step {step0}");
     }
     println!(
-        "[KFlow] Project: {} | Grid: {:?} ({:.2} mm) | Backend: {}",
+        "[KFlow] Project: {} | Grid: {:?} ({:.2} mm) | Backend: {} | Turb: {:?}",
         project.name,
         engine.grid().dims,
         engine.grid().dx * 1000.0,
-        engine.backend_label()
+        engine.backend_label(),
+        project.domain.turbulence
     );
 
     let chunk = 40usize;
@@ -203,12 +207,14 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
 
     let sum = engine.summary(&project);
     println!(
-        "[Result] Verdict: {} | |u|_max: {:.2} m/s | dP: {:.2} Pa | Cd: {:.3} | Re: {:.0} | Fan: {:.1} CFM | CO2: {:.0}/{:.0} ppm | VOF: {:.2} L",
+        "[Result] Verdict: {} | |u|_max: {:.2} m/s | dP: {:.2} Pa | Cd: {:.3} | Re: {:.0} | y+: {:.1} | WSS_max: {:.3} Pa | Fan: {:.1} CFM | CO2: {:.0}/{:.0} ppm | VOF: {:.2} L",
         sum.overall_verdict.label(false),
         sum.max_velocity_m_s,
         sum.pressure_drop_pa,
         sum.drag_coeff_cd,
         sum.reynolds_number,
+        sum.mean_y_plus,
+        sum.max_wss_pa,
         sum.fan_flow_cfm,
         sum.mean_species_ppm,
         sum.peak_species_ppm,
@@ -218,6 +224,20 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     if let Some(sp) = out_save {
         save_checkpoint_file(Path::new(&sp), &project, &engine)?;
         println!("  wrote Checkpoint -> {sp}");
+    }
+    if let Some(vp) = out_vti {
+        let fluid = project.domain.fluid();
+        std::fs::write(
+            &vp,
+            export_vti_xml(
+                engine.grid(),
+                engine.fields(),
+                fluid.kinematic_viscosity,
+                fluid.density,
+            ),
+        )
+        .map_err(|e| e.to_string())?;
+        println!("  wrote ParaView VTI -> {vp}");
     }
     if let Some(vp) = out_vtk {
         std::fs::write(&vp, export_vtk(engine.grid(), engine.fields()))
@@ -241,8 +261,14 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         vs.show_contours = show_contours;
         vs.field = match field_str.as_str() {
             "velocity" => FieldKind::VelocityMag,
+            "mean_velocity" => FieldKind::MeanVelocityMag,
             "pressure" => FieldKind::Pressure,
             "vorticity" => FieldKind::Vorticity,
+            "q_criterion" => FieldKind::QCriterion,
+            "vel_rms" => FieldKind::TurbulenceRms,
+            "wss" => FieldKind::WallShearStress,
+            "y_plus" => FieldKind::YPlus,
+            "nut" => FieldKind::TurbulentViscosity,
             "air_age" => FieldKind::AirAge,
             "liquid_alpha" => FieldKind::LiquidFraction,
             "species_ppm" => FieldKind::SpeciesConc,
@@ -260,10 +286,15 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
             vs.colormap = kflow_solver::ColormapKind::Turbo;
             vs.show_streamlines = false;
             vs.show_particles = false;
-        } else if vs.field == FieldKind::SpeciesConc {
+        } else if matches!(
+            vs.field,
+            FieldKind::SpeciesConc | FieldKind::TurbulenceRms | FieldKind::YPlus
+        ) {
             vs.colormap = kflow_solver::ColormapKind::Viridis;
         } else if vs.field == FieldKind::Pressure {
             vs.colormap = kflow_solver::ColormapKind::Coolwarm;
+        } else if vs.field == FieldKind::WallShearStress {
+            vs.colormap = kflow_solver::ColormapKind::Inferno;
         }
         let mut cam = OrbitCamera::default();
         cam.fit_bounds(project.domain.min, project.domain.max);
@@ -283,7 +314,16 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn run_validation_suite() -> Result<(), String> {
+fn run_validation_suite(args: &[String]) -> Result<(), String> {
+    let mut out_report: Option<String> = None;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--report" => out_report = Some(it.next().ok_or("--report needs PATH")?.clone()),
+            other => return Err(format!("unknown validate option `{other}`")),
+        }
+    }
+
     println!("Running KFlow Pure 3D Fluid Dynamics (CFD) Validation Suite...");
     for id in [
         "wind_tunnel",
@@ -302,18 +342,49 @@ fn run_validation_suite() -> Result<(), String> {
             return Err(format!("preset `{id}` produced non-finite fields"));
         }
         println!(
-            "  [PASS] {:<18} | backend={} | |u|_max={:.2} m/s | dP={:.2} Pa | Cd={:.3} | Fan={:.1} CFM | CO2={:.0} ppm | VOF={:.2} L",
+            "  [PASS] {:<18} | backend={} | |u|_max={:.2} m/s | dP={:.2} Pa | Cd={:.3} | y+={:.1} | Fan={:.1} CFM | CO2={:.0} ppm | VOF={:.2} L",
             id,
             sim.backend_label(),
             sum.max_velocity_m_s,
             sum.pressure_drop_pa,
             sum.drag_coeff_cd,
+            sum.mean_y_plus,
             sum.fan_flow_cfm,
             sum.peak_species_ppm,
             sum.liquid_volume_liters,
         );
     }
-    println!("All fluid CFD validation checks passed.");
+
+    println!("\nRunning Commercial V&V Analytical & Literature Benchmarks...");
+    let vv = run_vv_benchmark_suite();
+    let mut failed = Vec::new();
+    for b in &vv {
+        let tag = if b.passed { "PASS" } else { "FAIL" };
+        println!(
+            "  [{tag}] {:<20} | {} | {}: meas={:.4} exp={:.4} {} (err={:.2}%) | {}",
+            b.id,
+            b.title,
+            b.metric_name,
+            b.measured,
+            b.expected,
+            b.unit,
+            b.error_pct,
+            b.notes,
+        );
+        if !b.passed {
+            failed.push(b.id.clone());
+        }
+    }
+
+    if let Some(rp) = out_report {
+        std::fs::write(&rp, export_vv_markdown_report(&vv)).map_err(|e| e.to_string())?;
+        println!("  wrote V&V Report -> {rp}");
+    }
+
+    if !failed.is_empty() {
+        return Err(format!("V&V benchmarks failed: {}", failed.join(", ")));
+    }
+    println!("All fluid CFD & V&V benchmark checks passed.");
     Ok(())
 }
 

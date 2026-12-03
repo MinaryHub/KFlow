@@ -268,3 +268,71 @@ fn test_grid_independence_study_gci() {
     assert!(rows[1].gci_pct.is_some());
     assert!(rows[2].gci_pct.is_some());
 }
+
+#[test]
+fn test_vv_benchmark_suite_passes() {
+    let results = kflow_solver::run_vv_benchmark_suite();
+    assert_eq!(results.len(), 4);
+    for b in &results {
+        assert!(
+            b.passed,
+            "V&V benchmark `{}` ({}) failed: measured={:.4}, expected={:.4} {}, err={:.2}% — {}",
+            b.id, b.title, b.measured, b.expected, b.unit, b.error_pct, b.notes
+        );
+    }
+    let md = kflow_solver::export_vv_markdown_report(&results);
+    assert!(md.contains("Poiseuille"));
+    assert!(md.contains("Ghia"));
+    assert!(md.contains("PASS"));
+}
+
+#[test]
+fn test_vti_xml_line_rake_and_welford_averages() {
+    let mut proj = preset_by_id("wind_tunnel");
+    proj.domain.grid_preset = GridPreset::Custom;
+    proj.domain.custom_cells = [28, 16, 14];
+    proj.domain.turbulence = kflow_model::TurbulenceModel::WaleLes;
+
+    let mut sim = SimulationEngine::new_cpu(&proj);
+    for _ in 0..5 {
+        sim.step_n(12);
+    }
+    let sum = sim.summary(&proj);
+    assert_eq!(sum.avg_samples, 5, "Welford time-averaging should record 5 snapshots");
+    assert!(sum.mean_y_plus > 0.0 && sum.mean_y_plus.is_finite());
+    assert!(sum.max_wss_pa > 0.0 && sum.max_wss_pa.is_finite());
+
+    let fluid = proj.domain.fluid();
+    let vti = kflow_solver::export_vti_xml(
+        sim.grid(),
+        sim.fields(),
+        fluid.kinematic_viscosity,
+        fluid.density,
+    );
+    assert!(vti.starts_with("<?xml version=\"1.0\"?>"));
+    assert!(vti.contains("compressor=\"vtkZLibDataCompressor\""));
+    assert!(vti.contains("Name=\"MeanVelocity\""));
+    assert!(vti.contains("Name=\"VelRMS_m_s\""));
+    assert!(vti.contains("Name=\"WSS_Pa\""));
+    assert!(vti.contains("Name=\"YPlus\""));
+
+    let a = [
+        proj.domain.min[0] + 0.05 * proj.domain.size()[0],
+        proj.domain.center()[1],
+        proj.domain.center()[2],
+    ];
+    let b = [
+        proj.domain.min[0] + 0.95 * proj.domain.size()[0],
+        proj.domain.center()[1],
+        proj.domain.center()[2],
+    ];
+    let rake = kflow_solver::sample_line_rake(a, b, 48, sim.grid(), sim.fields());
+    assert_eq!(rake.len(), 48);
+    assert!(rake.iter().any(|p| !p.in_solid && p.speed > 0.5));
+    let csv = kflow_solver::export_line_rake_csv(&rake);
+    assert!(csv.starts_with("s_m,x_m,y_m,z_m,in_solid,"));
+
+    sim.reset_time_averages();
+    assert_eq!(sim.fields().avg_samples, 0);
+}
+

@@ -79,8 +79,25 @@ pub enum SolverBackendPref {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TurbulenceModel {
+    /// Wall-Adapting Local Eddy-Viscosity LES (Nicoud & Ducros 1999) — natural O(y³) wall decay
+    WaleLes,
+    /// Standard Smagorinsky subgrid-scale LES
     SmagorinskyLes,
+    /// Direct laminar viscosity (no subgrid eddy viscosity)
     Laminar,
+}
+
+impl TurbulenceModel {
+    pub fn label(self, ko: bool) -> &'static str {
+        match (self, ko) {
+            (Self::WaleLes, true) => "WALE LES (벽면 적응 · 권장)",
+            (Self::WaleLes, false) => "WALE LES (Wall-Adapting)",
+            (Self::SmagorinskyLes, true) => "Smagorinsky LES",
+            (Self::SmagorinskyLes, false) => "Smagorinsky LES",
+            (Self::Laminar, true) => "층류 (Laminar)",
+            (Self::Laminar, false) => "Laminar",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -272,7 +289,7 @@ impl Default for DomainConfig {
             custom_cells: [64, 40, 32],
             fluid_id: "air_20c".into(),
             gravity: [0.0, 0.0, -9.81],
-            turbulence: TurbulenceModel::SmagorinskyLes,
+            turbulence: TurbulenceModel::WaleLes,
             smagorinsky_cs: 0.14,
             multiphase_vof: false,
             vof_liquid_density: 997.0,

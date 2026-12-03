@@ -95,7 +95,7 @@ fn build_wind_tunnel() -> Project {
             custom_cells: [76, 36, 28],
             fluid_id: "air_20c".into(),
             gravity: [0.0, 0.0, -9.81],
-            turbulence: TurbulenceModel::SmagorinskyLes,
+            turbulence: TurbulenceModel::WaleLes,
             smagorinsky_cs: 0.15,
             backend_pref: SolverBackendPref::AutoGpu,
             boundaries: DomainBoundaries {
@@ -182,7 +182,7 @@ fn build_axial_fan_duct() -> Project {
             custom_cells: [72, 44, 22],
             fluid_id: "air_20c".into(),
             gravity: [0.0, 0.0, -9.81],
-            turbulence: TurbulenceModel::SmagorinskyLes,
+            turbulence: TurbulenceModel::WaleLes,
             smagorinsky_cs: 0.14,
             backend_pref: SolverBackendPref::AutoGpu,
             boundaries: DomainBoundaries {
@@ -284,7 +284,7 @@ fn build_dam_break_tank() -> Project {
             custom_cells: [60, 24, 36],
             fluid_id: "air_20c".into(),
             gravity: [0.0, 0.0, -9.81],
-            turbulence: TurbulenceModel::SmagorinskyLes,
+            turbulence: TurbulenceModel::WaleLes,
             smagorinsky_cs: 0.14,
             multiphase_vof: true,
             vof_liquid_density: 997.0,
@@ -345,7 +345,7 @@ fn build_room_ventilation() -> Project {
             custom_cells: [64, 48, 42],
             fluid_id: "air_20c".into(),
             gravity: [0.0, 0.0, -9.81],
-            turbulence: TurbulenceModel::SmagorinskyLes,
+            turbulence: TurbulenceModel::WaleLes,
             smagorinsky_cs: 0.16,
             species_enabled: true,
             species_ambient_ppm: 420.0,
@@ -457,7 +457,7 @@ fn build_pipe_manifold() -> Project {
             custom_cells: [68, 46, 20],
             fluid_id: "water_25c".into(),
             gravity: [0.0, 0.0, -9.81],
-            turbulence: TurbulenceModel::SmagorinskyLes,
+            turbulence: TurbulenceModel::WaleLes,
             smagorinsky_cs: 0.12,
             backend_pref: SolverBackendPref::AutoGpu,
             boundaries: DomainBoundaries {
@@ -530,7 +530,7 @@ fn build_urban_wind() -> Project {
             custom_cells: [72, 42, 28],
             fluid_id: "air_20c".into(),
             gravity: [0.0, 0.0, -9.81],
-            turbulence: TurbulenceModel::SmagorinskyLes,
+            turbulence: TurbulenceModel::WaleLes,
             smagorinsky_cs: 0.16,
             backend_pref: SolverBackendPref::AutoGpu,
             boundaries: DomainBoundaries {

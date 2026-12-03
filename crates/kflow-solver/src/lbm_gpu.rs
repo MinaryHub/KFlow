@@ -44,6 +44,7 @@ pub struct GpuSolver {
     adapter_name: String,
     pub grid: VoxelGrid,
     pub scaling: LatticeScaling,
+    wale_pipeline: wgpu::ComputePipeline,
     lbm_pipeline: wgpu::ComputePipeline,
     bind_group_ab: wgpu::BindGroup,
     bind_group_ba: wgpu::BindGroup,
@@ -121,7 +122,7 @@ impl GpuSolver {
             sym_mask |= 32;
         }
 
-        let flags = u32::from(scaling.multiphase_vof);
+        let flags = u32::from(scaling.multiphase_vof) | (u32::from(scaling.wale_les) << 1);
 
         let gpu_params = GpuParams {
             nx: nx as u32,
@@ -152,11 +153,12 @@ impl GpuSolver {
 
         for i in 0..total {
             let ct = grid.cell_type[i];
+            let sdf_dx = grid.solid_sdf_dx[i];
             cell_info[i] = u32::from(ct) | (u32::from(grid.part_index[i]) << 16);
             if ct == CELL_FAN_DISK {
-                cell_props[i] = [grid.fan_pq[i][1], grid.fan_pq[i][0], 0.0, 0.0];
+                cell_props[i] = [grid.fan_pq[i][1], grid.fan_pq[i][0], sdf_dx, 0.0];
             } else {
-                cell_props[i] = [grid.porous_loss[i], 0.0, 0.0, 0.0];
+                cell_props[i] = [grid.porous_loss[i], 0.0, sdf_dx, 0.0];
             }
             let pv_xyz = if ct == CELL_INLET || ct == CELL_FAN_DISK {
                 grid.prescribed_vel[i]
@@ -289,6 +291,14 @@ impl GpuSolver {
             immediate_size: 0,
         });
 
+        let wale_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("kflow wale_prepass"),
+            layout: Some(&pl_layout),
+            module: &shader,
+            entry_point: Some("wale_prepass"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
         let lbm_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("kflow lbm_step"),
             layout: Some(&pl_layout),
@@ -346,7 +356,8 @@ impl GpuSolver {
         let bind_group_ab = make_bg(&f_a_buf, &f_b_buf);
         let bind_group_ba = make_bg(&f_b_buf, &f_a_buf);
 
-        let velocity = macro_init.iter().map(|v| [v[0], v[1], v[2]]).collect();
+        let velocity: Vec<[f32; 3]> = macro_init.iter().map(|v| [v[0], v[1], v[2]]).collect();
+        let mean_velocity = velocity.clone();
         let liquid_alpha = grid.initial_alpha.clone();
         let species_ppm = vec![scaling.species_ambient_ppm; total];
         Ok(Self {
@@ -363,11 +374,17 @@ impl GpuSolver {
                 air_age_s: vec![0.0; total],
                 liquid_alpha,
                 species_ppm,
+                mean_velocity,
+                mean_pressure_pa: vec![0.0; total],
+                vel_rms: vec![0.0; total],
+                vel_m2: vec![0.0; total],
+                avg_samples: 0,
                 aero_force_n: [0.0; 3],
                 sim_time_s: 0.0,
             },
             grid,
             scaling,
+            wale_pipeline,
             lbm_pipeline,
             bind_group_ab,
             bind_group_ba,
@@ -459,17 +476,26 @@ impl GpuSolver {
             });
 
         for _ in 0..n_steps.max(1) {
+            let bg = if self.f_parity {
+                &self.bind_group_ba
+            } else {
+                &self.bind_group_ab
+            };
+            if self.scaling.wale_les {
+                let mut wpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("wale_prepass"),
+                    timestamp_writes: None,
+                });
+                wpass.set_pipeline(&self.wale_pipeline);
+                wpass.set_bind_group(0, bg, &[]);
+                wpass.dispatch_workgroups(wx, wy, wz);
+            }
             {
                 let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("lbm_step"),
                     timestamp_writes: None,
                 });
                 cpass.set_pipeline(&self.lbm_pipeline);
-                let bg = if self.f_parity {
-                    &self.bind_group_ba
-                } else {
-                    &self.bind_group_ab
-                };
                 cpass.set_bind_group(0, bg, &[]);
                 cpass.dispatch_workgroups(wx, wy, wz);
             }

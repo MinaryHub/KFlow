@@ -318,9 +318,10 @@ pub fn execute_on_parts(
                 };
             }
             if let Some(tb) = params.get("turbulence").and_then(Value::as_str) {
-                project.domain.turbulence = match tb {
+                project.domain.turbulence = match tb.to_ascii_lowercase().as_str() {
                     "laminar" => TurbulenceModel::Laminar,
-                    _ => TurbulenceModel::SmagorinskyLes,
+                    "smagorinsky" | "smagorinsky_les" => TurbulenceModel::SmagorinskyLes,
+                    _ => TurbulenceModel::WaleLes,
                 };
             }
             if let Some(bk) = params.get("backend").and_then(Value::as_str) {

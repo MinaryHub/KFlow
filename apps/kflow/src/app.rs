@@ -16,11 +16,11 @@ use kflow_render::{
     ViewportRenderer, ViewportSettings,
 };
 use kflow_solver::{
-    export_colored_mesh_obj, export_grid_study_csv, export_markdown_report,
-    export_probe_history_csv, export_slice_csv, export_sweep_csv, export_vtk,
+    export_colored_mesh_obj, export_grid_study_csv, export_line_rake_csv, export_markdown_report,
+    export_probe_history_csv, export_slice_csv, export_sweep_csv, export_vti_xml, export_vtk,
     load_checkpoint_file, probe_at_point, run_grid_independence_study,
-    run_parametric_sweep_with_progress, save_checkpoint_file, GridStudyRow, SimulationEngine,
-    SimulationSummary, SweepRow,
+    run_parametric_sweep_with_progress, sample_line_rake, save_checkpoint_file, GridStudyRow,
+    SimulationEngine, SimulationSummary, SweepRow,
 };
 use kflow_updater::{
     check_for_update, cleanup_previous_update, download_and_install_update, open_release_page,
@@ -249,6 +249,12 @@ impl KFlowApp {
             .map(|g| (g.device.clone(), g.queue.clone(), g.adapter_name.clone()));
         self.engine = SimulationEngine::new(&self.project, shared_gpu);
         self.summary = self.engine.summary(&self.project);
+        if self.ui_state.rake_show_3d {
+            self.refresh_line_rake();
+        } else {
+            self.view.active_rake = None;
+            self.ui_state.rake_points.clear();
+        }
         self.geom_dirty = true;
     }
 
@@ -404,6 +410,19 @@ impl KFlowApp {
 
                     if let Some(p) = path_opt {
                         let res = match ext {
+                            "vti" => {
+                                let fluid = self.project.domain.fluid();
+                                std::fs::write(
+                                    &p,
+                                    export_vti_xml(
+                                        self.engine.grid(),
+                                        self.engine.fields(),
+                                        fluid.kinematic_viscosity,
+                                        fluid.density,
+                                    ),
+                                )
+                                .map_err(|e| e.to_string())
+                            }
                             "vtk" => std::fs::write(
                                 &p,
                                 export_vtk(self.engine.grid(), self.engine.fields()),
@@ -568,6 +587,9 @@ impl KFlowApp {
                     if let Some(ap) = self.view.active_probe {
                         self.ui_state.last_click_probe =
                             Some(probe_at_point(ap, self.engine.grid(), self.engine.fields()));
+                    }
+                    if self.ui_state.rake_show_3d {
+                        self.refresh_line_rake();
                     }
                     self.geom_dirty = true;
                 }
@@ -835,8 +857,52 @@ impl KFlowApp {
                         "🖥 Switched to Desktop UI mode".into()
                     };
                 }
+                UiAction::ResetTimeAverages => {
+                    self.engine.reset_time_averages();
+                    self.summary = self.engine.summary(&self.project);
+                    if self.ui_state.rake_show_3d {
+                        self.refresh_line_rake();
+                    }
+                    self.geom_dirty = true;
+                    self.ui_state.status_banner = if self.ui_state.lang.is_ko() {
+                        "🔄 시간 평균(ū, p̄, u'_rms) 통계를 초기화했습니다.".into()
+                    } else {
+                        "🔄 Reset Welford time-averaging statistics (ū, p̄, u'_rms).".into()
+                    };
+                }
+                UiAction::SampleLineRake => {
+                    self.refresh_line_rake();
+                    self.geom_dirty = true;
+                }
+                UiAction::ExportLineRakeCsv => {
+                    if !self.ui_state.rake_points.is_empty() {
+                        let csv = export_line_rake_csv(&self.ui_state.rake_points);
+                        self.save_csv_dialog("kflow_line_rake.csv", &csv, "라인 프로파일 CSV");
+                    }
+                }
             }
         }
+    }
+
+    fn refresh_line_rake(&mut self) {
+        let dmin = self.project.domain.min;
+        let dmax = self.project.domain.max;
+        let to_world = |n: [f32; 3]| -> [f32; 3] {
+            [
+                dmin[0] + (dmax[0] - dmin[0]) * n[0].clamp(0.0, 1.0),
+                dmin[1] + (dmax[1] - dmin[1]) * n[1].clamp(0.0, 1.0),
+                dmin[2] + (dmax[2] - dmin[2]) * n[2].clamp(0.0, 1.0),
+            ]
+        };
+        let a = to_world(self.ui_state.rake_norm_a);
+        let b = to_world(self.ui_state.rake_norm_b);
+        self.view.active_rake = if self.ui_state.rake_show_3d {
+            Some((a, b))
+        } else {
+            None
+        };
+        self.ui_state.rake_points =
+            sample_line_rake(a, b, 64, self.engine.grid(), self.engine.fields());
     }
 
     fn start_update_check(&mut self, silent: bool) {
@@ -1154,6 +1220,9 @@ impl KFlowApp {
             if let Some(ap) = self.view.active_probe {
                 self.ui_state.last_click_probe =
                     Some(probe_at_point(ap, self.engine.grid(), self.engine.fields()));
+            }
+            if self.ui_state.rake_show_3d {
+                self.refresh_line_rake();
             }
             self.geom_dirty = true;
             if self.project.domain.auto_stop_converged && self.summary.converged {

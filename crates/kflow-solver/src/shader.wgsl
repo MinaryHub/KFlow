@@ -1,6 +1,6 @@
 // GPU WGSL Compute Shader for Pure 3D Fluid Dynamics:
-// D3Q19 Regularized LBM + Smagorinsky LES + Rotating Axial Fan (P-Q + Swirl)
-// + Porous Darcy Media + 3D VOF Hydrostatic Gravity & CSF Surface Tension.
+// D3Q19 Regularized LBM + WALE / Smagorinsky LES + Bouzidi (2001) Curved-Wall Bounce-Back
+// + Rotating Axial Fan (P-Q + Swirl) + Porous Darcy Media + 3D VOF Gravity & CSF Surface Tension.
 
 struct Params {
     nx: u32,
@@ -21,12 +21,12 @@ struct Params {
     gx: f32,
     gy: f32,
     gz: f32,
-    flags: u32, // bit 0: multiphase_vof
+    flags: u32, // bit 0: multiphase_vof, bit 1: wale_les
 }
 
 @group(0) @binding(0) var<uniform> params: Params;
 @group(0) @binding(1) var<storage, read> cell_info: array<u32>; // low 8: cell_type, bits 16..31: part_index
-@group(0) @binding(2) var<storage, read> cell_props: array<vec4<f32>>; // x: porous_loss or fan u_max, y: fan a_max
+@group(0) @binding(2) var<storage, read> cell_props: array<vec4<f32>>; // x: porous_loss or fan u_max, y: fan a_max, z: solid_sdf_dx
 @group(0) @binding(3) var<storage, read> presc_vel: array<vec4<f32>>; // xyz: inlet vel or fan axis
 @group(0) @binding(4) var<storage, read> f_src: array<f32>;
 @group(0) @binding(5) var<storage, read_write> f_dst: array<f32>;
@@ -115,6 +115,72 @@ fn cell_idx(ix: u32, iy: u32, iz: u32) -> u32 {
     return (iz * params.ny + iy) * params.nx + ix;
 }
 
+fn sample_u_lb(ix: u32, iy: u32, iz: u32, inv_vs: f32) -> vec3<f32> {
+    let i = cell_idx(ix, iy, iz);
+    if (cell_info[i] & 0xffu) == 1u {
+        return vec3<f32>(0.0);
+    }
+    return macro_vel_p[i].xyz * inv_vs;
+}
+
+/// Race-free WALE (Nicoud & Ducros 1999) prepass: reads `macro_vel_p` and writes lattice `nu_t_lb` into `nut_buf`.
+@compute @workgroup_size(4, 4, 4)
+fn wale_prepass(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if gid.x >= params.nx || gid.y >= params.ny || gid.z >= params.nz {
+        return;
+    }
+    let idx = cell_idx(gid.x, gid.y, gid.z);
+    if (cell_info[idx] & 0xffu) == 1u {
+        nut_buf[idx] = 0.0;
+        return;
+    }
+
+    let inv_vs = 1.0 / params.vel_scale;
+    let xm = select(0u, gid.x - 1u, gid.x > 0u);
+    let xp = min(gid.x + 1u, params.nx - 1u);
+    let ym = select(0u, gid.y - 1u, gid.y > 0u);
+    let yp = min(gid.y + 1u, params.ny - 1u);
+    let zm = select(0u, gid.z - 1u, gid.z > 0u);
+    let zp = min(gid.z + 1u, params.nz - 1u);
+
+    let inv_dx = select(0.0, 1.0 / f32(xp - xm), xp > xm);
+    let inv_dy = select(0.0, 1.0 / f32(yp - ym), yp > ym);
+    let inv_dz = select(0.0, 1.0 / f32(zp - zm), zp > zm);
+
+    let gx_v = (sample_u_lb(xp, gid.y, gid.z, inv_vs) - sample_u_lb(xm, gid.y, gid.z, inv_vs)) * inv_dx;
+    let gy_v = (sample_u_lb(gid.x, yp, gid.z, inv_vs) - sample_u_lb(gid.x, ym, gid.z, inv_vs)) * inv_dy;
+    let gz_v = (sample_u_lb(gid.x, gid.y, zp, inv_vs) - sample_u_lb(gid.x, gid.y, zm, inv_vs)) * inv_dz;
+
+    let g00 = gx_v.x; let g10 = gx_v.y; let g20 = gx_v.z;
+    let g01 = gy_v.x; let g11 = gy_v.y; let g21 = gy_v.z;
+    let g02 = gz_v.x; let g12 = gz_v.y; let g22 = gz_v.z;
+
+    let s2 = g00 * g00 + g11 * g11 + g22 * g22
+        + 0.5 * ((g01 + g10) * (g01 + g10) + (g02 + g20) * (g02 + g20) + (g12 + g21) * (g12 + g21));
+
+    let g2_00 = g00 * g00 + g01 * g10 + g02 * g20;
+    let g2_11 = g10 * g01 + g11 * g11 + g12 * g21;
+    let g2_22 = g20 * g02 + g21 * g12 + g22 * g22;
+    let tr3 = (g2_00 + g2_11 + g2_22) * (1.0 / 3.0);
+
+    let sd00 = g2_00 - tr3;
+    let sd11 = g2_11 - tr3;
+    let sd22 = g2_22 - tr3;
+    let sd01 = 0.5 * ((g00 * g01 + g01 * g11 + g02 * g21) + (g10 * g00 + g11 * g10 + g12 * g20));
+    let sd02 = 0.5 * ((g00 * g02 + g01 * g12 + g02 * g22) + (g20 * g00 + g21 * g10 + g22 * g20));
+    let sd12 = 0.5 * ((g10 * g02 + g11 * g12 + g12 * g22) + (g20 * g01 + g21 * g11 + g22 * g21));
+
+    let sd2 = sd00 * sd00 + sd11 * sd11 + sd22 * sd22 + 2.0 * (sd01 * sd01 + sd02 * sd02 + sd12 * sd12);
+    var nu_t_lb = 0.0;
+    if sd2 > 1e-24 {
+        let denom = pow(max(s2, 0.0), 2.5) + pow(sd2, 1.25);
+        if denom > 1e-18 {
+            nu_t_lb = clamp(0.105625 * pow(sd2, 1.5) / denom, 0.0, 0.25);
+        }
+    }
+    nut_buf[idx] = nu_t_lb;
+}
+
 @compute @workgroup_size(4, 4, 4)
 fn lbm_step(@builtin(global_invocation_id) gid: vec3<u32>) {
     if gid.x >= params.nx || gid.y >= params.ny || gid.z >= params.nz {
@@ -166,7 +232,31 @@ fn lbm_step(@builtin(global_invocation_id) gid: vec3<u32>) {
         } else {
             let nb = cell_idx(u32(sx), u32(sy), u32(sz));
             if (cell_info[nb] & 0xffu) == 1u {
-                f_in[k] = f_src[idx * Q + dir_opp(k)];
+                let opp = dir_opp(k);
+                let f_out_wall = f_src[idx * Q + opp];
+                let phi_f = max(cell_props[idx].z, 0.02);
+                let phi_s = min(cell_props[nb].z, -0.02);
+                let q = clamp(phi_f / (phi_f - phi_s), 0.10, 0.95);
+                if abs(q - 0.5) < 0.02 {
+                    f_in[k] = f_out_wall;
+                } else if q < 0.5 {
+                    let fx2 = i32(gid.x) + c.x;
+                    let fy2 = i32(gid.y) + c.y;
+                    let fz2 = i32(gid.z) + c.z;
+                    if fx2 >= 0 && fx2 < i32(params.nx) && fy2 >= 0 && fy2 < i32(params.ny) && fz2 >= 0 && fz2 < i32(params.nz) {
+                        let nb2 = cell_idx(u32(fx2), u32(fy2), u32(fz2));
+                        if (cell_info[nb2] & 0xffu) != 1u {
+                            f_in[k] = max(2.0 * q * f_out_wall + (1.0 - 2.0 * q) * f_src[nb2 * Q + opp], 0.0);
+                        } else {
+                            f_in[k] = f_out_wall;
+                        }
+                    } else {
+                        f_in[k] = f_out_wall;
+                    }
+                } else {
+                    let inv_2q = 0.5 / q;
+                    f_in[k] = max(inv_2q * f_out_wall + (1.0 - inv_2q) * f_src[idx * Q + k], 0.0);
+                }
             } else {
                 f_in[k] = f_src[nb * Q + k];
             }
@@ -337,9 +427,12 @@ fn lbm_step(@builtin(global_invocation_id) gid: vec3<u32>) {
         p_yz = p_yz + c.y * c.z * f_neq;
     }
 
-    let pi_norm = sqrt(p_xx * p_xx + p_yy * p_yy + p_zz * p_zz + 2.0 * (p_xy * p_xy + p_xz * p_xz + p_yz * p_yz));
     var tau_eff = params.tau0;
-    if params.cs_les > 0.0 {
+    if (params.flags & 2u) != 0u {
+        let nu_t_lb = clamp(nut_buf[idx], 0.0, 0.25);
+        tau_eff = params.tau0 + 3.0 * nu_t_lb;
+    } else if params.cs_les > 0.0 {
+        let pi_norm = sqrt(p_xx * p_xx + p_yy * p_yy + p_zz * p_zz + 2.0 * (p_xy * p_xy + p_xz * p_xz + p_yz * p_yz));
         let c2 = params.cs_les * params.cs_les;
         tau_eff = 0.5 * (params.tau0 + sqrt(params.tau0 * params.tau0 + 25.455845 * c2 * pi_norm * inv_rho));
     }

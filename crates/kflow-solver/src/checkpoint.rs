@@ -208,6 +208,8 @@ pub fn load_checkpoint_bytes(bytes: &[u8]) -> Result<(Project, Option<LoadedChec
         species_ppm.push(f(7));
     }
 
+    let mean_velocity = velocity.clone();
+    let mean_pressure_pa = pressure_pa.clone();
     let fields = MacroFields {
         dims: meta.dims,
         origin: meta.origin,
@@ -218,6 +220,11 @@ pub fn load_checkpoint_bytes(bytes: &[u8]) -> Result<(Project, Option<LoadedChec
         air_age_s,
         liquid_alpha,
         species_ppm,
+        mean_velocity,
+        mean_pressure_pa,
+        vel_rms: vec![0.0; total],
+        vel_m2: vec![0.0; total],
+        avg_samples: 0,
         aero_force_n: meta.aero_force_n,
         sim_time_s: meta.sim_time_s,
     };

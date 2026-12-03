@@ -16,8 +16,9 @@ use glam::{Mat4, Vec3, Vec4};
 use image::{ImageBuffer, Rgba};
 use kflow_model::{FaceBoundary, PartShape, Project};
 use kflow_solver::{
-    compute_scalar_field, extract_isosurface_mesh, streamlines_to_tube_mesh, trace_streamlines,
-    ColormapKind, ColoredMesh, FieldKind, MacroFields, StreamlinePoint, VoxelGrid, CELL_SOLID,
+    compute_scalar_field, compute_scalar_field_full, extract_isosurface_mesh,
+    streamlines_to_tube_mesh, trace_streamlines, ColormapKind, ColoredMesh, FieldKind, MacroFields,
+    StreamlinePoint, VoxelGrid, CELL_SOLID,
 };
 use serde::{Deserialize, Serialize};
 use wgpu::util::DeviceExt;
@@ -91,6 +92,9 @@ pub struct ViewportSettings {
     pub show_peak: bool,
     #[serde(default)]
     pub active_probe: Option<[f32; 3]>,
+    /// Optional 3D Line Rake segment `(start, end)` rendered as a luminous laser profile line
+    #[serde(default)]
+    pub active_rake: Option<([f32; 3], [f32; 3])>,
     #[serde(default)]
     pub scale_lock: bool,
     #[serde(default)]
@@ -122,6 +126,7 @@ impl Default for ViewportSettings {
             show_probes: true,
             show_peak: true,
             active_probe: None,
+            active_rake: None,
             scale_lock: false,
             scale_min: 0.0,
             scale_max: 20.0,
@@ -417,9 +422,10 @@ pub fn build_scene_geometry(
     settings: &ViewportSettings,
     anim_phase: f32,
 ) -> SceneGeometryBuffers {
-    let nu_phys = project.domain.fluid().kinematic_viscosity;
+    let fluid = project.domain.fluid();
+    let nu_phys = fluid.kinematic_viscosity;
     let (scalar, auto_f_min, auto_f_max) =
-        compute_scalar_field(settings.field, grid, fields, nu_phys);
+        compute_scalar_field_full(settings.field, grid, fields, nu_phys, fluid.density);
     let (_, auto_v_min, auto_v_max) =
         compute_scalar_field(FieldKind::VelocityMag, grid, fields, nu_phys);
     let (_, auto_p_min, auto_p_max) =
@@ -851,6 +857,48 @@ pub fn build_scene_geometry(
             ret_col,
             3,
         );
+    }
+    if let Some((a, b)) = settings.active_rake {
+        let pa = Vec3::from_array(a);
+        let pb = Vec3::from_array(b);
+        let dir = (pb - pa).normalize_or_zero();
+        let rake_col = [0.98, 0.32, 0.88, 1.0];
+        let end_col = [0.24, 0.96, 1.0, 1.0];
+        push_line(&mut line_verts, a, b, rake_col);
+        push_arrow_diamond(
+            &mut opaque_verts,
+            &mut opaque_indices,
+            pa,
+            if dir.length_squared() > 0.1 { dir } else { Vec3::X },
+            pin_r * 0.78,
+            end_col,
+            3,
+        );
+        push_arrow_diamond(
+            &mut opaque_verts,
+            &mut opaque_indices,
+            pb,
+            if dir.length_squared() > 0.1 { -dir } else { -Vec3::X },
+            pin_r * 0.78,
+            rake_col,
+            3,
+        );
+        // Tick crosshairs at 25%, 50%, 75% along the Line Rake
+        let perp = if dir.z.abs() < 0.85 {
+            dir.cross(Vec3::Z).normalize_or_zero()
+        } else {
+            dir.cross(Vec3::X).normalize_or_zero()
+        };
+        let tick = pin_r * 1.1;
+        for frac in [0.25f32, 0.50, 0.75] {
+            let m = pa.lerp(pb, frac);
+            push_line(
+                &mut line_verts,
+                (m - perp * tick).to_array(),
+                (m + perp * tick).to_array(),
+                [1.0, 0.74, 0.96, 0.90],
+            );
+        }
     }
 
     SceneGeometryBuffers {
