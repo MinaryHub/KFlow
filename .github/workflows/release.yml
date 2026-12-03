@@ -142,6 +142,9 @@ jobs:
           - **Auto-Updater (`crates/kflow-updater`)**:
             - Zero-OpenSSL pure-Rust `rustls` + `ring` SHA-256 verified GitHub Releases auto-updater across Windows (`.zip`), macOS (`KFlow.app`/`.zip`), Linux (`.tar.gz`), and Android (`.apk`)
             - Background startup check, top-bar update badge, interactive modal with release notes & live MB progress bar, 1-click **"Restart Now"**, skip-version prefs, and CLI `kflowc update [--check]`
+          - **Mobile & Touch-First UI (Android & Responsive Tablet/Phone)**:
+            - Thumb-reachable 5-tab bottom navigation (`View · Model · Flow · Run · Results`), expandable half/full bottom sheet, and Android safe-area & dark system bar integration (`KFlowActivity`)
+            - Full 2-finger pinch-to-zoom + 2-finger pan multi-touch gestures, double-tap Fit Camera, floating right-edge thumb action rail (collapsible visualization sheet, 1-finger Orbit/Pan toggle, Tap-to-Probe, view cycle), touch-ergonomic `42×36 dp` hit targets, and desktop `📱` toggle
           - **Kreate Integration & MCP Server**: Live `bridge.json` sync, `kreate-collab` session follower, native `.kreate` / CAD reader, and `kflow-mcp` (stdio + Streamable HTTP) with **22** pure-fluid CFD tools
           - **Included Builds**: Windows x86_64 (`.zip`), macOS Apple Silicon & Intel (`.dmg` / `.zip`), Linux x86_64 (`.tar.gz`), Android arm64-v8a Vulkan (`.apk`), and `SHA256SUMS.txt`.
           EOF

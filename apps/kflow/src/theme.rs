@@ -81,6 +81,10 @@ impl Palette {
 }
 
 pub fn apply_theme(ctx: &egui::Context, dark: bool) -> Palette {
+    apply_theme_mode(ctx, dark, cfg!(target_os = "android"))
+}
+
+pub fn apply_theme_mode(ctx: &egui::Context, dark: bool, touch_mode: bool) -> Palette {
     let pal = if dark {
         Palette::dark()
     } else {
@@ -103,20 +107,45 @@ pub fn apply_theme(ctx: &egui::Context, dark: bool) -> Palette {
     vis.selection.bg_fill = pal.accent.linear_multiply(0.32);
     vis.selection.stroke = Stroke::new(1.0, pal.accent);
     vis.widgets.noninteractive.bg_stroke = Stroke::new(1.0, pal.border);
-    vis.widgets.inactive.corner_radius = CornerRadius::same(6);
-    vis.widgets.hovered.corner_radius = CornerRadius::same(6);
-    vis.widgets.active.corner_radius = CornerRadius::same(6);
+    let radius = if touch_mode { 9 } else { 6 };
+    vis.widgets.inactive.corner_radius = CornerRadius::same(radius);
+    vis.widgets.hovered.corner_radius = CornerRadius::same(radius);
+    vis.widgets.active.corner_radius = CornerRadius::same(radius);
 
     style.visuals = vis;
-    style.spacing.item_spacing = egui::vec2(8.0, 6.0);
-    style.spacing.button_padding = egui::vec2(10.0, 5.0);
+    if touch_mode {
+        style.spacing.item_spacing = egui::vec2(10.0, 8.0);
+        style.spacing.button_padding = egui::vec2(12.0, 8.0);
+        style.spacing.interact_size = egui::vec2(42.0, 36.0);
+        style.spacing.slider_width = 148.0;
+        style.spacing.slider_rail_height = 12.0;
+        style.spacing.scroll.bar_width = 10.0;
+    } else {
+        style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+        style.spacing.button_padding = egui::vec2(10.0, 5.0);
+        style.spacing.interact_size = egui::vec2(36.0, 22.0);
+        style.spacing.slider_width = 110.0;
+        style.spacing.slider_rail_height = 7.0;
+        style.spacing.scroll.bar_width = 8.0;
+    }
+
     for (ts, fid) in style.text_styles.iter_mut() {
-        fid.size = match ts {
-            egui::TextStyle::Small => 11.5,
-            egui::TextStyle::Body | egui::TextStyle::Button => 13.5,
-            egui::TextStyle::Monospace => 12.5,
-            egui::TextStyle::Heading => 17.5,
-            egui::TextStyle::Name(_) => fid.size.max(12.0),
+        fid.size = if touch_mode {
+            match ts {
+                egui::TextStyle::Small => 12.0,
+                egui::TextStyle::Body | egui::TextStyle::Button => 14.5,
+                egui::TextStyle::Monospace => 13.0,
+                egui::TextStyle::Heading => 18.5,
+                egui::TextStyle::Name(_) => fid.size.max(13.0),
+            }
+        } else {
+            match ts {
+                egui::TextStyle::Small => 11.5,
+                egui::TextStyle::Body | egui::TextStyle::Button => 13.5,
+                egui::TextStyle::Monospace => 12.5,
+                egui::TextStyle::Heading => 17.5,
+                egui::TextStyle::Name(_) => fid.size.max(12.0),
+            }
         };
     }
 

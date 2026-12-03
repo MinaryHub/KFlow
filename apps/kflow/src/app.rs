@@ -32,7 +32,7 @@ use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
 use winit::window::{Window, WindowId};
 
-use crate::theme::{apply_theme, install_fonts, Palette};
+use crate::theme::{apply_theme, apply_theme_mode, install_fonts, Palette};
 use crate::ui::{draw_shell, UiAction, UiState, UpdateUiStatus};
 
 #[derive(Debug)]
@@ -581,7 +581,11 @@ impl KFlowApp {
                 UiAction::ToggleTheme => {
                     self.ui_state.dark = !self.ui_state.dark;
                     self.view.dark_background = self.ui_state.dark;
-                    self.palette = apply_theme(&self.egui_ctx, self.ui_state.dark);
+                    self.palette = apply_theme_mode(
+                        &self.egui_ctx,
+                        self.ui_state.dark,
+                        self.ui_state.touch_theme_applied,
+                    );
                 }
                 UiAction::PickPartAtUv(uv, aspect) => {
                     let hit = self.camera.pick_part(uv, aspect, &self.project);
@@ -816,6 +820,21 @@ impl KFlowApp {
                         self.ui_state.status_banner = e;
                     }
                 },
+                UiAction::ToggleMobileLayout => {
+                    self.ui_state.mobile_force = !self.ui_state.mobile_force;
+                    self.ui_state.mobile_menu_open = false;
+                    self.ui_state.status_banner = if self.ui_state.mobile_force {
+                        if self.ui_state.lang.is_ko() {
+                            "📱 모바일 · 터치 UI 모드로 전환됨".into()
+                        } else {
+                            "📱 Switched to Mobile / Touch UI mode".into()
+                        }
+                    } else if self.ui_state.lang.is_ko() {
+                        "🖥 데스크톱 UI 모드로 전환됨".into()
+                    } else {
+                        "🖥 Switched to Desktop UI mode".into()
+                    };
+                }
             }
         }
     }
@@ -1155,6 +1174,15 @@ impl KFlowApp {
         let Some(gfx) = self.gfx.as_mut() else {
             return;
         };
+
+        let sf = gfx.window.scale_factor().max(1.0) as f32;
+        let logical_w = gfx.config.width as f32 / sf;
+        let want_touch =
+            cfg!(target_os = "android") || logical_w < 820.0 || self.ui_state.mobile_force;
+        if want_touch != self.ui_state.touch_theme_applied {
+            self.ui_state.touch_theme_applied = want_touch;
+            self.palette = apply_theme_mode(&self.egui_ctx, self.ui_state.dark, want_touch);
+        }
 
         let raw_input = gfx.egui_state.take_egui_input(&gfx.window);
         let mut actions = Vec::new();
