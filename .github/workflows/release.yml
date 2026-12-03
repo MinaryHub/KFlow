@@ -70,8 +70,11 @@ jobs:
             hdiutil create -volname "KFlow ${VER}" -srcfolder dist/KFlow.app -ov -format UDZO \
               "dist/kflow-${VER}-${{ matrix.name }}.dmg" || true
           elif [ "$RUNNER_OS" = "Windows" ]; then
+            cp assets/icons/kflow.ico "stage/kflow-${VER}/kflow.ico"
             pwsh -Command "Compress-Archive -Path stage/kflow-${VER}/* -DestinationPath dist/kflow-${VER}-${{ matrix.name }}.zip"
           else
+            cp assets/icons/kflow-icon-256.png "stage/kflow-${VER}/kflow.png"
+            cp assets/icons/kflow.desktop "stage/kflow-${VER}/kflow.desktop"
             tar -czf "dist/kflow-${VER}-${{ matrix.name }}.tar.gz" -C stage "kflow-${VER}"
           fi
 

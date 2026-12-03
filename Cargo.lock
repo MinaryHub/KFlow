@@ -1317,6 +1317,7 @@ dependencies = [
  "egui-wgpu",
  "egui-winit",
  "glam",
+ "image",
  "kflow-kreate",
  "kflow-mcp-core",
  "kflow-model",

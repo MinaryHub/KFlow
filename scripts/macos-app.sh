@@ -12,6 +12,9 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$ROOT/target/$TARGET/release/kflow" "$APP/Contents/MacOS/kflow"
 cp "$ROOT/target/$TARGET/release/kflow-mcp" "$APP/Contents/MacOS/kflow-mcp"
 cp "$ROOT/target/$TARGET/release/kflowc" "$APP/Contents/MacOS/kflowc"
+if [ -f "$ROOT/assets/icons/KFlow.icns" ]; then
+  cp "$ROOT/assets/icons/KFlow.icns" "$APP/Contents/Resources/KFlow.icns"
+fi
 
 cat > "$APP/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -22,6 +25,7 @@ cat > "$APP/Contents/Info.plist" <<EOF
   <key>CFBundleIdentifier</key><string>com.minaryhub.kflow</string>
   <key>CFBundleName</key><string>KFlow</string>
   <key>CFBundleDisplayName</key><string>KFlow</string>
+  <key>CFBundleIconFile</key><string>KFlow</string>
   <key>CFBundleShortVersionString</key><string>${VERSION}</string>
   <key>CFBundleVersion</key><string>${VERSION}</string>
   <key>CFBundlePackageType</key><string>APPL</string>

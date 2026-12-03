@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=KFlow
+GenericName=3D Fluid Dynamics (CFD) Simulator
+Comment=Pure Rust 3D Computational Fluid Dynamics Simulator with GPU LBM & Kreate Sync
+Exec=kflow
+Icon=kflow
+Terminal=false
+Categories=Science;Engineering;Physics;Graphics;3DGraphics;
+Keywords=CFD;Fluid;Simulation;LBM;VOF;Aerodynamics;
+StartupWMClass=kflow

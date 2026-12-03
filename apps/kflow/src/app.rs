@@ -1319,17 +1319,28 @@ impl KFlowApp {
     }
 }
 
+fn load_window_icon() -> Option<winit::window::Icon> {
+    const ICON_PNG: &[u8] = include_bytes!("../../../assets/icons/kflow-icon-128.png");
+    let img = image::load_from_memory_with_format(ICON_PNG, image::ImageFormat::Png).ok()?;
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    winit::window::Icon::from_rgba(rgba.into_raw(), w, h).ok()
+}
+
 impl ApplicationHandler<UserWake> for KFlowApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.gfx.is_some() {
             return;
         }
-        let attrs = Window::default_attributes()
+        let mut attrs = Window::default_attributes()
             .with_title(format!(
                 "KFlow {} — 3D 유체 시뮬레이터 (CFD)",
                 env!("CARGO_PKG_VERSION")
             ))
             .with_inner_size(LogicalSize::new(1360.0, 840.0));
+        if let Some(icon) = load_window_icon() {
+            attrs = attrs.with_window_icon(Some(icon));
+        }
         let window = Arc::new(event_loop.create_window(attrs).expect("create window"));
 
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
