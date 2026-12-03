@@ -6,6 +6,7 @@ members = [
     "crates/kflow-kreate",
     "crates/kflow-render",
     "crates/kflow-mcp",
+    "crates/kflow-updater",
     "apps/kflow",
     "apps/kflow-mcp",
     "apps/kflowc",
@@ -21,11 +22,12 @@ repository = "https://github.com/knoxxr/KFlow"
 publish = false
 
 [workspace.dependencies]
-kflow-model  = { path = "crates/kflow-model" }
-kflow-solver = { path = "crates/kflow-solver" }
-kflow-kreate = { path = "crates/kflow-kreate" }
+kflow-model    = { path = "crates/kflow-model" }
+kflow-solver   = { path = "crates/kflow-solver" }
+kflow-kreate   = { path = "crates/kflow-kreate" }
 kflow-render   = { path = "crates/kflow-render" }
 kflow-mcp-core = { path = "crates/kflow-mcp" }
+kflow-updater  = { path = "crates/kflow-updater" }
 
 # Kreate's scene, file format and live collaboration protocol from MinaryHub/Kreate.
 kreate-math   = { git = "https://github.com/MinaryHub/Kreate.git", rev = "bf0a06ed7755480a6dc01ab5097b7b9a367dfe42" }
@@ -52,6 +54,13 @@ thiserror  = "2.0"
 tracing    = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 zip        = { version = "9", default-features = false, features = ["deflate"] }
+flate2     = "1"
+rustls     = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
+rustls-pki-types    = "1"
+ring       = "0.17"
+url        = "2"
+webbrowser = "1"
 image      = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 base64     = "0.22"
 getrandom  = "0.3"

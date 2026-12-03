@@ -16,4 +16,5 @@ kflow-model.workspace = true
 kflow-solver.workspace = true
 kflow-kreate.workspace = true
 kflow-render.workspace = true
+kflow-updater.workspace = true
 serde_json.workspace = true

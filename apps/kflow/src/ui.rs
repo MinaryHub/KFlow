@@ -1,5 +1,7 @@
 //! Beginner-friendly 6-step pure 3D Fluid Dynamics (CFD) workflow UI + Expert controls + Floating 3D Viewport HUD.
 
+use std::path::PathBuf;
+
 use egui::{Align, Color32, CornerRadius, Frame, Layout, Margin, Rect, RichText, Sense, Stroke, Vec2};
 use kflow_model::{
     altitude_density_factor, builtin_fluids, help_topic, list_presets, parse_quantity,
@@ -11,8 +13,31 @@ use kflow_solver::{
     ColormapKind, FieldKind, GridStudyRow, PointProbe, ProbeHistoryPoint, ResidualPoint,
     SafetyVerdict, SimulationSummary, SweepParam, SweepRow,
 };
+use kflow_updater::{InstallOutcome, ReleaseInfo, TargetPlatform, CURRENT_VERSION};
 
 use crate::theme::Palette;
+
+#[derive(Clone, Debug, Default)]
+pub enum UpdateUiStatus {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate {
+        latest: String,
+        html_url: String,
+    },
+    Available(ReleaseInfo),
+    Downloading {
+        release: ReleaseInfo,
+        downloaded: u64,
+        total: Option<u64>,
+    },
+    Installed {
+        release: ReleaseInfo,
+        outcome: InstallOutcome,
+    },
+    Error(String),
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WizardStep {
@@ -81,6 +106,13 @@ pub enum UiAction {
     CancelWorker,
     FixMmToMeters,
     MarkGeomDirty,
+    CheckForUpdates { silent: bool },
+    StartUpdateInstall,
+    CancelUpdate,
+    SkipUpdateVersion(String),
+    ToggleAutoUpdateCheck(bool),
+    OpenUpdateReleasePage(Option<String>),
+    RelaunchUpdatedApp(PathBuf),
 }
 
 pub struct UiState {
@@ -114,6 +146,10 @@ pub struct UiState {
     pub grid_results: Vec<GridStudyRow>,
     pub worker_busy: Option<&'static str>,
     pub worker_progress: Option<(usize, usize)>,
+    pub update_status: UpdateUiStatus,
+    pub update_modal_open: bool,
+    pub auto_update_check: bool,
+    pub skipped_update_tag: Option<String>,
 }
 
 impl Default for UiState {
@@ -149,6 +185,10 @@ impl Default for UiState {
             grid_results: Vec::new(),
             worker_busy: None,
             worker_progress: None,
+            update_status: UpdateUiStatus::Idle,
+            update_modal_open: false,
+            auto_update_check: true,
+            skipped_update_tag: None,
         }
     }
 }
@@ -305,6 +345,89 @@ pub fn draw_shell(
                     if ui.button(if ko { "EN" } else { "한국어" }).clicked() {
                         state.lang = if ko { Language::En } else { Language::Ko };
                     }
+                    // Manual Check-for-Updates Button
+                    if ui
+                        .button("🔄")
+                        .on_hover_text(if ko {
+                            format!("업데이트 확인 (현재 v{CURRENT_VERSION})")
+                        } else {
+                            format!("Check for Updates (v{CURRENT_VERSION})")
+                        })
+                        .clicked()
+                    {
+                        state.update_modal_open = true;
+                        if matches!(
+                            state.update_status,
+                            UpdateUiStatus::Idle
+                                | UpdateUiStatus::UpToDate { .. }
+                                | UpdateUiStatus::Error(_)
+                        ) {
+                            actions.push(UiAction::CheckForUpdates { silent: false });
+                        }
+                    }
+
+                    // Highlighted Update Pill when a newer release or completed install is ready
+                    match &state.update_status {
+                        UpdateUiStatus::Available(rel)
+                            if state.skipped_update_tag.as_deref()
+                                != Some(rel.tag_name.as_str()) =>
+                        {
+                            let pill_lbl = if ko {
+                                format!("⬆ {} 업데이트", rel.tag_name)
+                            } else {
+                                format!("⬆ Update {}", rel.tag_name)
+                            };
+                            let btn = egui::Button::new(
+                                RichText::new(pill_lbl)
+                                    .size(11.5)
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(pal.safe)
+                            .corner_radius(CornerRadius::same(12));
+                            if ui.add(btn).clicked() {
+                                state.update_modal_open = true;
+                            }
+                        }
+                        UpdateUiStatus::Downloading {
+                            downloaded, total, ..
+                        } => {
+                            let pct = total
+                                .filter(|&t| t > 0)
+                                .map(|t| format!("{}%", (downloaded * 100) / t))
+                                .unwrap_or_else(|| "…".into());
+                            let btn = egui::Button::new(
+                                RichText::new(format!("⬇ {pct}"))
+                                    .size(11.5)
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(pal.accent)
+                            .corner_radius(CornerRadius::same(12));
+                            if ui.add(btn).clicked() {
+                                state.update_modal_open = true;
+                            }
+                        }
+                        UpdateUiStatus::Installed { .. } => {
+                            let btn = egui::Button::new(
+                                RichText::new(if ko {
+                                    "🔄 재시작하여 적용"
+                                } else {
+                                    "🔄 Restart to Update"
+                                })
+                                .size(11.5)
+                                .strong()
+                                .color(Color32::WHITE),
+                            )
+                            .fill(pal.safe)
+                            .corner_radius(CornerRadius::same(12));
+                            if ui.add(btn).clicked() {
+                                state.update_modal_open = true;
+                            }
+                        }
+                        _ => {}
+                    }
+
                     // Fluid Verdict Pill
                     let v_col = verdict_color(summary.overall_verdict, pal);
                     Frame::NONE
@@ -630,7 +753,427 @@ pub fn draw_shell(
         }
     }
 
+    // Optional Auto-Update Modal
+    if state.update_modal_open {
+        draw_update_modal(ui.ctx(), pal, state, actions, ko);
+    }
+
     viewport_rect
+}
+
+fn draw_update_modal(
+    ctx: &egui::Context,
+    pal: Palette,
+    state: &mut UiState,
+    actions: &mut Vec<UiAction>,
+    ko: bool,
+) {
+    let mut open = state.update_modal_open;
+    let mut close_clicked = false;
+    let title = if ko {
+        "🔄 KFlow 소프트웨어 자동 업데이트"
+    } else {
+        "🔄 KFlow Auto-Update"
+    };
+    egui::Window::new(title)
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .show(ctx, |ui| {
+            ui.set_min_width(400.0);
+            ui.set_max_width(460.0);
+
+            let plat_lbl = TargetPlatform::current()
+                .map(TargetPlatform::label)
+                .unwrap_or("Unknown");
+            ui.label(
+                RichText::new(format!(
+                    "{}: v{CURRENT_VERSION}  |  {plat_lbl}",
+                    if ko { "현재 버전" } else { "Current" }
+                ))
+                .monospace()
+                .size(11.5)
+                .color(pal.text_muted),
+            );
+            ui.add_space(6.0);
+
+            let status = state.update_status.clone();
+            match status {
+                UpdateUiStatus::Idle => {
+                    ui.label(if ko {
+                        "GitHub 릴리즈에서 최신 버전을 확인할 수 있습니다."
+                    } else {
+                        "Check GitHub Releases for the latest KFlow version."
+                    });
+                    ui.add_space(6.0);
+                    if ui
+                        .button(if ko { "🔍 지금 업데이트 확인" } else { "🔍 Check Now" })
+                        .clicked()
+                    {
+                        actions.push(UiAction::CheckForUpdates { silent: false });
+                    }
+                }
+                UpdateUiStatus::Checking => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(if ko {
+                            "GitHub 릴리즈에서 최신 버전을 확인하는 중…"
+                        } else {
+                            "Checking GitHub Releases…"
+                        });
+                    });
+                }
+                UpdateUiStatus::UpToDate { latest, html_url } => {
+                    Frame::NONE
+                        .fill(pal.safe.linear_multiply(0.14))
+                        .stroke(Stroke::new(1.0, pal.safe))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::same(10))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                RichText::new(if ko {
+                                    format!("✅ 최신 버전입니다! (v{latest})")
+                                } else {
+                                    format!("✅ You are up to date (v{latest})")
+                                })
+                                .strong()
+                                .color(pal.safe),
+                            );
+                        });
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button(if ko { "🔄 다시 확인" } else { "🔄 Re-check" })
+                            .clicked()
+                        {
+                            actions.push(UiAction::CheckForUpdates { silent: false });
+                        }
+                        if ui
+                            .button(if ko { "🌐 릴리즈 페이지" } else { "🌐 Release Page" })
+                            .clicked()
+                        {
+                            actions.push(UiAction::OpenUpdateReleasePage(Some(html_url)));
+                        }
+                    });
+                }
+                UpdateUiStatus::Available(rel) => {
+                    Frame::NONE
+                        .fill(pal.accent.linear_multiply(0.14))
+                        .stroke(Stroke::new(1.2, pal.accent))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::same(10))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                RichText::new(if ko {
+                                    format!("🎉 새 버전 출시: {}", rel.tag_name)
+                                } else {
+                                    format!("🎉 New Version Available: {}", rel.tag_name)
+                                })
+                                .strong()
+                                .size(14.0)
+                                .color(pal.accent),
+                            );
+                            if let Some(asset) = &rel.asset {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} ({:.1} MB · SHA-256 검증 지원)",
+                                        asset.name,
+                                        asset.size_bytes as f64 / (1024.0 * 1024.0)
+                                    ))
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(pal.text_muted),
+                                );
+                            }
+                        });
+
+                    if !rel.notes.trim().is_empty() {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(if ko { "변경 사항" } else { "Release Notes" })
+                                .strong()
+                                .size(12.0),
+                        );
+                        Frame::NONE
+                            .fill(pal.bg_panel)
+                            .stroke(Stroke::new(1.0, pal.border))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::same(8))
+                            .show(ui, |ui| {
+                                egui::ScrollArea::vertical()
+                                    .max_height(160.0)
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.label(
+                                            RichText::new(&rel.notes)
+                                                .size(11.5)
+                                                .color(pal.text),
+                                        );
+                                    });
+                            });
+                    }
+
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        let has_asset = rel.asset.is_some();
+                        let install_btn = egui::Button::new(
+                            RichText::new(if ko {
+                                "⬇ 자동 업데이트 설치"
+                            } else {
+                                "⬇ Download & Install"
+                            })
+                            .strong()
+                            .color(Color32::WHITE),
+                        )
+                        .fill(pal.accent);
+                        if ui.add_enabled(has_asset, install_btn).clicked() {
+                            actions.push(UiAction::StartUpdateInstall);
+                        }
+                        if ui
+                            .button(if ko { "🌐 릴리즈 페이지" } else { "🌐 Release Page" })
+                            .clicked()
+                        {
+                            actions.push(UiAction::OpenUpdateReleasePage(Some(
+                                rel.html_url.clone(),
+                            )));
+                        }
+                        if ui
+                            .button(if ko { "이 버전 건너뛰기" } else { "Skip Version" })
+                            .clicked()
+                        {
+                            actions.push(UiAction::SkipUpdateVersion(rel.tag_name.clone()));
+                        }
+                    });
+                }
+                UpdateUiStatus::Downloading {
+                    release,
+                    downloaded,
+                    total,
+                } => {
+                    ui.label(
+                        RichText::new(if ko {
+                            format!("⬇ {} 다운로드 및 SHA-256 무결성 검증 중…", release.tag_name)
+                        } else {
+                            format!("⬇ Downloading & verifying {}…", release.tag_name)
+                        })
+                        .strong(),
+                    );
+                    ui.add_space(4.0);
+                    let (frac, text) = match total.filter(|&t| t > 0) {
+                        Some(tot) => (
+                            (downloaded as f32 / tot as f32).clamp(0.0, 1.0),
+                            format!(
+                                "{:.1} / {:.1} MB ({:.0}%)",
+                                downloaded as f64 / (1024.0 * 1024.0),
+                                tot as f64 / (1024.0 * 1024.0),
+                                (downloaded as f64 / tot as f64) * 100.0
+                            ),
+                        ),
+                        None => (
+                            0.5,
+                            format!("{:.1} MB", downloaded as f64 / (1024.0 * 1024.0)),
+                        ),
+                    };
+                    ui.add(egui::ProgressBar::new(frac).text(text).animate(true));
+                    ui.add_space(6.0);
+                    if ui
+                        .button(
+                            RichText::new(if ko { "⏹ 다운로드 취소" } else { "⏹ Cancel" })
+                                .color(pal.critical),
+                        )
+                        .clicked()
+                    {
+                        actions.push(UiAction::CancelUpdate);
+                    }
+                }
+                UpdateUiStatus::Installed { release, outcome } => match outcome {
+                    InstallOutcome::RestartReady {
+                        launch_exe,
+                        updated_files,
+                        sha256,
+                    } => {
+                        Frame::NONE
+                            .fill(pal.safe.linear_multiply(0.14))
+                            .stroke(Stroke::new(1.2, pal.safe))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::same(10))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(
+                                    RichText::new(if ko {
+                                        format!(
+                                            "✅ {} 업데이트 설치 완료! (SHA-256 검증 통과)",
+                                            release.tag_name
+                                        )
+                                    } else {
+                                        format!(
+                                            "✅ {} installed & SHA-256 verified!",
+                                            release.tag_name
+                                        )
+                                    })
+                                    .strong()
+                                    .color(pal.safe),
+                                );
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{}: {}",
+                                        if ko { "교체된 바이너리" } else { "Updated" },
+                                        updated_files.join(", ")
+                                    ))
+                                    .size(11.5),
+                                );
+                                ui.label(
+                                    RichText::new(format!("SHA-256: {}…", &sha256[..16.min(sha256.len())]))
+                                        .monospace()
+                                        .size(10.5)
+                                        .color(pal.text_muted),
+                                );
+                            });
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            let restart_btn = egui::Button::new(
+                                RichText::new(if ko {
+                                    "🔄 지금 재시작하여 적용"
+                                } else {
+                                    "🔄 Restart Now"
+                                })
+                                .strong()
+                                .color(Color32::WHITE),
+                            )
+                            .fill(pal.safe);
+                            if ui.add(restart_btn).clicked() {
+                                actions.push(UiAction::RelaunchUpdatedApp(launch_exe));
+                            }
+                            if ui
+                                .button(if ko { "나중에 재시작" } else { "Later" })
+                                .clicked()
+                            {
+                                close_clicked = true;
+                            }
+                        });
+                    }
+                    InstallOutcome::ApkDownloaded { apk_path, sha256 } => {
+                        ui.label(
+                            RichText::new(if ko {
+                                format!("✅ {} APK 다운로드 및 SHA-256 검증 완료!", release.tag_name)
+                            } else {
+                                format!("✅ {} APK downloaded & verified!", release.tag_name)
+                            })
+                            .strong()
+                            .color(pal.safe),
+                        );
+                        ui.label(
+                            RichText::new(format!("{}", apk_path.display()))
+                                .monospace()
+                                .size(11.0),
+                        );
+                        ui.label(
+                            RichText::new(format!("SHA-256: {}…", &sha256[..16.min(sha256.len())]))
+                                .monospace()
+                                .size(10.5)
+                                .color(pal.text_muted),
+                        );
+                        ui.label(if ko {
+                            "파일 관리자에서 위 APK를 탭하여 새 버전을 설치해 주세요."
+                        } else {
+                            "Tap the downloaded APK in your file manager to complete installation."
+                        });
+                    }
+                    InstallOutcome::ManualInstallNeeded {
+                        archive_path,
+                        reason,
+                        sha256,
+                    } => {
+                        ui.label(
+                            RichText::new(reason).color(pal.caution).size(12.0),
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "{}: {}",
+                                if ko { "검증된 패키지 경로" } else { "Verified archive" },
+                                archive_path.display()
+                            ))
+                            .monospace()
+                            .size(11.0),
+                        );
+                        ui.label(
+                            RichText::new(format!("SHA-256: {}…", &sha256[..16.min(sha256.len())]))
+                                .monospace()
+                                .size(10.5)
+                                .color(pal.text_muted),
+                        );
+                        ui.add_space(4.0);
+                        if ui
+                            .button(if ko { "🌐 릴리즈 페이지 열기" } else { "🌐 Open Release Page" })
+                            .clicked()
+                        {
+                            actions.push(UiAction::OpenUpdateReleasePage(Some(
+                                release.html_url,
+                            )));
+                        }
+                    }
+                },
+                UpdateUiStatus::Error(err) => {
+                    Frame::NONE
+                        .fill(pal.critical.linear_multiply(0.14))
+                        .stroke(Stroke::new(1.0, pal.critical))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::same(10))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                RichText::new(if ko {
+                                    "⚠ 업데이트 확인/설치 중 오류 발생"
+                                } else {
+                                    "⚠ Update Error"
+                                })
+                                .strong()
+                                .color(pal.critical),
+                            );
+                            ui.label(RichText::new(err).size(11.5));
+                        });
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button(if ko { "🔄 다시 시도" } else { "🔄 Retry" })
+                            .clicked()
+                        {
+                            actions.push(UiAction::CheckForUpdates { silent: false });
+                        }
+                        if ui
+                            .button(if ko { "🌐 릴리즈 페이지" } else { "🌐 Release Page" })
+                            .clicked()
+                        {
+                            actions.push(UiAction::OpenUpdateReleasePage(None));
+                        }
+                    });
+                }
+            }
+
+            ui.add_space(8.0);
+            ui.separator();
+            ui.horizontal(|ui| {
+                let mut auto = state.auto_update_check;
+                if ui
+                    .checkbox(
+                        &mut auto,
+                        if ko {
+                            "앱 시작 시 자동으로 업데이트 확인"
+                        } else {
+                            "Automatically check for updates on startup"
+                        },
+                    )
+                    .changed()
+                {
+                    state.auto_update_check = auto;
+                    actions.push(UiAction::ToggleAutoUpdateCheck(auto));
+                }
+            });
+        });
+    state.update_modal_open = open && !close_clicked;
 }
 
 fn draw_step_model_kreate(

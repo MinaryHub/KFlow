@@ -139,6 +139,9 @@ jobs:
             - **Surface Pressure CAD Mapping (`PressureSurface`)**, **Gradient-Guarded Iso-Contours**, **3D Velocity Vector Arrows (`→`)**, **3D Inlet/Outlet Boundary Cones**, **Active-Field 3D Peak Beacon (`Peak`)**, and **Interactive 3D XYZ Orientation Triad Gizmo**
           - **Production Engineering Suite**:
             - Async Background **Parametric Sweep** (`inlet_velocity`, `fan_pressure`, `porous_resistance`, `altitude_m`) & **GCI Grid-Independence Study** (`Fast → Standard → Fine`), Compressed `.kflow` Checkpoints, 3D Virtual Flow Probes (`|u|(t)` history + Click-to-Probe), Manual Colorbar Scale Lock, Pre-Flight Diagnostics
+          - **Auto-Updater (`crates/kflow-updater`)**:
+            - Zero-OpenSSL pure-Rust `rustls` + `ring` SHA-256 verified GitHub Releases auto-updater across Windows (`.zip`), macOS (`KFlow.app`/`.zip`), Linux (`.tar.gz`), and Android (`.apk`)
+            - Background startup check, top-bar update badge, interactive modal with release notes & live MB progress bar, 1-click **"Restart Now"**, skip-version prefs, and CLI `kflowc update [--check]`
           - **Kreate Integration & MCP Server**: Live `bridge.json` sync, `kreate-collab` session follower, native `.kreate` / CAD reader, and `kflow-mcp` (stdio + Streamable HTTP) with **22** pure-fluid CFD tools
           - **Included Builds**: Windows x86_64 (`.zip`), macOS Apple Silicon & Intel (`.dmg` / `.zip`), Linux x86_64 (`.tar.gz`), Android arm64-v8a Vulkan (`.apk`), and `SHA256SUMS.txt`.
           EOF

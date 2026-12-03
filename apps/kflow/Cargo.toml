@@ -21,6 +21,7 @@ kflow-solver.workspace = true
 kflow-kreate.workspace = true
 kflow-render.workspace = true
 kflow-mcp-core.workspace = true
+kflow-updater.workspace = true
 
 wgpu.workspace = true
 winit.workspace = true

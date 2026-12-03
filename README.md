@@ -55,6 +55,11 @@
 
 제공 도구(22종): `get_status`, `list_presets`, `load_preset`, `list_materials`, `open_file`, `save_project`, `kreate_import_live`, `kreate_export_streamlines`, `configure_domain`, `set_boundary`, `add_box_part`, `configure_part`, `run_simulation`, `reset_simulation`, `get_summary`, `probe_point`, `manage_probes`, `run_parametric_sweep`, `run_grid_independence`, `set_view`, `capture_viewport`, `export_results`
 
+### 5. 자동 업데이트 (`crates/kflow-updater`)
+- **순수 Rust TLS + SHA-256 무결성 검증**: 외부 OpenSSL 의존성 없이 `rustls` + `ring` 기반으로 GitHub Releases 최신 버전을 확인하고, 다운로드한 패키지를 `SHA256SUMS.txt`와 대조 검증한 뒤에만 교체합니다.
+- **GUI 원클릭 업데이트**: 앱 시작 시 백그라운드 자동 확인(설정 가능), 상단 리본 **`⬆ vX.Y.Z 업데이트`** 알림 배지 및 `🔄` 버튼, 실시간 MB 다운로드 진행률 바, 원클릭 **`지금 재시작하여 적용`**, 버전 건너뛰기 지원.
+- **플랫폼별 안전 교체**: Linux(`.tar.gz`), Windows(`.zip` 실행 중 `.old` 안전 스왑), macOS(`.zip` / `KFlow.app` 번들 스왑), Android(SHA-256 검증된 `.apk` 저장) 및 CLI `kflowc update [--check]` 지원.
+
 ---
 
 ## 빌드 방법 (Windows · macOS · Linux · Android)
@@ -63,11 +68,12 @@
 # 1. 데스크톱 앱 + MCP 서버 + 헤드리스 CLI 빌드
 cargo build --release -p kflow -p kflow-mcp -p kflowc
 
-# 2. 테스트 · 유체 검증 · 스윕 · 격자 독립성 CLI 실행
+# 2. 테스트 · 유체 검증 · 스윕 · 격자 독립성 · 자동 업데이트 CLI 실행
 cargo test --workspace
 cargo run --release -p kflowc -- validate
 cargo run --release -p kflowc -- sweep --preset wind_tunnel --param inlet_velocity --values 5.0,10.0,15.0 --steps 90 --csv sweep.csv
 cargo run --release -p kflowc -- grid-study --preset wind_tunnel --steps 80 --csv grid_study.csv
+cargo run --release -p kflowc -- update --check
 
 # 3. Android arm64 APK 빌드 (Vulkan NativeActivity)
 ./scripts/build-android.sh

@@ -11,6 +11,10 @@ use kflow_solver::{
     load_checkpoint_file, run_grid_independence_study, run_parametric_sweep, save_checkpoint_file,
     FieldKind, SimulationEngine, SweepParam,
 };
+use kflow_updater::{
+    check_for_update, cleanup_previous_update, download_and_install_update, InstallOutcome,
+    TargetPlatform, UpdateCheck,
+};
 
 fn print_help() {
     println!(
@@ -19,6 +23,7 @@ fn print_help() {
          USAGE:\n\
            kflowc presets\n\
            kflowc validate\n\
+           kflowc update [--check] [--force]\n\
            kflowc run [--preset <ID> | --file <PATH>] [--steps <N>] [--grid fast|standard|fine|ultra]\n\
                       [--cpu] [--field velocity|pressure|vorticity|air_age|liquid_alpha|species_ppm]\n\
                       [--vectors] [--no-contours] [--save <OUT.kflow>] [--vtk <OUT.vtk>] [--csv <OUT.csv>] [--report <OUT.md>] [--png <OUT.png>]\n\
@@ -30,6 +35,7 @@ fn print_help() {
 }
 
 fn main() {
+    cleanup_previous_update();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
         print_help();
@@ -49,6 +55,12 @@ fn main() {
         "validate" => {
             if let Err(e) = run_validation_suite() {
                 eprintln!("VALIDATION FAILED: {e}");
+                std::process::exit(1);
+            }
+        }
+        "update" => {
+            if let Err(e) = cmd_update(&args[1..]) {
+                eprintln!("update error: {e}");
                 std::process::exit(1);
             }
         }
@@ -459,3 +471,111 @@ fn cmd_grid_study(args: &[String]) -> Result<(), String> {
     }
     Ok(())
 }
+
+fn cmd_update(args: &[String]) -> Result<(), String> {
+    let mut check_only = false;
+    let mut force = false;
+    for a in args {
+        match a.as_str() {
+            "--check" => check_only = true,
+            "--force" => force = true,
+            other => return Err(format!("unknown update flag `{other}`")),
+        }
+    }
+
+    let plat = TargetPlatform::current()
+        .map(TargetPlatform::label)
+        .unwrap_or("Unknown platform");
+    println!(
+        "[KFlow Updater] Current: v{} | Platform: {plat}",
+        env!("CARGO_PKG_VERSION")
+    );
+    println!("  Checking GitHub Releases...");
+
+    let check = check_for_update()?;
+    let release = match check {
+        UpdateCheck::UpToDate {
+            current,
+            latest,
+            html_url,
+        } => {
+            println!("  Already up to date (current v{current}, latest v{latest}).");
+            println!("  Release page: {html_url}");
+            if !force {
+                return Ok(());
+            }
+            // Re-fetch with synthetic 0.0.0 current version when --force is requested
+            let api = kflow_updater::release_api_url();
+            match kflow_updater::check_for_update_from_url(&api, "0.0.0", TargetPlatform::current())?
+            {
+                UpdateCheck::UpdateAvailable { release, .. } => release,
+                UpdateCheck::UpToDate { .. } => return Ok(()),
+            }
+        }
+        UpdateCheck::UpdateAvailable { current, release } => {
+            println!(
+                "  Update available: v{current} -> {} ({})",
+                release.tag_name, release.title
+            );
+            if let Some(asset) = &release.asset {
+                println!(
+                    "  Asset: {} ({:.1} MB)",
+                    asset.name,
+                    asset.size_bytes as f64 / (1024.0 * 1024.0)
+                );
+            }
+            println!("  Release URL: {}", release.html_url);
+            release
+        }
+    };
+
+    if check_only {
+        return Ok(());
+    }
+
+    println!("  Downloading & verifying SHA-256...");
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let mut last_pct = 200u64;
+    let outcome = download_and_install_update(&release, &cancel, |dl, total| {
+        if let Some(tot) = total.filter(|&t| t > 0) {
+            let pct = (dl * 100) / tot;
+            if pct != last_pct && (pct % 10 == 0 || pct == 100) {
+                last_pct = pct;
+                println!(
+                    "    {:>3}%  ({:.1} / {:.1} MB)",
+                    pct,
+                    dl as f64 / (1024.0 * 1024.0),
+                    tot as f64 / (1024.0 * 1024.0)
+                );
+            }
+        }
+    })?;
+
+    match outcome {
+        InstallOutcome::RestartReady {
+            launch_exe,
+            updated_files,
+            sha256,
+        } => {
+            println!("  SHA-256 verified: {sha256}");
+            println!("  Updated binaries: {}", updated_files.join(", "));
+            println!("  Installed at: {}", launch_exe.display());
+            println!("  Update complete!");
+        }
+        InstallOutcome::ApkDownloaded { apk_path, sha256 } => {
+            println!("  SHA-256 verified: {sha256}");
+            println!("  Saved APK to: {}", apk_path.display());
+        }
+        InstallOutcome::ManualInstallNeeded {
+            archive_path,
+            reason,
+            sha256,
+        } => {
+            println!("  SHA-256 verified: {sha256}");
+            println!("  Note: {reason}");
+            println!("  Verified archive saved to: {}", archive_path.display());
+        }
+    }
+    Ok(())
+}
+
