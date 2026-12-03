@@ -313,7 +313,9 @@ pub fn download_and_install_to_exe(
             .to_string()
     })?;
 
-    let tmp_dir = std::env::temp_dir().join(format!("kflow-dl-{}", std::process::id()));
+    static DL_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = DL_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_dir = std::env::temp_dir().join(format!("kflow-dl-{}-{seq}", std::process::id()));
     let _ = std::fs::create_dir_all(&tmp_dir);
     let archive_path = tmp_dir.join(&asset.name);
 

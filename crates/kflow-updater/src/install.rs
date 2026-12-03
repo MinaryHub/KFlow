@@ -149,7 +149,9 @@ pub fn install_verified_archive(
     }
 
     // Create staging directory on the SAME filesystem as target so `fs::rename` is atomic!
-    let stage_dir = check_dir.join(format!(".kflow-update-stage-{}", std::process::id()));
+    static STAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = STAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let stage_dir = check_dir.join(format!(".kflow-update-stage-{}-{seq}", std::process::id()));
     if stage_dir.exists() {
         let _ = fs::remove_dir_all(&stage_dir);
     }
