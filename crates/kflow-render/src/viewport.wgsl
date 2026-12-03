@@ -133,7 +133,7 @@ fn fs_main(in: MeshVertexOut) -> @location(0) vec4<f32> {
         return vec4<f32>(srgb_to_linear(rgb_srgb), in.color.a);
     }
 
-    // 3-point + hemisphere studio PBR-inspired lighting for CAD, CHT parts & 3D streamlines
+    // 3-point + hemisphere studio PBR-inspired lighting for CAD parts & 3D streamlines
     let n = normalize(in.normal);
     let v = normalize(cam.eye_pos.xyz - in.world_pos);
     let n2 = select(-n, n, dot(n, v) >= -0.05);

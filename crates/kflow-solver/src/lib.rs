@@ -1,4 +1,4 @@
-//! `kflow-solver`: Unified 3D Fluid Dynamics & Conjugate Heat Transfer Solver.
+//! `kflow-solver`: Pure 3D Fluid Dynamics (CFD) Solver (CPU Rayon + GPU wgpu Compute).
 
 pub mod checkpoint;
 pub mod lbm_cpu;
@@ -16,14 +16,13 @@ pub use checkpoint::{
     load_checkpoint_bytes, load_checkpoint_file, save_checkpoint_bytes, save_checkpoint_file,
     LoadedCheckpoint, ProbeHistoryPoint,
 };
-pub use lbm_cpu::{CpuSolver, LatticeScaling, MacroFields, SIGMA_SB};
+pub use lbm_cpu::{CpuSolver, LatticeScaling, MacroFields};
 pub use lbm_gpu::GpuSolver;
 pub use post::{
     compute_scalar_field, export_colored_mesh_obj, export_markdown_report, export_slice_csv,
     export_vtk, extract_isosurface_mesh, probe_at_point, streamlines_to_tube_mesh,
     summarize_simulation, trace_streamlines, ColormapKind, ColoredMesh, FieldKind,
-    PartThermalSummary, PointProbe, ProbeReading, SafetyVerdict, SimulationSummary,
-    StreamlinePoint,
+    PartFlowSummary, PointProbe, ProbeReading, SafetyVerdict, SimulationSummary, StreamlinePoint,
 };
 pub use sweep::{
     export_grid_study_csv, export_probe_history_csv, export_sweep_csv,
@@ -38,9 +37,8 @@ pub use voxel::{
 pub struct ResidualPoint {
     pub step: u64,
     pub velocity_residual: f32,
-    pub thermal_delta_c: f32,
-    pub max_temp_c: f32,
     pub max_speed_m_s: f32,
+    pub pressure_drop_pa: f32,
 }
 
 enum ActiveBackend {
@@ -64,7 +62,9 @@ impl SimulationEngine {
         let grid = VoxelGrid::build(project);
         if project.domain.backend_pref == SolverBackendPref::AutoGpu {
             if let Some((dev, queue, name)) = shared_gpu {
-                if let Ok(gpu) = GpuSolver::with_device(dev, queue, name.clone(), project, grid.clone()) {
+                if let Ok(gpu) =
+                    GpuSolver::with_device(dev, queue, name.clone(), project, grid.clone())
+                {
                     return Self {
                         backend_label: format!("GPU · {name}"),
                         backend: ActiveBackend::Gpu(Box::new(gpu)),
@@ -149,7 +149,7 @@ impl SimulationEngine {
         self.probe_history = ckpt.probe_history;
     }
 
-    /// Samples all virtual thermocouples defined in `project.probes` and appends a time-history point.
+    /// Samples all virtual flow probes defined in `project.probes` and appends a time-history point.
     pub fn record_probes(&mut self, project: &Project) {
         if project.probes.is_empty() {
             return;
@@ -163,7 +163,7 @@ impl SimulationEngine {
         let readings = project
             .probes
             .iter()
-            .map(|p| (p.id, probe_at_point(p.position, grid, fields).temperature_c))
+            .map(|p| (p.id, probe_at_point(p.position, grid, fields).speed))
             .collect::<Vec<_>>();
         if !readings.is_empty() {
             self.probe_history.push(ProbeHistoryPoint {
@@ -177,50 +177,54 @@ impl SimulationEngine {
         }
     }
 
-    /// Returns `true` when steady-state velocity and thermal residuals have stayed below tolerances
+    /// Returns `true` when steady-state velocity residual stays below tolerance
     /// for at least 3 consecutive batches after warm-up (`step >= 40`).
     pub fn is_converged(&self, project: &Project) -> bool {
-        if project.domain.transient_thermal
-            || project.domain.multiphase_vof
-            || self.step_count() < 40
-            || self.history.len() < 3
-        {
+        if project.domain.multiphase_vof || self.step_count() < 40 || self.history.len() < 3 {
             return false;
         }
-        let t_tol = project.domain.convergence_temp_tol_c.max(1e-4);
         let v_tol = project.domain.convergence_vel_tol.max(1e-5);
         self.history
             .iter()
             .rev()
             .take(3)
-            .all(|pt| pt.thermal_delta_c <= t_tol && pt.velocity_residual <= v_tol)
+            .all(|pt| pt.velocity_residual <= v_tol)
     }
 
-    pub fn step_n(&mut self, n_steps: usize, thermal_substeps: usize) -> ResidualPoint {
-        let (vel_res, th_res) = match &mut self.backend {
-            ActiveBackend::Gpu(g) => g.step_n(n_steps, thermal_substeps),
-            ActiveBackend::Cpu(c) => c.step_n(n_steps, thermal_substeps),
+    pub fn step_n(&mut self, n_steps: usize) -> ResidualPoint {
+        let vel_res = match &mut self.backend {
+            ActiveBackend::Gpu(g) => g.step_n(n_steps),
+            ActiveBackend::Cpu(c) => c.step_n(n_steps),
         };
 
         let fields = self.fields();
         let grid = self.grid();
-        let mut max_t = f32::NEG_INFINITY;
         let mut max_sp = 0.0f32;
+        let mut sum_in_p = 0.0f64;
+        let mut cnt_in = 0usize;
+        let mut sum_out_p = 0.0f64;
+        let mut cnt_out = 0usize;
         for (i, &ct) in grid.cell_type.iter().enumerate() {
-            if !(ct == CELL_SOLID && grid.fixed_temp_mask[i] == 0 && grid.conductivity[i] < 1e-4) {
-                max_t = max_t.max(fields.temperature_c[i]);
-            }
             if ct != CELL_SOLID {
                 let v = fields.velocity[i];
                 max_sp = max_sp.max((v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt());
             }
+            if ct == CELL_INLET {
+                sum_in_p += fields.pressure_pa[i] as f64;
+                cnt_in += 1;
+            } else if ct == CELL_OUTLET {
+                sum_out_p += fields.pressure_pa[i] as f64;
+                cnt_out += 1;
+            }
         }
+        let p_in = if cnt_in > 0 { (sum_in_p / cnt_in as f64) as f32 } else { 0.0 };
+        let p_out = if cnt_out > 0 { (sum_out_p / cnt_out as f64) as f32 } else { 0.0 };
+
         let pt = ResidualPoint {
             step: self.step_count(),
             velocity_residual: vel_res,
-            thermal_delta_c: th_res,
-            max_temp_c: if max_t.is_finite() { max_t } else { 0.0 },
             max_speed_m_s: max_sp,
+            pressure_drop_pa: (p_in - p_out).abs(),
         };
         self.history.push(pt);
         if self.history.len() > 2000 {

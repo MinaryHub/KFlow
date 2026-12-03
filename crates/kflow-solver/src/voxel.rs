@@ -1,13 +1,11 @@
-//! 3D Voxelizer for primitives and arbitrary Kreate / CAD triangle meshes.
+//! 3D Voxelizer for primitives and arbitrary Kreate / CAD triangle meshes (pure fluid CFD).
 //!
-//! Combines conservative surface-shell voxelization (ensuring thin sheet-metal
-//! walls, baffles, and heatsink fins never leak even when thinner than `dx`)
+//! Combines conservative surface-shell voxelization (ensuring thin walls,
+//! baffles, and guide vanes never leak even when thinner than `dx`)
 //! with X-ray parity interior classification for closed 3D solids.
 
 use glam::Vec3;
-use kflow_model::{
-    DomainConfig, FaceBoundary, PartRole, PartShape, PartThermalMode, Project,
-};
+use kflow_model::{DomainConfig, FaceBoundary, PartRole, PartShape, Project};
 use rayon::prelude::*;
 
 pub const CELL_FLUID: u8 = 0;
@@ -26,26 +24,9 @@ pub struct VoxelGrid {
     pub cell_type: Vec<u8>,
     /// Index into `Project::parts` (`u16::MAX` if domain/background fluid or boundary).
     pub part_index: Vec<u16>,
-    /// Solid or fluid base thermal conductivity `k` [W/(m·K)].
-    pub conductivity: Vec<f32>,
-    /// Orthotropic conductivity ratios `[k_xy / k_base, k_z / k_base]` (`[1.0, 1.0]` for isotropic).
-    pub k_aniso: Vec<[f32; 2]>,
-    /// Surface thermal emissivity `ε ∈ [0, 1]` on solid cells for Stefan-Boltzmann radiation.
-    pub emissivity: Vec<f32>,
-    /// Volumetric heat capacity `ρ·cp` [J/(m³·K)] for implicit transient thermal inertia.
-    pub rho_cp: Vec<f32>,
-    /// Interfacial TIM thermal contact resistance `R''_c` [m²·K/W] applied across distinct solid parts,
-    /// or external convective resistance `1/h_ext` [m²·K/W] on Robin outer walls (`part_index == u16::MAX`).
-    pub contact_res_m2k_w: Vec<f32>,
-    /// Volumetric heat source `q'''` [W/m³].
-    pub heat_source_w_m3: Vec<f32>,
-    /// Fixed temperature flag (`1` if Dirichlet fixed temperature, `0` if free).
-    pub fixed_temp_mask: Vec<u8>,
-    /// Prescribed temperature [°C] where `fixed_temp_mask == 1` or at inlets.
-    pub prescribed_temp_c: Vec<f32>,
     /// Prescribed velocity `[ux, uy, uz]` [m/s] for `CELL_INLET`, or unit thrust axis for `CELL_FAN_DISK`.
     pub prescribed_vel: Vec<[f32; 3]>,
-    /// Porous resistance `K` [1/m] for `CELL_POROUS`, or `[a_max, u_max]` for `CELL_FAN_DISK`.
+    /// Porous resistance `K` [1/m] for `CELL_POROUS`.
     pub porous_loss: Vec<f32>,
     /// Per-cell axial fan P-Q parameters `[a_max_m_s2, u_max_m_s]` for `CELL_FAN_DISK`.
     pub fan_pq: Vec<[f32; 2]>,
@@ -77,8 +58,6 @@ impl VoxelGrid {
         let [nx, ny, nz] = dims;
         let total = nx * ny * nz;
         let fluid = project.domain.fluid();
-        let fluid_rho_cp = (fluid.density * fluid.specific_heat).max(1.0);
-        let t_amb = project.domain.ambient_temp_c;
 
         let mut grid = Self {
             dims,
@@ -86,14 +65,6 @@ impl VoxelGrid {
             dx,
             cell_type: vec![CELL_FLUID; total],
             part_index: vec![u16::MAX; total],
-            conductivity: vec![fluid.thermal_conductivity; total],
-            k_aniso: vec![[1.0, 1.0]; total],
-            emissivity: vec![0.0; total],
-            rho_cp: vec![fluid_rho_cp; total],
-            contact_res_m2k_w: vec![0.0; total],
-            heat_source_w_m3: vec![0.0; total],
-            fixed_temp_mask: vec![0; total],
-            prescribed_temp_c: vec![t_amb; total],
             prescribed_vel: vec![[0.0; 3]; total],
             porous_loss: vec![0.0; total],
             fan_pq: vec![[0.0; 2]; total],
@@ -127,99 +98,21 @@ impl VoxelGrid {
                 (bhi[1] - blo[1]).max(dx),
                 (bhi[2] - blo[2]).max(dx),
             );
-            let part_rc_m2k_w = part.contact_resistance_k_cm2_w.max(0.0) * 1.0e-4;
 
             for (i, &inside) in mask.iter().enumerate() {
                 if !inside {
                     continue;
                 }
                 match &part.role {
-                    PartRole::Solid {
-                        material_id,
-                        thermal,
-                    } => {
-                        let mat = project.find_solid(material_id);
-                        let mat_rho_cp = (mat.density * mat.specific_heat).max(1.0);
-                        let mat_aniso = mat.anisotropy_ratios();
-                        let existing_is_heat = grid.heat_source_w_m3[i] > 0.0;
-                        let existing_is_fixed = grid.fixed_temp_mask[i] != 0;
-                        match thermal {
-                            PartThermalMode::Adiabatic => {
-                                if existing_is_heat || existing_is_fixed {
-                                    continue;
-                                }
-                                grid.part_index[i] = p_idx.min(u16::MAX as usize - 1) as u16;
-                                grid.cell_type[i] = CELL_SOLID;
-                                grid.prescribed_vel[i] = [0.0; 3];
-                                grid.porous_loss[i] = 0.0;
-                                grid.conductivity[i] = 1e-6;
-                                grid.k_aniso[i] = [1.0, 1.0];
-                                grid.emissivity[i] = 0.0;
-                                grid.rho_cp[i] = mat_rho_cp;
-                                grid.contact_res_m2k_w[i] = 0.0;
-                                grid.heat_source_w_m3[i] = 0.0;
-                                grid.fixed_temp_mask[i] = 0;
-                            }
-                            PartThermalMode::Conduction => {
-                                if existing_is_heat || existing_is_fixed {
-                                    grid.conductivity[i] =
-                                        grid.conductivity[i].max(mat.thermal_conductivity);
-                                    grid.emissivity[i] = grid.emissivity[i].max(mat.emissivity);
-                                    grid.contact_res_m2k_w[i] =
-                                        grid.contact_res_m2k_w[i].max(part_rc_m2k_w);
-                                    continue;
-                                }
-                                grid.part_index[i] = p_idx.min(u16::MAX as usize - 1) as u16;
-                                grid.cell_type[i] = CELL_SOLID;
-                                grid.prescribed_vel[i] = [0.0; 3];
-                                grid.porous_loss[i] = 0.0;
-                                grid.conductivity[i] = mat.thermal_conductivity;
-                                grid.k_aniso[i] = mat_aniso;
-                                grid.emissivity[i] = mat.emissivity;
-                                grid.rho_cp[i] = mat_rho_cp;
-                                grid.contact_res_m2k_w[i] = part_rc_m2k_w;
-                                grid.heat_source_w_m3[i] = 0.0;
-                                grid.fixed_temp_mask[i] = 0;
-                            }
-                            PartThermalMode::HeatPower { watts } => {
-                                grid.part_index[i] = p_idx.min(u16::MAX as usize - 1) as u16;
-                                grid.cell_type[i] = CELL_SOLID;
-                                grid.prescribed_vel[i] = [0.0; 3];
-                                grid.porous_loss[i] = 0.0;
-                                grid.conductivity[i] = mat.thermal_conductivity;
-                                grid.k_aniso[i] = mat_aniso;
-                                grid.emissivity[i] = mat.emissivity;
-                                grid.rho_cp[i] = mat_rho_cp;
-                                grid.contact_res_m2k_w[i] = part_rc_m2k_w;
-                                grid.heat_source_w_m3[i] += watts / total_part_vol.max(1e-12);
-                                grid.fixed_temp_mask[i] = 0;
-                            }
-                            PartThermalMode::FixedTemperature { temperature_c } => {
-                                grid.part_index[i] = p_idx.min(u16::MAX as usize - 1) as u16;
-                                grid.cell_type[i] = CELL_SOLID;
-                                grid.prescribed_vel[i] = [0.0; 3];
-                                grid.porous_loss[i] = 0.0;
-                                grid.conductivity[i] = mat.thermal_conductivity;
-                                grid.k_aniso[i] = mat_aniso;
-                                grid.emissivity[i] = mat.emissivity;
-                                grid.rho_cp[i] = mat_rho_cp;
-                                grid.contact_res_m2k_w[i] = part_rc_m2k_w;
-                                grid.heat_source_w_m3[i] = 0.0;
-                                grid.fixed_temp_mask[i] = 1;
-                                grid.prescribed_temp_c[i] = *temperature_c;
-                            }
-                        }
+                    PartRole::SolidObstacle { .. } => {
+                        grid.part_index[i] = p_idx.min(u16::MAX as usize - 1) as u16;
+                        grid.cell_type[i] = CELL_SOLID;
+                        grid.prescribed_vel[i] = [0.0; 3];
+                        grid.porous_loss[i] = 0.0;
                     }
-                    PartRole::SupplyFan {
-                        velocity,
-                        supply_temp_c,
-                    } => {
+                    PartRole::SupplyFan { velocity } => {
                         grid.part_index[i] = p_idx.min(u16::MAX as usize - 1) as u16;
                         grid.cell_type[i] = CELL_INLET;
-                        grid.conductivity[i] = fluid.thermal_conductivity;
-                        grid.heat_source_w_m3[i] = 0.0;
-                        grid.fixed_temp_mask[i] = 1;
-                        grid.prescribed_temp_c[i] = *supply_temp_c;
                         grid.prescribed_vel[i] = *velocity;
                     }
                     PartRole::AxialFan {
@@ -227,7 +120,6 @@ impl VoxelGrid {
                         max_pressure_pa,
                         max_flow_m3s,
                         rpm,
-                        supply_temp_c,
                     } => {
                         let iz = i / (nx * ny);
                         let rem = i - iz * (nx * ny);
@@ -260,33 +152,23 @@ impl VoxelGrid {
 
                         grid.part_index[i] = p_idx.min(u16::MAX as usize - 1) as u16;
                         grid.cell_type[i] = CELL_FAN_DISK;
-                        grid.conductivity[i] = fluid.thermal_conductivity;
                         grid.prescribed_vel[i] = ax_unit.to_array();
                         grid.fan_pq[i] = [a_max, u_max];
                         grid.fan_swirl_vel[i] = swirl.to_array();
-                        if let Some(tc) = supply_temp_c {
-                            grid.fixed_temp_mask[i] = 1;
-                            grid.prescribed_temp_c[i] = *tc;
-                        }
                     }
                     PartRole::ExhaustVent { .. } => {
                         grid.part_index[i] = p_idx.min(u16::MAX as usize - 1) as u16;
                         grid.cell_type[i] = CELL_OUTLET;
-                        grid.conductivity[i] = fluid.thermal_conductivity;
-                        grid.heat_source_w_m3[i] = 0.0;
-                        grid.fixed_temp_mask[i] = 0;
                         grid.prescribed_vel[i] = [0.0; 3];
                     }
                     PartRole::PorousFilter { loss_coeff } => {
                         grid.part_index[i] = p_idx.min(u16::MAX as usize - 1) as u16;
                         grid.cell_type[i] = CELL_POROUS;
-                        grid.conductivity[i] = fluid.thermal_conductivity;
                         grid.porous_loss[i] = *loss_coeff;
                     }
-                    PartRole::LiquidRegion { initial_temp_c } => {
+                    PartRole::LiquidRegion => {
                         if grid.cell_type[i] != CELL_SOLID {
                             grid.initial_alpha[i] = 1.0;
-                            grid.prescribed_temp_c[i] = *initial_temp_c;
                         }
                     }
                     PartRole::SpeciesSource {
@@ -301,140 +183,25 @@ impl VoxelGrid {
             }
         }
 
-        apply_wall_heat_fluxes(&mut grid, &project.domain);
-
         grid
-    }
-}
-
-fn apply_wall_heat_fluxes(grid: &mut VoxelGrid, domain: &DomainConfig) {
-    let [nx, ny, nz] = grid.dims;
-    if nx < 3 || ny < 3 || nz < 3 {
-        return;
-    }
-    let inv_dx = 1.0 / grid.dx.max(1e-6);
-
-    if let FaceBoundary::NoSlipHeatFlux { flux_w_m2 } = domain.boundaries.min_x {
-        if flux_w_m2.abs() > 1e-9 {
-            let qv = flux_w_m2 * inv_dx;
-            for iz in 1..nz - 1 {
-                for iy in 1..ny - 1 {
-                    let i = grid.idx(1, iy, iz);
-                    grid.heat_source_w_m3[i] += qv;
-                }
-            }
-        }
-    }
-    if let FaceBoundary::NoSlipHeatFlux { flux_w_m2 } = domain.boundaries.max_x {
-        if flux_w_m2.abs() > 1e-9 {
-            let qv = flux_w_m2 * inv_dx;
-            for iz in 1..nz - 1 {
-                for iy in 1..ny - 1 {
-                    let i = grid.idx(nx - 2, iy, iz);
-                    grid.heat_source_w_m3[i] += qv;
-                }
-            }
-        }
-    }
-    if let FaceBoundary::NoSlipHeatFlux { flux_w_m2 } = domain.boundaries.min_y {
-        if flux_w_m2.abs() > 1e-9 {
-            let qv = flux_w_m2 * inv_dx;
-            for iz in 1..nz - 1 {
-                for ix in 1..nx - 1 {
-                    let i = grid.idx(ix, 1, iz);
-                    grid.heat_source_w_m3[i] += qv;
-                }
-            }
-        }
-    }
-    if let FaceBoundary::NoSlipHeatFlux { flux_w_m2 } = domain.boundaries.max_y {
-        if flux_w_m2.abs() > 1e-9 {
-            let qv = flux_w_m2 * inv_dx;
-            for iz in 1..nz - 1 {
-                for ix in 1..nx - 1 {
-                    let i = grid.idx(ix, ny - 2, iz);
-                    grid.heat_source_w_m3[i] += qv;
-                }
-            }
-        }
-    }
-    if let FaceBoundary::NoSlipHeatFlux { flux_w_m2 } = domain.boundaries.min_z {
-        if flux_w_m2.abs() > 1e-9 {
-            let qv = flux_w_m2 * inv_dx;
-            for iy in 1..ny - 1 {
-                for ix in 1..nx - 1 {
-                    let i = grid.idx(ix, iy, 1);
-                    grid.heat_source_w_m3[i] += qv;
-                }
-            }
-        }
-    }
-    if let FaceBoundary::NoSlipHeatFlux { flux_w_m2 } = domain.boundaries.max_z {
-        if flux_w_m2.abs() > 1e-9 {
-            let qv = flux_w_m2 * inv_dx;
-            for iy in 1..ny - 1 {
-                for ix in 1..nx - 1 {
-                    let i = grid.idx(ix, iy, nz - 2);
-                    grid.heat_source_w_m3[i] += qv;
-                }
-            }
-        }
     }
 }
 
 fn apply_domain_boundaries(grid: &mut VoxelGrid, domain: &DomainConfig) {
     let [nx, ny, nz] = grid.dims;
-    let fluid_k = domain.fluid().thermal_conductivity;
 
     let mut apply_cell = |ix: usize, iy: usize, iz: usize, bc: &FaceBoundary| {
         let i = grid.idx(ix, iy, iz);
         match bc {
-            FaceBoundary::VelocityInlet {
-                velocity,
-                temperature_c,
-            } => {
+            FaceBoundary::VelocityInlet { velocity } => {
                 grid.cell_type[i] = CELL_INLET;
-                grid.conductivity[i] = fluid_k;
-                grid.fixed_temp_mask[i] = 1;
-                grid.prescribed_temp_c[i] = *temperature_c;
                 grid.prescribed_vel[i] = *velocity;
             }
-            FaceBoundary::PressureOutlet {
-                backflow_temp_c, ..
-            } => {
+            FaceBoundary::PressureOutlet { .. } | FaceBoundary::OpenVent => {
                 grid.cell_type[i] = CELL_OUTLET;
-                grid.conductivity[i] = fluid_k;
-                grid.fixed_temp_mask[i] = 0;
-                grid.prescribed_temp_c[i] = *backflow_temp_c;
             }
-            FaceBoundary::NaturalVent { ambient_temp_c } => {
-                grid.cell_type[i] = CELL_OUTLET;
-                grid.conductivity[i] = fluid_k;
-                grid.fixed_temp_mask[i] = 0;
-                grid.prescribed_temp_c[i] = *ambient_temp_c;
-            }
-            FaceBoundary::NoSlipAdiabatic | FaceBoundary::NoSlipHeatFlux { .. } => {
+            FaceBoundary::NoSlipWall => {
                 grid.cell_type[i] = CELL_SOLID;
-                grid.conductivity[i] = 1e-6;
-                grid.fixed_temp_mask[i] = 0;
-                grid.contact_res_m2k_w[i] = 0.0;
-            }
-            FaceBoundary::NoSlipIsothermal { temperature_c } => {
-                grid.cell_type[i] = CELL_SOLID;
-                grid.conductivity[i] = 1.0e6;
-                grid.fixed_temp_mask[i] = 1;
-                grid.prescribed_temp_c[i] = *temperature_c;
-                grid.contact_res_m2k_w[i] = 0.0;
-            }
-            FaceBoundary::NoSlipConvection {
-                h_w_m2k,
-                ambient_temp_c,
-            } => {
-                grid.cell_type[i] = CELL_SOLID;
-                grid.conductivity[i] = 1.0e6;
-                grid.fixed_temp_mask[i] = 1;
-                grid.prescribed_temp_c[i] = *ambient_temp_c;
-                grid.contact_res_m2k_w[i] = 1.0 / h_w_m2k.max(0.05);
             }
             FaceBoundary::FreeSlipSymmetry => {
                 // Handled in LBM streaming as specular reflection; remains fluid cell!
@@ -449,7 +216,7 @@ fn apply_domain_boundaries(grid: &mut VoxelGrid, domain: &DomainConfig) {
                 bc,
                 FaceBoundary::VelocityInlet { .. }
                     | FaceBoundary::PressureOutlet { .. }
-                    | FaceBoundary::NaturalVent { .. }
+                    | FaceBoundary::OpenVent
             )
         };
 
@@ -674,7 +441,6 @@ fn voxelize_trimesh(
         .enumerate()
         .for_each(|(dz, z_slice)| {
             let iz = z0 + dz;
-            // Deterministic irrational jitter prevents grazing edge double-counts.
             let rz = origin[2] + (iz as f32 + 0.501_37) * dx;
             let mut z_tris = Vec::new();
             for &(a, b, c) in &tris {
@@ -720,10 +486,8 @@ fn voxelize_trimesh(
 }
 
 fn ray_plus_x_triangle(ry: f32, rz: f32, a: Vec3, b: Vec3, c: Vec3) -> Option<f32> {
-    // Möller–Trumbore for ray origin `(0, ry, rz)` and direction `(+1, 0, 0)`.
     let e1 = b - a;
     let e2 = c - a;
-    // dir = (1, 0, 0), so pvec = dir × e2 = (0, -e2.z, e2.y)
     let pvec = Vec3::new(0.0, -e2.z, e2.y);
     let det = e1.dot(pvec);
     if det.abs() < 1e-12 {
@@ -736,12 +500,11 @@ fn ray_plus_x_triangle(ry: f32, rz: f32, a: Vec3, b: Vec3, c: Vec3) -> Option<f3
         return None;
     }
     let qvec = tvec.cross(e1);
-    let v = qvec.x * inv_det; // dir.dot(qvec) = qvec.x
+    let v = qvec.x * inv_det;
     if v < 0.0 || u + v > 1.0 {
         return None;
     }
-    let x_intersect = e2.dot(qvec) * inv_det;
-    Some(x_intersect)
+    Some(e2.dot(qvec) * inv_det)
 }
 
 fn point_triangle_dist_sq(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> f32 {

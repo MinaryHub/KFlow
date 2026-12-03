@@ -1,4 +1,4 @@
-//! `kflow`: Native 3D Fluid Dynamics & Conjugate Heat Transfer Simulator for
+//! `kflow`: Native 3D Fluid Dynamics (CFD) Simulator for
 //! Windows, macOS, Linux, and Android.
 
 #![cfg_attr(
@@ -27,7 +27,7 @@ fn main() {
             }
             "--help" | "-h" => {
                 println!(
-                    "KFlow {} — 3D Fluid Dynamics & Conjugate Heat Transfer Simulator\n\
+                    "KFlow {} — 3D Fluid Dynamics (CFD) Simulator\n\
                      Usage: kflow [project.kflow | scene.kreate | model.step|stl|obj|glb]",
                     env!("CARGO_PKG_VERSION")
                 );

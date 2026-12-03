@@ -1,11 +1,11 @@
 //! 3D Scientific & CAD Viewport Renderer (`wgpu` 29) for KFlow.
 //!
 //! Renders:
-//! - CAD / Kreate 3D parts (opaque, ghosted X-ray, or colored live by CHT surface temperature!)
+//! - CAD / Kreate 3D parts (opaque studio PBR, ghosted X-ray, or live surface pressure Δp mapping)
 //! - Domain bounding box, floor grid, and inlet/outlet direction glyphs
 //! - X / Y / Z cross-section colormap slice plane with iso-contour lines
-//! - 3D lit streamline tubes & animated Lagrangian tracer particles
-//! - Semi-transparent thermal / vortex iso-surfaces
+//! - 3D lit streamline tubes, velocity vector arrows & animated Lagrangian tracer particles
+//! - Semi-transparent velocity / vorticity / VOF iso-surfaces
 //! - Offscreen headless PNG export (for `kflow-mcp` `capture_viewport` & CLI verification)
 
 use std::io::Cursor;
@@ -42,11 +42,11 @@ impl SliceAxis {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum PartShadeMode {
-    /// Colors conducting/heating solids directly by their CHT temperature!
+    /// Displays sleek studio CAD material colors cleanly
     #[default]
-    ThermalSurface,
-    /// Displays CAD material colors cleanly
-    MaterialSolid,
+    SolidCad,
+    /// Maps local fluid surface gauge pressure Δp onto solid obstacle faces
+    PressureSurface,
     /// Translucent X-ray parts so internal flow & streamlines shine through
     TranslucentXray,
 }
@@ -56,7 +56,7 @@ fn default_true() -> bool {
 }
 
 fn default_scale_max() -> f32 {
-    100.0
+    20.0
 }
 
 fn default_slice_opacity() -> f32 {
@@ -88,7 +88,7 @@ pub struct ViewportSettings {
     #[serde(default = "default_true")]
     pub show_probes: bool,
     #[serde(default = "default_true")]
-    pub show_hotspot: bool,
+    pub show_peak: bool,
     #[serde(default)]
     pub active_probe: Option<[f32; 3]>,
     #[serde(default)]
@@ -104,8 +104,8 @@ pub struct ViewportSettings {
 impl Default for ViewportSettings {
     fn default() -> Self {
         Self {
-            field: FieldKind::Temperature,
-            colormap: ColormapKind::Thermal,
+            field: FieldKind::VelocityMag,
+            colormap: ColormapKind::Turbo,
             show_slice: true,
             slice_axis: SliceAxis::Y,
             slice_pos: 0.5,
@@ -117,14 +117,14 @@ impl Default for ViewportSettings {
             show_particles: true,
             show_isosurface: false,
             iso_level_norm: 0.55,
-            part_mode: PartShadeMode::ThermalSurface,
+            part_mode: PartShadeMode::SolidCad,
             show_domain_box: true,
             show_probes: true,
-            show_hotspot: true,
+            show_peak: true,
             active_probe: None,
             scale_lock: false,
-            scale_min: 20.0,
-            scale_max: 100.0,
+            scale_min: 0.0,
+            scale_max: 20.0,
             dark_background: true,
             selected_part_id: None,
         }
@@ -374,8 +374,8 @@ pub struct SceneGeometryBuffers {
     line_verts: Vec<GpuVertex>,
     pub field_min: f32,
     pub field_max: f32,
-    pub hotspot_pos: Option<[f32; 3]>,
-    pub hotspot_temp_c: f32,
+    pub peak_pos: Option<[f32; 3]>,
+    pub peak_value: f32,
     pub streamline_mesh: ColoredMesh,
 }
 
@@ -420,23 +420,21 @@ pub fn build_scene_geometry(
     let nu_phys = project.domain.fluid().kinematic_viscosity;
     let (scalar, auto_f_min, auto_f_max) =
         compute_scalar_field(settings.field, grid, fields, nu_phys);
-    let (_, auto_t_min, auto_t_max) =
-        compute_scalar_field(FieldKind::Temperature, grid, fields, nu_phys);
+    let (_, auto_v_min, auto_v_max) =
+        compute_scalar_field(FieldKind::VelocityMag, grid, fields, nu_phys);
+    let (_, auto_p_min, auto_p_max) =
+        compute_scalar_field(FieldKind::Pressure, grid, fields, nu_phys);
     let (f_min, f_max) = if settings.scale_lock && settings.scale_max > settings.scale_min + 1e-4 {
         (settings.scale_min, settings.scale_max)
     } else {
         (auto_f_min, auto_f_max)
     };
-    let (t_min, t_max) = if settings.scale_lock
-        && settings.field == FieldKind::Temperature
-        && settings.scale_max > settings.scale_min + 1e-4
-    {
-        (settings.scale_min, settings.scale_max)
-    } else {
-        (auto_t_min, auto_t_max)
-    };
     let f_span = (f_max - f_min).abs().max(1e-6);
-    let t_span = (t_max - t_min).abs().max(1e-6);
+    let v_min = auto_v_min;
+    let v_max = auto_v_max;
+    let v_span = (v_max - v_min).abs().max(1e-6);
+    let p_min = auto_p_min;
+    let p_span = (auto_p_max - auto_p_min).abs().max(1e-6);
 
     let mut opaque_verts = Vec::new();
     let mut opaque_indices = Vec::new();
@@ -444,7 +442,7 @@ pub fn build_scene_geometry(
     let mut alpha_indices = Vec::new();
     let mut line_verts = Vec::new();
 
-    // 1. CAD / Scene Parts (subdivided smooth thermal mapping + crisp CAD crease edges)
+    // 1. CAD / Scene Parts (studio solid CAD or surface-pressure Cp mapping + crisp CAD crease edges)
     let crease_col = if settings.dark_background {
         [0.06, 0.08, 0.12, 0.52]
     } else {
@@ -453,15 +451,15 @@ pub fn build_scene_geometry(
     for part in project.parts.iter().filter(|p| p.visible) {
         let selected = settings.selected_part_id == Some(part.id);
 
-        // When VOF is active, render `LiquidRegion` only as an initial-state outline; the live 3D water surface is rendered dynamically below.
+        // When VOF is active, render `LiquidRegion` only as an initial-state outline; live 3D water surface is rendered dynamically below.
         if matches!(
             part.role,
-            kflow_model::PartRole::LiquidRegion { .. } | kflow_model::PartRole::SpeciesSource { .. }
+            kflow_model::PartRole::LiquidRegion | kflow_model::PartRole::SpeciesSource { .. }
         ) {
             let (blo, bhi) = part.shape.bounds();
             let col = if selected {
                 [0.98, 0.74, 0.18, 1.0]
-            } else if matches!(part.role, kflow_model::PartRole::LiquidRegion { .. }) {
+            } else if matches!(part.role, kflow_model::PartRole::LiquidRegion) {
                 [0.18, 0.62, 0.96, 0.45]
             } else {
                 [0.54, 0.86, 0.36, 0.55]
@@ -471,8 +469,8 @@ pub fn build_scene_geometry(
         }
 
         let (pos_list, nrm_list, idx_list) = tessellate_part_shape(&part.shape);
-        let translucent = settings.part_mode == PartShadeMode::TranslucentXray
-            || !matches!(part.role, kflow_model::PartRole::Solid { .. });
+        let is_solid = matches!(part.role, kflow_model::PartRole::SolidObstacle { .. });
+        let translucent = settings.part_mode == PartShadeMode::TranslucentXray || !is_solid;
         let alpha = if matches!(part.role, kflow_model::PartRole::AxialFan { .. }) {
             0.48
         } else if translucent {
@@ -496,17 +494,20 @@ pub fn build_scene_geometry(
         let base_rgb = part.display_color();
 
         for (p, n) in pos_list.iter().zip(nrm_list.iter()) {
-            let rgb = if settings.part_mode == PartShadeMode::ThermalSurface
-                && matches!(part.role, kflow_model::PartRole::Solid { .. })
-            {
-                let temp = sample_trilinear_scalar(grid, &fields.temperature_c, *p);
-                let nt = ((temp - t_min) / t_span).clamp(0.0, 1.0);
-                let c = settings.colormap.sample(nt);
-                // Crisp 84% scientific thermal + 16% CAD material identity tint
+            let rgb = if settings.part_mode == PartShadeMode::PressureSurface && is_solid {
+                // Sample fluid static gauge pressure just outside the obstacle surface along the outward normal
+                let sample_pos = [
+                    p[0] + n[0] * grid.dx * 0.85,
+                    p[1] + n[1] * grid.dx * 0.85,
+                    p[2] + n[2] * grid.dx * 0.85,
+                ];
+                let p_surf = sample_trilinear_scalar(grid, &fields.pressure_pa, sample_pos);
+                let np = ((p_surf - p_min) / p_span).clamp(0.0, 1.0);
+                let c = ColormapKind::Coolwarm.sample(np);
                 [
-                    0.84 * c[0] + 0.16 * base_rgb[0],
-                    0.84 * c[1] + 0.16 * base_rgb[1],
-                    0.84 * c[2] + 0.16 * base_rgb[2],
+                    0.82 * c[0] + 0.18 * base_rgb[0],
+                    0.82 * c[1] + 0.18 * base_rgb[1],
+                    0.82 * c[2] + 0.18 * base_rgb[2],
                 ]
             } else {
                 base_rgb
@@ -534,7 +535,6 @@ pub fn build_scene_geometry(
             target_i.push(base_idx + i);
         }
 
-        // Subtle crisp CAD edge wireframe on boxes so adjacent fins/chips separate clearly
         if let PartShape::Box { min, max } = part.shape {
             if !translucent {
                 push_box_wireframe(&mut line_verts, min, max, crease_col);
@@ -553,7 +553,7 @@ pub fn build_scene_geometry(
         }
     }
 
-    // 2. 3D Streamlines & Animated Glowing Flow Darts
+    // 2. 3D Streamlines & Animated Glowing Flow Darts (colored by flow velocity)
     let mut streamline_mesh = ColoredMesh {
         positions: Vec::new(),
         normals: Vec::new(),
@@ -563,21 +563,12 @@ pub fn build_scene_geometry(
     if settings.show_streamlines || settings.show_particles {
         let lines = trace_streamlines(grid, fields, settings.streamline_count.max(8));
         if settings.show_streamlines && !lines.is_empty() {
-            let color_by_temp = settings.field == FieldKind::Temperature;
-            let (s_min, s_max) = if color_by_temp {
-                (t_min, t_max)
-            } else {
-                let (_, vmin, vmax) =
-                    compute_scalar_field(FieldKind::VelocityMag, grid, fields, nu_phys);
-                (vmin, vmax)
-            };
             let radius = (grid.dx * 0.20).max(0.00055);
             streamline_mesh = streamlines_to_tube_mesh(
                 &lines,
                 radius,
-                color_by_temp,
-                s_min,
-                s_max,
+                v_min,
+                v_max,
                 settings.colormap,
             );
             if settings.dark_background {
@@ -607,8 +598,8 @@ pub fn build_scene_geometry(
                     let next_pt = &line[(pos_idx + 1).min(line.len() - 1)];
                     let dir = (Vec3::from_array(next_pt.pos) - Vec3::from_array(pt.pos))
                         .normalize_or_zero();
-                    let nt = ((pt.temp_c - t_min) / t_span).clamp(0.0, 1.0);
-                    let c = settings.colormap.sample(nt);
+                    let nv = ((pt.speed - v_min) / v_span).clamp(0.0, 1.0);
+                    let c = settings.colormap.sample(nv);
                     let dart_col = [
                         (c[0] * 0.45 + 0.55).min(1.0),
                         (c[1] * 0.45 + 0.55).min(1.0),
@@ -655,7 +646,7 @@ pub fn build_scene_geometry(
         );
     }
 
-    // 4. Live Dynamic 3D VOF Free-Surface Water Iso-Mesh (always visible when multiphase_vof is on)
+    // 4. Live Dynamic 3D VOF Free-Surface Water Iso-Mesh
     if project.domain.multiphase_vof {
         let water_mesh = extract_isosurface_mesh(
             &fields.liquid_alpha,
@@ -666,7 +657,7 @@ pub fn build_scene_geometry(
         append_colored_mesh(&mut alpha_verts, &mut alpha_indices, &water_mesh, 0);
     }
 
-    // 5. Optional 3D Iso-Surface (e.g. thermal plume / vortex core / CO2 cloud)
+    // 5. Optional 3D Iso-Surface (vortex core / high-speed jet / CO2 cloud)
     if settings.show_isosurface {
         let thresh = f_min + settings.iso_level_norm.clamp(0.05, 0.95) * f_span;
         let rgb = settings
@@ -704,23 +695,20 @@ pub fn build_scene_geometry(
         );
     }
 
-    // 7. Automatic Peak Thermal Hotspot 3D Beacon
+    // 7. Automatic 3D Peak Fluid Field Beacon (highlights max of active scalar field in interior fluid)
     let [nx, ny, nz] = grid.dims;
-    let mut best_t = f32::NEG_INFINITY;
+    let mut best_val = f32::NEG_INFINITY;
     let mut best_pos: Option<[f32; 3]> = None;
     for iz in 1..nz.saturating_sub(1) {
         for iy in 1..ny.saturating_sub(1) {
             for ix in 1..nx.saturating_sub(1) {
                 let i = grid.idx(ix, iy, iz);
-                if grid.cell_type[i] == CELL_SOLID
-                    && grid.fixed_temp_mask[i] == 0
-                    && grid.conductivity[i] < 1e-4
-                {
+                if grid.cell_type[i] == CELL_SOLID {
                     continue;
                 }
-                let t = fields.temperature_c[i];
-                if t > best_t {
-                    best_t = t;
+                let val = scalar[i];
+                if val.is_finite() && val > best_val {
+                    best_val = val;
                     best_pos = Some(grid.cell_center(ix, iy, iz));
                 }
             }
@@ -728,21 +716,21 @@ pub fn build_scene_geometry(
     }
     let pin_r = (grid.dx * 0.85).max(0.0018);
     let stem_h = (grid.dx * 3.0).max(0.0055);
-    let hotspot_pos = if best_t > project.domain.ambient_temp_c + 1.5 {
+    let peak_pos = if best_val.is_finite() && best_val > f_min + f_span * 0.05 {
         best_pos
     } else {
         None
     };
-    if settings.show_hotspot {
-        if let Some(hp) = hotspot_pos {
+    if settings.show_peak {
+        if let Some(hp) = peak_pos {
             let p = Vec3::from_array(hp);
-            let hot_col = [1.0, 0.28, 0.14, 1.0];
-            let crown_col = [1.0, 0.56, 0.18, 1.0];
+            let peak_col = [1.0, 0.36, 0.18, 1.0];
+            let crown_col = [1.0, 0.64, 0.20, 1.0];
             let arm = pin_r * 1.9;
             let crown_z = (p.z + stem_h * 1.6).max(project.domain.max[2] + grid.dx * 0.6);
             let crown = Vec3::new(p.x, p.y, crown_z);
-            push_line(&mut line_verts, (p - Vec3::X * arm).to_array(), (p + Vec3::X * arm).to_array(), hot_col);
-            push_line(&mut line_verts, (p - Vec3::Y * arm).to_array(), (p + Vec3::Y * arm).to_array(), hot_col);
+            push_line(&mut line_verts, (p - Vec3::X * arm).to_array(), (p + Vec3::X * arm).to_array(), peak_col);
+            push_line(&mut line_verts, (p - Vec3::Y * arm).to_array(), (p + Vec3::Y * arm).to_array(), peak_col);
             push_line(&mut line_verts, p.to_array(), crown.to_array(), crown_col);
             push_arrow_diamond(
                 &mut opaque_verts,
@@ -750,7 +738,7 @@ pub fn build_scene_geometry(
                 p,
                 Vec3::Z,
                 pin_r * 0.72,
-                hot_col,
+                peak_col,
                 3,
             );
             push_arrow_diamond(
@@ -759,13 +747,13 @@ pub fn build_scene_geometry(
                 crown,
                 -Vec3::Z,
                 pin_r * 0.92,
-                hot_col,
+                peak_col,
                 3,
             );
         }
     }
 
-    // 8. 3D Virtual Thermocouple Monitor Probes & Click-to-Probe Reticle
+    // 8. 3D Virtual Anemometer / Pressure Monitor Probes & Click-to-Probe Reticle
     if settings.show_probes {
         let pin_col = [0.12, 0.94, 0.90, 1.0];
         let tip_col = [1.0, 0.84, 0.22, 1.0];
@@ -848,8 +836,8 @@ pub fn build_scene_geometry(
         line_verts,
         field_min: f_min,
         field_max: f_max,
-        hotspot_pos,
-        hotspot_temp_c: if best_t.is_finite() { best_t } else { 0.0 },
+        peak_pos,
+        peak_value: if best_val.is_finite() { best_val } else { 0.0 },
         streamline_mesh,
     }
 }
@@ -892,7 +880,7 @@ fn append_slice_plane(
     let alpha = settings.slice_opacity.clamp(0.15, 0.98);
 
     let cell_color = |idx: usize| -> ([f32; 4], [f32; 2]) {
-        if settings.field != FieldKind::Temperature && grid.cell_type[idx] == CELL_SOLID {
+        if grid.cell_type[idx] == CELL_SOLID {
             return ([0.14, 0.17, 0.22, alpha * 0.45], [0.0, 1.0]);
         }
         let s = ((scalar[idx] - f_min) / f_span).clamp(0.0, 1.0);
@@ -1196,7 +1184,7 @@ fn push_arrow_diamond(
 fn tessellate_part_shape(shape: &PartShape) -> (Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<u32>) {
     match shape {
         PartShape::Box { min, max } => {
-            // Subdivide each face into 6×6 quads so ThermalSurface CHT gradients render silky-smooth
+            // Subdivide each face into 6×6 quads so PressureSurface gradients render silky-smooth
             const SUB: usize = 6;
             let mut pos = Vec::with_capacity(6 * (SUB + 1) * (SUB + 1));
             let mut nrm = Vec::with_capacity(6 * (SUB + 1) * (SUB + 1));
@@ -1471,12 +1459,12 @@ fn push_boundary_glyphs(
 
     for (bc, orig, u_vec, v_vec, inward_n) in faces {
         let (dir, col, is_inlet) = match bc {
-            FaceBoundary::VelocityInlet { velocity, .. } => {
+            FaceBoundary::VelocityInlet { velocity } => {
                 let d = Vec3::from_array(*velocity).normalize_or_zero();
                 let d = if d.length_squared() > 0.1 { d } else { inward_n };
                 (d, [0.16, 0.86, 0.96, 1.0], true)
             }
-            FaceBoundary::PressureOutlet { .. } | FaceBoundary::NaturalVent { .. } => {
+            FaceBoundary::PressureOutlet { .. } | FaceBoundary::OpenVent => {
                 (-inward_n, [0.96, 0.56, 0.24, 0.90], false)
             }
             _ => continue,

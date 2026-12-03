@@ -1,4 +1,4 @@
-//! KFlow on Android: runs the full native Rust wgpu + egui 3D CFD & CHT simulator
+//! KFlow on Android: runs the full native Rust wgpu + egui 3D CFD simulator
 //! directly on Vulkan inside an Android NativeActivity (`libkflow_android.so`).
 
 #![cfg(target_os = "android")]

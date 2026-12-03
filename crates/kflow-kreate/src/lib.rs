@@ -11,7 +11,7 @@ use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
-use kflow_model::{PartRole, PartShape, PartThermalMode, ScenePart};
+use kflow_model::{PartRole, PartShape, ScenePart};
 use kflow_solver::{export_colored_mesh_obj, ColoredMesh};
 use kreate_collab::client::{Connection, Incoming};
 use kreate_collab::wire::Msg;
@@ -76,7 +76,6 @@ pub fn parts_from_document(
                 source_label: source_label.to_string(),
             },
             role,
-            contact_resistance_k_cm2_w: 0.0,
         });
         next_id += 1;
     }
@@ -87,60 +86,43 @@ pub fn parts_from_document(
     Ok(parts)
 }
 
-/// Smart-infers material and thermal/flow role from Kreate object naming conventions
-/// (e.g. `"CPU_65W"`, `"Copper_Base"`, `"Supply_Fan"`, `"Exhaust_Vent"`), defaulting to Aluminum CHT solid.
+/// Smart-infers fluid CFD role from Kreate object naming conventions
+/// (e.g. `"Axial_Fan"`, `"Supply_Inlet"`, `"Exhaust_Vent"`, `"Porous_Filter"`, `"Water_Tank"`, `"CO2_Source"`),
+/// defaulting to an impermeable `SolidObstacle`.
 fn infer_role_from_name(name: &str) -> PartRole {
     let lower = name.to_ascii_lowercase();
 
     if lower.contains("exhaust") || lower.contains("outlet") || name.contains("배기") {
         return PartRole::ExhaustVent { gauge_pa: 0.0 };
     }
+    if lower.contains("axial") || lower.contains("impeller") || lower.contains("rotor") || name.contains("축류팬") {
+        return PartRole::AxialFan {
+            axis: [1.0, 0.0, 0.0],
+            max_pressure_pa: 80.0,
+            max_flow_m3s: 0.02,
+            rpm: 3000.0,
+        };
+    }
     if lower.contains("fan") || lower.contains("inlet") || lower.contains("supply") || name.contains("급기") || name.contains("팬") {
         return PartRole::SupplyFan {
             velocity: [2.5, 0.0, 0.0],
-            supply_temp_c: 22.0,
+        };
+    }
+    if lower.contains("filter") || lower.contains("porous") || lower.contains("mesh") || name.contains("필터") {
+        return PartRole::PorousFilter { loss_coeff: 20.0 };
+    }
+    if lower.contains("water") || lower.contains("liquid") || name.contains("물") || name.contains("액체") {
+        return PartRole::LiquidRegion;
+    }
+    if lower.contains("co2") || lower.contains("smoke") || lower.contains("species") || name.contains("가스") {
+        return PartRole::SpeciesSource {
+            emission_rate_ppm_m3s: 5.0,
         };
     }
 
-    let mat = if lower.contains("copper") || lower.contains("cu") || name.contains("구리") {
-        "copper_c11000"
-    } else if lower.contains("pcb") || lower.contains("fr4") || name.contains("기판") {
-        "fr4_pcb"
-    } else if lower.contains("die") || lower.contains("chip") || lower.contains("cpu") || lower.contains("gpu") || name.contains("칩") {
-        "silicon_die"
-    } else if lower.contains("steel") || lower.contains("sus") || name.contains("강") {
-        "steel_304"
-    } else if lower.contains("abs") || lower.contains("plastic") || name.contains("플라스틱") {
-        "abs_plastic"
-    } else {
-        "al_6061"
-    };
-
-    // Detect `<number>w` power tag in name, e.g. `"Heater_45W"` or `"SoC 15W"`
-    if let Some(watts) = parse_watts_tag(&lower) {
-        return PartRole::Solid {
-            material_id: mat.into(),
-            thermal: PartThermalMode::HeatPower { watts },
-        };
+    PartRole::SolidObstacle {
+        color_rgb: [0.64, 0.70, 0.78],
     }
-
-    PartRole::Solid {
-        material_id: mat.into(),
-        thermal: PartThermalMode::Conduction,
-    }
-}
-
-fn parse_watts_tag(lower: &str) -> Option<f32> {
-    for token in lower.split(|c: char| c.is_whitespace() || c == '_' || c == '-' || c == '(' || c == ')') {
-        if let Some(num_str) = token.strip_suffix('w') {
-            if let Ok(v) = num_str.parse::<f32>() {
-                if v > 0.0 && v <= 50_000.0 {
-                    return Some(v);
-                }
-            }
-        }
-    }
-    None
 }
 
 /// Reads `.kreate` or standard CAD/mesh bytes (`STEP`, `STL`, `OBJ`, `glTF/GLB`, `3MF`, `PLY`, `FBX`) into `ScenePart`s.
@@ -371,10 +353,10 @@ impl KreateBridgeClient {
         Ok((parts, note))
     }
 
-    /// Sends a 3D CFD visualization mesh (streamline tubes or thermal iso-surfaces) directly into Kreate!
+    /// Sends a 3D CFD visualization mesh (streamline tubes or fluid iso-surfaces) directly into Kreate!
     pub fn send_visual_mesh(&self, mesh: &ColoredMesh, object_name: &str) -> Result<String, String> {
         if mesh.indices.is_empty() {
-            return Err("내보낼 유선/등온면 메시가 비어 있습니다. 먼저 해석을 실행하세요.".into());
+            return Err("내보낼 유선/등치면 메시가 비어 있습니다. 먼저 해석을 실행하세요.".into());
         }
         let tmp_obj = std::env::temp_dir().join(format!("{object_name}.obj"));
         let obj_text = export_colored_mesh_obj(mesh, object_name);

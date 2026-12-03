@@ -1,4 +1,4 @@
-//! CFD & Conjugate Heat Transfer project document, geometry parts, boundaries, and `.kflow` archive I/O.
+//! Pure 3D Fluid Dynamics (CFD) project document, geometry parts, boundaries, and `.kflow` archive I/O.
 
 use std::io::{Cursor, Read, Write};
 use std::path::Path;
@@ -7,30 +7,28 @@ use serde::{Deserialize, Serialize};
 use zip::write::SimpleFileOptions;
 use zip::CompressionMethod;
 
-use crate::materials::{
-    altitude_density_factor, find_fluid, find_solid, FluidMaterial, SolidMaterial,
-};
+use crate::materials::{altitude_density_factor, find_fluid, FluidMaterial};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ScenarioCategory {
-    ElectronicsCooling,
-    IndoorHvac,
     ExternalWindTunnel,
-    InternalPipe,
+    FanTurbomachinery,
+    IndoorVentilation,
+    InternalDuct,
     MultiphaseFreeSurface,
 }
 
 impl ScenarioCategory {
     pub fn label(self, ko: bool) -> &'static str {
         match (self, ko) {
-            (Self::ElectronicsCooling, true) => "전자기기 방열 · 히트싱크",
-            (Self::ElectronicsCooling, false) => "Electronics Cooling & CHT",
-            (Self::IndoorHvac, true) => "실내 환기 · 공조 열쾌적성",
-            (Self::IndoorHvac, false) => "Indoor HVAC & Ventilation",
             (Self::ExternalWindTunnel, true) => "외부 풍동 · 공력 해석",
             (Self::ExternalWindTunnel, false) => "External Wind Tunnel",
-            (Self::InternalPipe, true) => "내부 배관 · 열교환 채널",
-            (Self::InternalPipe, false) => "Internal Pipe & Channel",
+            (Self::FanTurbomachinery, true) => "축류팬 · 회전 유동",
+            (Self::FanTurbomachinery, false) => "Axial Fan & Swirl Flow",
+            (Self::IndoorVentilation, true) => "실내 환기 · CO₂ / 공기연령",
+            (Self::IndoorVentilation, false) => "Indoor Ventilation & IAQ",
+            (Self::InternalDuct, true) => "내부 덕트 · 필터 / 배관",
+            (Self::InternalDuct, false) => "Internal Duct & Filter",
             (Self::MultiphaseFreeSurface, true) => "다상 유동 · 자유표면 수류 (VOF)",
             (Self::MultiphaseFreeSurface, false) => "Multiphase Free-Surface (VOF)",
         }
@@ -53,8 +51,8 @@ impl GridPreset {
             (Self::Fast, false) => "Fast (Real-time preview)",
             (Self::Standard, true) => "표준 (권장 균형)",
             (Self::Standard, false) => "Standard (Balanced)",
-            (Self::Fine, true) => "정밀 (핀·경계층 상세)",
-            (Self::Fine, false) => "Fine (Detailed fins/wake)",
+            (Self::Fine, true) => "정밀 (후류·경계층 상세)",
+            (Self::Fine, false) => "Fine (Detailed wake/boundary)",
             (Self::Ultra, true) => "초정밀 (GPU 고해상도)",
             (Self::Ultra, false) => "Ultra (High-res GPU)",
             (Self::Custom, true) => "사용자 직접 지정",
@@ -125,31 +123,16 @@ impl FaceId {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum FaceBoundary {
-    /// Prescribed velocity vector `[ux, uy, uz]` [m/s] and inlet fluid temperature [°C].
-    VelocityInlet {
-        velocity: [f32; 3],
-        temperature_c: f32,
-    },
-    /// Constant static gauge pressure outlet [Pa] with zero-gradient thermal outflow.
-    PressureOutlet {
-        gauge_pa: f32,
-        backflow_temp_c: f32,
-    },
-    /// No-slip wall with zero heat flux (insulated).
-    NoSlipAdiabatic,
-    /// No-slip wall held at a constant temperature [°C].
-    NoSlipIsothermal { temperature_c: f32 },
-    /// No-slip wall with external convective cooling `q'' = h_w_m2k * (T_w - ambient_temp_c)` (Robin BC).
-    NoSlipConvection {
-        h_w_m2k: f32,
-        ambient_temp_c: f32,
-    },
-    /// No-slip wall with prescribed inward surface heat flux `flux_w_m2` [W/m²] (e.g. solar load, Neumann BC).
-    NoSlipHeatFlux { flux_w_m2: f32 },
-    /// Free-slip symmetry / wind-tunnel side wall (zero normal velocity, zero shear, adiabatic).
+    /// Prescribed velocity vector `[ux, uy, uz]` [m/s].
+    VelocityInlet { velocity: [f32; 3] },
+    /// Constant static gauge pressure outlet [Pa].
+    PressureOutlet { gauge_pa: f32 },
+    /// Impermeable no-slip solid wall (`u = 0`).
+    NoSlipWall,
+    /// Free-slip symmetry / wind-tunnel outer boundary (zero normal velocity, zero shear).
     FreeSlipSymmetry,
-    /// Natural-convection open vent at ambient pressure and ambient backflow temperature.
-    NaturalVent { ambient_temp_c: f32 },
+    /// Open ambient-pressure vent (allows bidirectional inflow/outflow at 0 Pa gauge).
+    OpenVent,
 }
 
 impl FaceBoundary {
@@ -159,18 +142,12 @@ impl FaceBoundary {
             (Self::VelocityInlet { .. }, false) => "Velocity Inlet",
             (Self::PressureOutlet { .. }, true) => "압력 출구 (배기)",
             (Self::PressureOutlet { .. }, false) => "Pressure Outlet",
-            (Self::NoSlipAdiabatic, true) => "단열 벽면 (점착)",
-            (Self::NoSlipAdiabatic, false) => "Adiabatic No-Slip Wall",
-            (Self::NoSlipIsothermal { .. }, true) => "등온 벽면 (고정 온도)",
-            (Self::NoSlipIsothermal { .. }, false) => "Isothermal No-Slip Wall",
-            (Self::NoSlipConvection { .. }, true) => "외부 대류 벽면 (h_ext)",
-            (Self::NoSlipConvection { .. }, false) => "External Convection (h)",
-            (Self::NoSlipHeatFlux { .. }, true) => "열유속 벽면 (W/m²)",
-            (Self::NoSlipHeatFlux { .. }, false) => "Heat Flux Wall (W/m²)",
+            (Self::NoSlipWall, true) => "점착 벽면 (No-Slip)",
+            (Self::NoSlipWall, false) => "No-Slip Wall",
             (Self::FreeSlipSymmetry, true) => "대칭/슬립 벽면 (풍동 외벽)",
             (Self::FreeSlipSymmetry, false) => "Free-Slip / Symmetry",
-            (Self::NaturalVent { .. }, true) => "자연 통풍구 (개방 경계)",
-            (Self::NaturalVent { .. }, false) => "Open Natural Vent",
+            (Self::OpenVent, true) => "개방 통풍구 (0 Pa)",
+            (Self::OpenVent, false) => "Open Ambient Vent",
         }
     }
 }
@@ -189,16 +166,12 @@ impl Default for DomainBoundaries {
     fn default() -> Self {
         Self {
             min_x: FaceBoundary::VelocityInlet {
-                velocity: [2.0, 0.0, 0.0],
-                temperature_c: 22.0,
+                velocity: [5.0, 0.0, 0.0],
             },
-            max_x: FaceBoundary::PressureOutlet {
-                gauge_pa: 0.0,
-                backflow_temp_c: 22.0,
-            },
+            max_x: FaceBoundary::PressureOutlet { gauge_pa: 0.0 },
             min_y: FaceBoundary::FreeSlipSymmetry,
             max_y: FaceBoundary::FreeSlipSymmetry,
-            min_z: FaceBoundary::NoSlipAdiabatic,
+            min_z: FaceBoundary::NoSlipWall,
             max_z: FaceBoundary::FreeSlipSymmetry,
         }
     }
@@ -228,9 +201,6 @@ impl DomainBoundaries {
     }
 }
 
-fn default_rad_temp() -> f32 {
-    24.0
-}
 fn default_vof_density() -> f32 {
     997.0
 }
@@ -243,15 +213,6 @@ fn default_species_ppm() -> f32 {
 fn default_species_diff() -> f32 {
     1.6e-5
 }
-
-fn default_thermal_dt() -> f32 {
-    0.5
-}
-
-fn default_conv_temp_tol() -> f32 {
-    0.02
-}
-
 fn default_conv_vel_tol() -> f32 {
     0.003
 }
@@ -266,22 +227,11 @@ pub struct DomainConfig {
     /// Custom grid dimensions `[nx, ny, nz]` when `grid_preset == GridPreset::Custom`.
     pub custom_cells: [usize; 3],
     pub fluid_id: String,
-    pub ambient_temp_c: f32,
-    /// Gravity vector `[gx, gy, gz]` [m/s²]; default `[0, 0, -9.81]`.
+    /// Gravity vector `[gx, gy, gz]` [m/s²]; default `[0, 0, -9.81]` (used by VOF free-surface flow).
     pub gravity: [f32; 3],
-    /// Enables Boussinesq thermal buoyancy body force `F_b = -ρ β (T - T_amb) g`.
-    pub buoyancy_enabled: bool,
     pub turbulence: TurbulenceModel,
     /// Smagorinsky subgrid constant `C_s` (typical 0.12–0.17).
     pub smagorinsky_cs: f32,
-    /// Turbulent Prandtl number `Pr_t` (typical 0.85).
-    pub turbulent_prandtl: f32,
-    /// Enables Stefan-Boltzmann surface-to-ambient thermal radiation on solid-fluid interfaces.
-    #[serde(default)]
-    pub radiation_enabled: bool,
-    /// Far-field / enclosure radiation sink temperature `T_rad` [°C].
-    #[serde(default = "default_rad_temp")]
-    pub radiation_ambient_c: f32,
     /// Enables 3D Volume-of-Fluid (VOF) two-phase free-surface liquid tracking (`α ∈ [0, 1]`).
     #[serde(default)]
     pub multiphase_vof: bool,
@@ -300,22 +250,13 @@ pub struct DomainConfig {
     /// Molecular diffusivity `D_m` [m²/s] (CO₂ in air ≈ 1.6e-5 m²/s).
     #[serde(default = "default_species_diff")]
     pub species_diffusivity: f32,
-    /// Enables implicit Backward-Euler transient thermal inertia `ρ·cp·∂T/∂t` (false = steady-state CHT).
-    #[serde(default)]
-    pub transient_thermal: bool,
-    /// Physical thermal time step `Δt_th` [s] per solver step when `transient_thermal` is true.
-    #[serde(default = "default_thermal_dt")]
-    pub thermal_dt_s: f32,
-    /// Automatically pause solver when temperature and velocity residuals meet convergence tolerances.
+    /// Automatically pause solver when velocity residual meets convergence tolerance.
     #[serde(default)]
     pub auto_stop_converged: bool,
-    /// Max temperature change tolerance per step [°C] for steady convergence.
-    #[serde(default = "default_conv_temp_tol")]
-    pub convergence_temp_tol_c: f32,
     /// Relative velocity L2 residual tolerance for steady convergence.
     #[serde(default = "default_conv_vel_tol")]
     pub convergence_vel_tol: f32,
-    /// Installation altitude above sea level [m] for ICAO barometric gas density derating.
+    /// Installation altitude above sea level [m] for ICAO barometric gas density scaling.
     #[serde(default)]
     pub altitude_m: f32,
     pub backend_pref: SolverBackendPref,
@@ -325,29 +266,21 @@ pub struct DomainConfig {
 impl Default for DomainConfig {
     fn default() -> Self {
         Self {
-            min: [-0.08, -0.06, 0.0],
-            max: [0.16, 0.06, 0.08],
+            min: [-0.8, -0.7, 0.0],
+            max: [2.4, 0.7, 0.9],
             grid_preset: GridPreset::Standard,
             custom_cells: [64, 40, 32],
             fluid_id: "air_20c".into(),
-            ambient_temp_c: 24.0,
             gravity: [0.0, 0.0, -9.81],
-            buoyancy_enabled: true,
             turbulence: TurbulenceModel::SmagorinskyLes,
             smagorinsky_cs: 0.14,
-            turbulent_prandtl: 0.85,
-            radiation_enabled: false,
-            radiation_ambient_c: 24.0,
             multiphase_vof: false,
             vof_liquid_density: 997.0,
             vof_surface_tension: 0.0728,
             species_enabled: false,
             species_ambient_ppm: 420.0,
             species_diffusivity: 1.6e-5,
-            transient_thermal: false,
-            thermal_dt_s: 0.5,
             auto_stop_converged: false,
-            convergence_temp_tol_c: 0.02,
             convergence_vel_tol: 0.003,
             altitude_m: 0.0,
             backend_pref: SolverBackendPref::AutoGpu,
@@ -394,40 +327,29 @@ impl DomainConfig {
 
     pub fn fluid(&self) -> FluidMaterial {
         let mut f = find_fluid(&self.fluid_id);
-        // Apply ICAO barometric air density derating for gases (`rho < 50 kg/m³`)
+        // Apply ICAO barometric gas density derating for gases (`rho < 50 kg/m³`)
         if self.altitude_m > 1.0 && f.density < 50.0 {
             let factor = altitude_density_factor(self.altitude_m);
             f.density *= factor;
-            // Dynamic viscosity μ is pressure-independent, so kinematic viscosity ν = μ / ρ scales as 1 / factor.
             f.kinematic_viscosity /= factor;
         }
         f
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub enum PartThermalMode {
-    /// Insulated solid obstacle (`q = 0` at surface).
-    Adiabatic,
-    /// Conjugate heat transfer (passive thermally conducting solid such as heatsink fins or chassis).
-    Conduction,
-    /// Active volumetric heat generation `watts` [W] inside a solid part (e.g. CPU die, VRM, occupant).
-    HeatPower { watts: f32 },
-    /// Solid held at a fixed temperature [°C] (e.g. chiller coldplate, hot window, boiling pipe).
-    FixedTemperature { temperature_c: f32 },
+fn default_obstacle_color() -> [f32; 3] {
+    [0.64, 0.70, 0.78]
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum PartRole {
-    Solid {
-        material_id: String,
-        thermal: PartThermalMode,
+    /// Impermeable no-slip solid body / obstacle / baffle / building / chassis.
+    SolidObstacle {
+        #[serde(default = "default_obstacle_color")]
+        color_rgb: [f32; 3],
     },
-    /// Internal momentum & fresh-air supply (fixed-velocity HVAC diffuser / blower).
-    SupplyFan {
-        velocity: [f32; 3],
-        supply_temp_c: f32,
-    },
+    /// Internal momentum & fresh-air supply (fixed-velocity diffuser / blower).
+    SupplyFan { velocity: [f32; 3] },
     /// Rotating Axial Fan / Impeller Actuator Disk with P-Q performance curve (`ΔP_max`, `Q_max`) and RPM swirl.
     AxialFan {
         /// Unit flow thrust axis `[ax, ay, az]`
@@ -438,15 +360,13 @@ pub enum PartRole {
         max_flow_m3s: f32,
         /// Impeller rotational speed [RPM] generating helical downstream swirl
         rpm: f32,
-        /// Optional conditioned supply temperature [°C] (None = recirculating fan)
-        supply_temp_c: Option<f32>,
     },
     /// Internal pressure sink / return exhaust grille.
     ExhaustVent { gauge_pa: f32 },
     /// Porous medium (filter, perforated grill) with Darcy-Forchheimer loss coefficient `loss_coeff` [1/m].
     PorousFilter { loss_coeff: f32 },
     /// Initial liquid volume (`α = 1.0`) for 3D VOF free-surface / dam-break / sloshing simulation.
-    LiquidRegion { initial_temp_c: f32 },
+    LiquidRegion,
     /// Volumetric gas/contaminant emitter (e.g. CO₂ exhalation or smoke source, `ppm·m³/s`).
     SpeciesSource { emission_rate_ppm_m3s: f32 },
 }
@@ -454,53 +374,20 @@ pub enum PartRole {
 impl PartRole {
     pub fn summary_label(&self, ko: bool) -> String {
         match self {
-            Self::Solid {
-                material_id,
-                thermal,
-            } => {
-                let mat = find_solid(material_id);
-                let mat_name = if ko { &mat.name_ko } else { &mat.name_en };
-                match thermal {
-                    PartThermalMode::Adiabatic => {
-                        if ko {
-                            format!("단열 고체 ({mat_name})")
-                        } else {
-                            format!("Adiabatic Solid ({mat_name})")
-                        }
-                    }
-                    PartThermalMode::Conduction => {
-                        if ko {
-                            format!("열전도 방열체 ({mat_name})")
-                        } else {
-                            format!("Conducting Solid ({mat_name})")
-                        }
-                    }
-                    PartThermalMode::HeatPower { watts } => {
-                        if ko {
-                            format!("발열 부품 ({watts:.1} W · {mat_name})")
-                        } else {
-                            format!("Heat Source ({watts:.1} W · {mat_name})")
-                        }
-                    }
-                    PartThermalMode::FixedTemperature { temperature_c } => {
-                        if ko {
-                            format!("고정 온도 ({temperature_c:.1} °C)")
-                        } else {
-                            format!("Fixed Temp ({temperature_c:.1} °C)")
-                        }
-                    }
+            Self::SolidObstacle { .. } => {
+                if ko {
+                    "고체 장애물 / 벽체".into()
+                } else {
+                    "Solid Obstacle / Body".into()
                 }
             }
-            Self::SupplyFan {
-                velocity,
-                supply_temp_c,
-            } => {
+            Self::SupplyFan { velocity } => {
                 let speed =
                     (velocity[0].powi(2) + velocity[1].powi(2) + velocity[2].powi(2)).sqrt();
                 if ko {
-                    format!("급기 디퓨저 ({speed:.2} m/s, {supply_temp_c:.1} °C)")
+                    format!("급기 디퓨저 ({speed:.2} m/s)")
                 } else {
-                    format!("Supply Diffuser ({speed:.2} m/s, {supply_temp_c:.1} °C)")
+                    format!("Supply Diffuser ({speed:.2} m/s)")
                 }
             }
             Self::AxialFan {
@@ -528,11 +415,11 @@ impl PartRole {
                     format!("Porous Filter (K={loss_coeff:.1})")
                 }
             }
-            Self::LiquidRegion { initial_temp_c } => {
+            Self::LiquidRegion => {
                 if ko {
-                    format!("초기 액체 수조 영역 (VOF α=1, {initial_temp_c:.1} °C)")
+                    "초기 액체 수조 영역 (VOF α=1)".into()
                 } else {
-                    format!("VOF Liquid Volume (α=1, {initial_temp_c:.1} °C)")
+                    "VOF Liquid Volume (α=1)".into()
                 }
             }
             Self::SpeciesSource {
@@ -544,13 +431,6 @@ impl PartRole {
                     format!("Species Emitter ({emission_rate_ppm_m3s:.1} ppm·m³/s)")
                 }
             }
-        }
-    }
-
-    pub fn solid_material(&self) -> Option<SolidMaterial> {
-        match self {
-            Self::Solid { material_id, .. } => Some(find_solid(material_id)),
-            _ => None,
         }
     }
 }
@@ -640,7 +520,6 @@ impl PartShape {
                 (4.0 / 3.0 * std::f32::consts::PI * radius.powi(3)).max(1e-12)
             }
             Self::TriMesh { vertices, indices, .. } => {
-                // Signed tetrahedral volume for closed meshes, falling back to bounding-box fill.
                 let mut signed = 0.0f64;
                 for tri in indices {
                     let Some(&a) = vertices.get(tri[0] as usize) else { continue };
@@ -806,38 +685,23 @@ pub struct ScenePart {
     pub visible: bool,
     pub shape: PartShape,
     pub role: PartRole,
-    /// Interfacial Thermal Contact Resistance (TIM / grease / pad) `R''_c` in `[K·cm²/W]`
-    /// applied across solid–solid faces touching another distinct part (0.0 = ideal bonded contact).
-    #[serde(default)]
-    pub contact_resistance_k_cm2_w: f32,
 }
 
 impl ScenePart {
     pub fn display_color(&self) -> [f32; 3] {
         match &self.role {
-            PartRole::Solid {
-                material_id,
-                thermal,
-            } => {
-                if matches!(thermal, PartThermalMode::HeatPower { watts } if *watts > 0.0) {
-                    [0.92, 0.38, 0.22]
-                } else if matches!(thermal, PartThermalMode::FixedTemperature { .. }) {
-                    [0.24, 0.62, 0.88]
-                } else {
-                    find_solid(material_id).color_rgb
-                }
-            }
+            PartRole::SolidObstacle { color_rgb } => *color_rgb,
             PartRole::SupplyFan { .. } => [0.18, 0.72, 0.82],
             PartRole::AxialFan { .. } => [0.16, 0.62, 0.90],
             PartRole::ExhaustVent { .. } => [0.46, 0.76, 0.44],
             PartRole::PorousFilter { .. } => [0.68, 0.64, 0.46],
-            PartRole::LiquidRegion { .. } => [0.14, 0.56, 0.92],
+            PartRole::LiquidRegion => [0.14, 0.56, 0.92],
             PartRole::SpeciesSource { .. } => [0.88, 0.66, 0.20],
         }
     }
 }
 
-/// Pinned 3D virtual thermocouple / anemometer sensor probe.
+/// Pinned 3D virtual anemometer / pressure / species monitor probe.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MonitorProbe {
     pub id: u64,
@@ -851,7 +715,7 @@ pub enum WarningSeverity {
     Warning,
 }
 
-/// Pre-flight CAD/grid/boundary diagnostic warning for real-world engineering reliability.
+/// Pre-flight CAD/grid/boundary diagnostic warning for real-world CFD reliability.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SetupWarning {
     pub severity: WarningSeverity,
@@ -878,13 +742,11 @@ pub struct Project {
     pub probes: Vec<MonitorProbe>,
     #[serde(default = "default_next_probe_id")]
     pub next_probe_id: u64,
-    #[serde(default)]
-    pub custom_solids: Vec<SolidMaterial>,
 }
 
 impl Default for Project {
     fn default() -> Self {
-        crate::presets::preset_by_id("cpu_heatsink")
+        crate::presets::preset_by_id("wind_tunnel")
     }
 }
 
@@ -898,7 +760,6 @@ impl Project {
             visible: true,
             shape,
             role,
-            contact_resistance_k_cm2_w: 0.0,
         });
         id
     }
@@ -926,21 +787,6 @@ impl Project {
         Some(id)
     }
 
-    /// Returns all built-in solids plus project-specific custom solid materials.
-    pub fn all_solids(&self) -> Vec<SolidMaterial> {
-        let mut list = crate::materials::builtin_solids();
-        list.extend(self.custom_solids.iter().cloned());
-        list
-    }
-
-    /// Resolves a solid material by ID, checking project custom solids before built-ins.
-    pub fn find_solid(&self, id: &str) -> SolidMaterial {
-        if let Some(m) = self.custom_solids.iter().find(|s| s.id == id) {
-            return m.clone();
-        }
-        find_solid(id)
-    }
-
     /// Scales all parts, probes, and domain bounds uniformly (e.g. `0.001` to fix mm→m CAD imports).
     pub fn scale_all_parts(&mut self, factor: f32) {
         let f = factor.max(1e-6);
@@ -958,14 +804,14 @@ impl Project {
         }
     }
 
-    /// Pre-flight CAD scale, thin-feature grid resolution, and thermal-escape diagnostics.
+    /// Pre-flight CAD scale, thin-feature grid resolution, and flow mass-balance diagnostics.
     pub fn diagnose_setup(&self) -> Vec<SetupWarning> {
         let mut out = Vec::new();
         let d_size = self.domain.size();
         let max_dim = d_size[0].max(d_size[1]).max(d_size[2]);
         let (_, dx) = self.domain.resolved_grid();
 
-        if max_dim > 40.0 {
+        if max_dim > 150.0 {
             out.push(SetupWarning {
                 severity: WarningSeverity::Warning,
                 message_ko: format!(
@@ -1005,60 +851,38 @@ impl Project {
             });
         }
 
-        // Check if steady-state heat source exists with zero thermal escape path
-        if self.total_heat_watts() > 0.1
-            && !self.domain.transient_thermal
-            && !self.domain.radiation_enabled
-        {
-            let b = &self.domain.boundaries;
-            let faces = [&b.min_x, &b.max_x, &b.min_y, &b.max_y, &b.min_z, &b.max_z];
-            let has_face_sink = faces.iter().any(|f| {
-                !matches!(
-                    f,
-                    FaceBoundary::NoSlipAdiabatic
-                        | FaceBoundary::FreeSlipSymmetry
-                        | FaceBoundary::NoSlipHeatFlux { .. }
-                )
+        // Check if an inflow exists without any pressure outlet / exhaust vent
+        let b = &self.domain.boundaries;
+        let faces = [&b.min_x, &b.max_x, &b.min_y, &b.max_y, &b.min_z, &b.max_z];
+        let has_inflow = faces
+            .iter()
+            .any(|f| matches!(f, FaceBoundary::VelocityInlet { .. }))
+            || self
+                .parts
+                .iter()
+                .filter(|p| p.visible)
+                .any(|p| matches!(p.role, PartRole::SupplyFan { .. }));
+        let has_outlet = faces
+            .iter()
+            .any(|f| matches!(f, FaceBoundary::PressureOutlet { .. } | FaceBoundary::OpenVent))
+            || self
+                .parts
+                .iter()
+                .filter(|p| p.visible)
+                .any(|p| matches!(p.role, PartRole::ExhaustVent { .. }));
+        if has_inflow && !has_outlet {
+            out.push(SetupWarning {
+                severity: WarningSeverity::Warning,
+                message_ko: "유입(급기) 경계는 있으나 압력 출구 또는 배기구가 없습니다. 질량 보존을 위해 최소 1개 출구를 설정하세요.".into(),
+                message_en: "Inflow boundary present with no Pressure Outlet or Exhaust Vent — add at least one outlet for mass conservation.".into(),
+                suggest_mm_to_m: false,
             });
-            let has_part_sink = self.parts.iter().filter(|p| p.visible).any(|p| {
-                matches!(
-                    p.role,
-                    PartRole::SupplyFan { .. }
-                        | PartRole::ExhaustVent { .. }
-                        | PartRole::Solid {
-                            thermal: PartThermalMode::FixedTemperature { .. },
-                            ..
-                        }
-                )
-            });
-            if !has_face_sink && !has_part_sink {
-                out.push(SetupWarning {
-                    severity: WarningSeverity::Warning,
-                    message_ko: "발열 부품이 있으나 모든 외벽이 단열 상태입니다. 외부 대류(h_ext), 통풍구, 또는 복사 냉각을 설정하세요.".into(),
-                    message_en: "Heat source present with all outer walls adiabatic — add external convection (h), vents, or radiation.".into(),
-                    suggest_mm_to_m: false,
-                });
-            }
         }
 
         out
     }
 
-    pub fn total_heat_watts(&self) -> f32 {
-        self.parts
-            .iter()
-            .filter(|p| p.visible)
-            .map(|p| match &p.role {
-                PartRole::Solid {
-                    thermal: PartThermalMode::HeatPower { watts },
-                    ..
-                } => *watts,
-                _ => 0.0,
-            })
-            .sum()
-    }
-
-    /// Auto-fits a padded wind-tunnel or thermal-enclosure domain around all visible parts.
+    /// Auto-fits a padded wind-tunnel or flow-channel domain around all visible parts.
     pub fn fit_domain_around_parts(&mut self, upstream_pad: f32, downstream_pad: f32, side_pad: f32) {
         let mut lo = [f32::INFINITY; 3];
         let mut hi = [f32::NEG_INFINITY; 3];
@@ -1102,7 +926,8 @@ impl Project {
 
             let manifest = serde_json::json!({
                 "format": "kflow",
-                "version": 1,
+                "version": 2,
+                "mode": "fluid_only",
                 "generator": format!("KFlow {}", env!("CARGO_PKG_VERSION")),
             });
             zip.start_file("manifest.json", opts)
@@ -1120,7 +945,6 @@ impl Project {
     }
 
     pub fn load_bytes(bytes: &[u8]) -> Result<Self, String> {
-        // Accept either `.kflow` zip container or raw `project.json` for easy scripting.
         if bytes.starts_with(b"PK") {
             let mut archive =
                 zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| e.to_string())?;

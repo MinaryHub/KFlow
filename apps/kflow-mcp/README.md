@@ -1,6 +1,6 @@
 # kflow-mcp
 
-KFlow 3D 유체역학(CFD) & 열유동(CHT) 시뮬레이터를 **Claude Code · Claude Desktop · Cursor · Google Antigravity** 등 모든 MCP 호환 AI 에이전트에서 직접 제어하는 Model Context Protocol 서버입니다.
+KFlow 순수 **3D 유체역학(CFD) 시뮬레이터**를 **Claude Code · Claude Desktop · Cursor · Google Antigravity** 등 모든 MCP 호환 AI 에이전트에서 직접 제어하는 Model Context Protocol 서버입니다.
 
 ## 동작 모드
 
@@ -26,19 +26,20 @@ claude mcp add kflow -- /path/to/kflow-mcp
 }
 ```
 
-## 주요 MCP 도구 (19종)
+## 주요 MCP 도구 (22종)
 
 | 도구 | 설명 |
 |---|---|
 | `get_status` | 현재 프로젝트, 격자 크기, 유체, 부품 목록, GPU/CPU 백엔드 조회 |
-| `list_presets` / `load_preset` | 6종 기본 프리셋(CPU 방열판, 함체 자연대류, 실내 HVAC, 수랭 콜드플레이트, 외부 풍동, Rayleigh-Bénard) 로드 |
-| `list_materials` | 내장 유체(7종) 및 고체 CHT 재료(9종) 물성치 조회 |
-| `open_file` / `save_project` | `.kflow`, `.kreate`, `.step`, `.stl`, `.obj`, `.glb`, `.3mf`, `.ply`, `.fbx` 열기 및 저장 |
+| `list_presets` / `load_preset` | 6종 유체 프리셋(외부 풍동, 축류팬 덕트, 댐 붕괴 수조, 실내 환기·CO₂, 배관 매니폴드, 도심 빌딩풍) 로드 |
+| `list_materials` | 내장 작동 유체(6종: 공기, 물, 해수, 글리콜, 유압유, 헬륨) 물성치 조회 |
+| `open_file` / `save_project` | `.kflow`, `.kreate`, `.step`, `.stl`, `.obj`, `.glb`, `.3mf`, `.ply`, `.fbx` 열기 및 체크포인트 저장 |
 | `kreate_import_live` | 실행 중인 Kreate에서 전체 또는 선택 부품 3D 형상 가져오기 |
 | `kreate_export_streamlines` | 계산된 3D 컬러 유선(Streamlines)을 Kreate 씬으로 전송 |
-| `configure_domain` / `set_boundary` | 유체, 격자 해상도, 난류 LES, 부력, 외곽 6면 경계조건 설정 |
-| `add_box_part` / `configure_part` | 부품 추가, 재료·발열량(W)·고정온도·급기 팬 설정 |
-| `run_simulation` / `reset_simulation` | 3D LBM + CHT 솔버 실행 및 잔차/요약 반환 |
-| `get_summary` / `probe_point` | 최고 온도, `Rθ`, `Nu/Re/Ra`, `ΔP`, `Cd/Cl`, `ACH`, 정체 구역, 임의 좌표 프로브 |
-| `set_view` / `capture_viewport` | 3D 뷰포트 필드/단면/카메라 제어 및 PNG 스크린샷 반환 |
-| `export_results` | `.vtk` (ParaView), `.csv`, `.obj`, `.md` 공학 보고서 내보내기 |
+| `configure_domain` / `set_boundary` | 유체, 고도(ICAO), 격자 해상도, 난류 LES, VOF/CO₂, 외곽 6면 유동 경계조건 설정 |
+| `add_box_part` / `configure_part` | 장애물, 급기구, 회전 축류팬(P-Q + RPM), 배기구, 다공성 필터, VOF 액체, CO₂ 발생원 설정 |
+| `run_simulation` / `reset_simulation` | 3D D3Q19 LBM + Smagorinsky LES 유체 솔버 실행 및 잔차/요약 반환 |
+| `get_summary` / `probe_point` / `manage_probes` | 최대 유속, 정압 강하 `ΔP`, `Cd/Cl`, `Re`, `CFM`, `ACH`, 공기연령, CO₂, VOF, 가상 유동 센서 제어 |
+| `run_parametric_sweep` / `run_grid_independence` | 파라메트릭 유동 스윕(`inlet_velocity`, `fan_pressure`, `porous_resistance`, `altitude_m`) 및 Roache GCI 격자 검증 |
+| `set_view` / `capture_viewport` | 3D 뷰포트 필드(`velocity`, `pressure`, `vorticity`, `q_criterion`, `eddy_viscosity`, `air_age`, `vof`, `species`), 벡터, 표면 압력, 카메라 제어 및 PNG 반환 |
+| `export_results` | `.vtk` (ParaView), `.csv`, `.obj`, `.md` 유체 공학 보고서 내보내기 |

@@ -27,7 +27,7 @@ fn test_mcp_full_cfd_workflow() {
     let list = tools["result"]["tools"].as_array().expect("tools array");
     assert!(list.len() >= 22, "expected >= 22 MCP tools, got {}", list.len());
 
-    // 3. Load room HVAC preset on Fast grid + run 40 steps
+    // 3. Load room ventilation preset on Fast grid + run 40 steps
     let load = router
         .handle_jsonrpc(&json!({
             "jsonrpc": "2.0",
@@ -35,7 +35,7 @@ fn test_mcp_full_cfd_workflow() {
             "method": "tools/call",
             "params": {
                 "name": "load_preset",
-                "arguments": { "preset_id": "room_hvac" }
+                "arguments": { "preset_id": "room_ventilation" }
             }
         }))
         .expect("load reply");
@@ -61,7 +61,7 @@ fn test_mcp_full_cfd_workflow() {
             "method": "tools/call",
             "params": {
                 "name": "run_simulation",
-                "arguments": { "steps": 40, "thermal_substeps": 3 }
+                "arguments": { "steps": 40 }
             }
         }))
         .expect("run reply");
@@ -69,9 +69,9 @@ fn test_mcp_full_cfd_workflow() {
     let txt = run["result"]["content"][0]["text"].as_str().unwrap();
     let val: serde_json::Value = serde_json::from_str(txt).unwrap();
     assert_eq!(val["steps_completed"], 40);
-    assert!(val["summary"]["max_temp_c"].as_f64().unwrap() > 18.0);
+    assert!(val["summary"]["max_velocity_m_s"].as_f64().unwrap() > 0.1);
 
-    // 4. Probe a room point and manage pinned virtual thermocouple probes
+    // 4. Probe a room point and manage pinned virtual anemometer probes
     let probe = router
         .handle_jsonrpc(&json!({
             "jsonrpc": "2.0",
@@ -94,7 +94,7 @@ fn test_mcp_full_cfd_workflow() {
                 "name": "manage_probes",
                 "arguments": {
                     "action": "add",
-                    "name": "Desk TC",
+                    "name": "Desk Sensor",
                     "position": [1.8, 1.4, 1.0]
                 }
             }
@@ -102,7 +102,7 @@ fn test_mcp_full_cfd_workflow() {
         .expect("add probe reply");
     assert!(add_probe["result"]["isError"].is_null());
 
-    // 5. Run a quick 2-point parametric sweep via MCP
+    // 5. Run a quick 2-point fluid parametric sweep via MCP
     let sweep = router
         .handle_jsonrpc(&json!({
             "jsonrpc": "2.0",
@@ -111,8 +111,8 @@ fn test_mcp_full_cfd_workflow() {
             "params": {
                 "name": "run_parametric_sweep",
                 "arguments": {
-                    "param": "heat_scale",
-                    "values": [0.5, 1.5],
+                    "param": "inlet_velocity",
+                    "values": [1.0, 3.0],
                     "steps": 30,
                     "fast_grid": true
                 }

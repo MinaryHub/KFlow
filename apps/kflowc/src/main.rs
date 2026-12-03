@@ -1,5 +1,5 @@
-//! `kflowc`: Headless command-line companion for batch CFD/CHT runs, file conversion,
-//! PNG rendering, VTK/CSV/Report export, and analytical validation.
+//! `kflowc`: Headless command-line companion for pure 3D Fluid Dynamics (CFD) batch runs,
+//! file conversion, PNG rendering, VTK/CSV/Report export, and validation.
 
 use std::path::Path;
 
@@ -14,14 +14,15 @@ use kflow_solver::{
 
 fn print_help() {
     println!(
-        "kflowc {} — KFlow Headless CFD & Conjugate Heat Transfer CLI\n\
+        "kflowc {} — KFlow Headless 3D Fluid Dynamics (CFD) CLI\n\
          \n\
          USAGE:\n\
            kflowc presets\n\
            kflowc validate\n\
            kflowc run [--preset <ID> | --file <PATH>] [--steps <N>] [--grid fast|standard|fine|ultra]\n\
-                      [--cpu] [--vectors] [--no-contours] [--save <OUT.kflow>] [--vtk <OUT.vtk>] [--csv <OUT.csv>] [--report <OUT.md>] [--png <OUT.png>]\n\
-           kflowc sweep [--preset <ID> | --file <PATH>] --param <inlet_velocity|heat_scale|ambient_temp_c|contact_resistance>\n\
+                      [--cpu] [--field velocity|pressure|vorticity|air_age|liquid_alpha|species_ppm]\n\
+                      [--vectors] [--no-contours] [--save <OUT.kflow>] [--vtk <OUT.vtk>] [--csv <OUT.csv>] [--report <OUT.md>] [--png <OUT.png>]\n\
+           kflowc sweep [--preset <ID> | --file <PATH>] --param <inlet_velocity|fan_pressure|porous_resistance|altitude_m>\n\
                         --values <v1,v2,...> [--steps <N>] [--full-grid] [--csv <OUT.csv>]\n\
            kflowc grid-study [--preset <ID> | --file <PATH>] [--steps <N>] [--csv <OUT.csv>]\n",
         env!("CARGO_PKG_VERSION")
@@ -78,7 +79,7 @@ fn main() {
 }
 
 fn cmd_run(args: &[String]) -> Result<(), String> {
-    let mut preset = "cpu_heatsink".to_string();
+    let mut preset = "wind_tunnel".to_string();
     let mut file_path: Option<String> = None;
     let mut steps = 160usize;
     let mut grid_override: Option<GridPreset> = None;
@@ -88,7 +89,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     let mut out_csv: Option<String> = None;
     let mut out_report: Option<String> = None;
     let mut out_png: Option<String> = None;
-    let mut field_str = "temperature".to_string();
+    let mut field_str = "auto".to_string();
     let mut show_vectors = false;
     let mut show_contours = true;
 
@@ -179,26 +180,23 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     let mut done = 0usize;
     while done < steps {
         let c = (steps - done).min(chunk);
-        let res = engine.step_n(c, 5);
+        let res = engine.step_n(c);
         engine.record_probes(&project);
         done += c;
         println!(
-            "  step {:>4}/{} | vel_res={:.4e} | dT={:.4} °C | T_max={:.2} °C | |u|_max={:.2} m/s",
-            res.step, steps, res.velocity_residual, res.thermal_delta_c, res.max_temp_c, res.max_speed_m_s
+            "  step {:>4}/{} | vel_res={:.4e} | |u|_max={:.2} m/s | dP={:.2} Pa",
+            res.step, steps, res.velocity_residual, res.max_speed_m_s, res.pressure_drop_pa
         );
     }
 
     let sum = engine.summary(&project);
     println!(
-        "[Result] Verdict: {} | Peak Temp: {:.2} °C | R_theta: {} | Nu: {:.2} | dP: {:.2} Pa | Q_rad: {:.2} W | Fan: {:.1} CFM | CO2: {:.0}/{:.0} ppm | VOF: {:.2} L",
+        "[Result] Verdict: {} | |u|_max: {:.2} m/s | dP: {:.2} Pa | Cd: {:.3} | Re: {:.0} | Fan: {:.1} CFM | CO2: {:.0}/{:.0} ppm | VOF: {:.2} L",
         sum.overall_verdict.label(false),
-        sum.max_temp_c,
-        sum.thermal_resistance_k_w
-            .map(|r| format!("{r:.4} K/W"))
-            .unwrap_or_else(|| "-".into()),
-        sum.nusselt_number,
+        sum.max_velocity_m_s,
         sum.pressure_drop_pa,
-        sum.radiation_heat_watts,
+        sum.drag_coeff_cd,
+        sum.reynolds_number,
         sum.fan_flow_cfm,
         sum.mean_species_ppm,
         sum.peak_species_ppm,
@@ -239,8 +237,10 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
             _ => {
                 if project.domain.multiphase_vof {
                     FieldKind::LiquidFraction
+                } else if project.domain.species_enabled {
+                    FieldKind::SpeciesConc
                 } else {
-                    FieldKind::Temperature
+                    FieldKind::VelocityMag
                 }
             }
         };
@@ -250,6 +250,8 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
             vs.show_particles = false;
         } else if vs.field == FieldKind::SpeciesConc {
             vs.colormap = kflow_solver::ColormapKind::Viridis;
+        } else if vs.field == FieldKind::Pressure {
+            vs.colormap = kflow_solver::ColormapKind::Coolwarm;
         }
         let mut cam = OrbitCamera::default();
         cam.fit_bounds(project.domain.min, project.domain.max);
@@ -270,44 +272,44 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
 }
 
 fn run_validation_suite() -> Result<(), String> {
-    println!("Running KFlow Multiphysics CFD & Conjugate Heat Transfer Validation Suite...");
+    println!("Running KFlow Pure 3D Fluid Dynamics (CFD) Validation Suite...");
     for id in [
-        "cpu_heatsink",
-        "pcb_enclosure",
-        "room_hvac",
         "wind_tunnel",
-        "axial_fan_server",
+        "axial_fan_duct",
         "dam_break_tank",
+        "room_ventilation",
+        "pipe_manifold",
+        "urban_wind",
     ] {
         let mut p = preset_by_id(id);
         p.domain.grid_preset = GridPreset::Fast;
         let mut sim = SimulationEngine::new(&p, None);
-        let res = sim.step_n(80, 4);
+        let res = sim.step_n(80);
         let sum = sim.summary(&p);
-        if !res.max_temp_c.is_finite() || !res.max_speed_m_s.is_finite() {
+        if !res.max_speed_m_s.is_finite() || !res.pressure_drop_pa.is_finite() {
             return Err(format!("preset `{id}` produced non-finite fields"));
         }
         println!(
-            "  [PASS] {:<18} | backend={} | T_max={:.2} °C | |u|_max={:.2} m/s | Q_rad={:.2} W | Fan={:.1} CFM | CO2={:.0} ppm | VOF={:.2} L",
+            "  [PASS] {:<18} | backend={} | |u|_max={:.2} m/s | dP={:.2} Pa | Cd={:.3} | Fan={:.1} CFM | CO2={:.0} ppm | VOF={:.2} L",
             id,
             sim.backend_label(),
-            sum.max_temp_c,
             sum.max_velocity_m_s,
-            sum.radiation_heat_watts,
+            sum.pressure_drop_pa,
+            sum.drag_coeff_cd,
             sum.fan_flow_cfm,
             sum.peak_species_ppm,
             sum.liquid_volume_liters,
         );
     }
-    println!("All validation checks passed.");
+    println!("All fluid CFD validation checks passed.");
     Ok(())
 }
 
 fn cmd_sweep(args: &[String]) -> Result<(), String> {
-    let mut preset = "cpu_heatsink".to_string();
+    let mut preset = "wind_tunnel".to_string();
     let mut file_path: Option<String> = None;
     let mut param_str = "inlet_velocity".to_string();
-    let mut values_str = "1.0,2.5,4.5".to_string();
+    let mut values_str = "5.0,10.0,15.0".to_string();
     let mut steps = 90usize;
     let mut fast_grid = true;
     let mut out_csv: Option<String> = None;
@@ -332,8 +334,9 @@ fn cmd_sweep(args: &[String]) -> Result<(), String> {
         }
     }
 
-    let param = SweepParam::from_id(&param_str)
-        .ok_or_else(|| format!("unknown --param `{param_str}` (use inlet_velocity|heat_scale|ambient_temp_c|contact_resistance)"))?;
+    let param = SweepParam::from_id(&param_str).ok_or_else(|| {
+        format!("unknown --param `{param_str}` (use inlet_velocity|fan_pressure|porous_resistance|altitude_m)")
+    })?;
     let values: Vec<f32> = values_str
         .split(',')
         .filter_map(|s| s.trim().parse::<f32>().ok())
@@ -358,31 +361,25 @@ fn cmd_sweep(args: &[String]) -> Result<(), String> {
     );
     let rows = run_parametric_sweep(&project, param, &values, steps, fast_grid);
     println!(
-        "  {:>10} | {:>9} | {:>9} | {:>9} | {:>9} | {:>8} | {:>8} | {}",
+        "  {:>10} | {:>9} | {:>9} | {:>8} | {:>8} | {:>8} | {}",
         param.unit(),
-        "T_max °C",
-        "T_fl °C",
-        "R_th K/W",
+        "|u|_max",
         "dP Pa",
-        "Q_rad W",
+        "Cd",
         "Fan CFM",
+        "Dead %",
         "Verdict"
     );
-    println!("  {}", "-".repeat(86));
+    println!("  {}", "-".repeat(78));
     for r in &rows {
-        let rt = r
-            .thermal_resistance_k_w
-            .map(|v| format!("{v:>9.4}"))
-            .unwrap_or_else(|| format!("{:>9}", "-"));
         println!(
-            "  {:>10.3} | {:>9.2} | {:>9.2} | {} | {:>9.2} | {:>8.2} | {:>8.1} | {}",
+            "  {:>10.3} | {:>9.2} | {:>9.2} | {:>8.3} | {:>8.1} | {:>7.1}% | {}",
             r.param_value,
-            r.max_temp_c,
-            r.mean_fluid_temp_c,
-            rt,
+            r.max_velocity_m_s,
             r.pressure_drop_pa,
-            r.radiation_heat_watts,
+            r.drag_coeff_cd,
             r.fan_flow_cfm,
+            r.dead_zone_pct,
             r.verdict.label(false)
         );
     }
@@ -395,7 +392,7 @@ fn cmd_sweep(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_grid_study(args: &[String]) -> Result<(), String> {
-    let mut preset = "cpu_heatsink".to_string();
+    let mut preset = "wind_tunnel".to_string();
     let mut file_path: Option<String> = None;
     let mut steps = 80usize;
     let mut out_csv: Option<String> = None;
@@ -434,29 +431,25 @@ fn cmd_grid_study(args: &[String]) -> Result<(), String> {
         }
     });
     println!(
-        "  {:<10} | {:>14} | {:>8} | {:>9} | {:>9} | {:>9} | {:>8}",
-        "Preset", "Grid", "dx (mm)", "T_max °C", "R_th K/W", "dP Pa", "GCI (%)"
+        "  {:<10} | {:>14} | {:>8} | {:>9} | {:>9} | {:>8} | {:>8}",
+        "Preset", "Grid", "dx (mm)", "|u|_max", "dP Pa", "Cd", "GCI (%)"
     );
-    println!("  {}", "-".repeat(82));
+    println!("  {}", "-".repeat(80));
     for r in &rows {
-        let rt = r
-            .thermal_resistance_k_w
-            .map(|v| format!("{v:>9.4}"))
-            .unwrap_or_else(|| format!("{:>9}", "-"));
         let gci = r
             .gci_pct
             .map(|v| format!("{v:>7.2}%"))
             .unwrap_or_else(|| format!("{:>8}", "-"));
         println!(
-            "  {:<10} | {:>3}x{:>3}x{:<4} | {:>8.2} | {:>9.2} | {} | {:>9.2} | {}",
+            "  {:<10} | {:>3}x{:>3}x{:<4} | {:>8.2} | {:>9.2} | {:>9.2} | {:>8.3} | {}",
             r.preset_label,
             r.dims[0],
             r.dims[1],
             r.dims[2],
             r.cell_size_mm,
-            r.max_temp_c,
-            rt,
+            r.max_velocity_m_s,
             r.pressure_drop_pa,
+            r.drag_coeff_cd,
             gci
         );
     }

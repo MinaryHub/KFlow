@@ -294,9 +294,14 @@ impl KFlowApp {
                         self.view.colormap = kflow_solver::ColormapKind::Turbo;
                         self.view.show_streamlines = false;
                         self.view.show_particles = false;
+                    } else if self.project.domain.species_enabled {
+                        self.view.field = kflow_solver::FieldKind::SpeciesConc;
+                        self.view.colormap = kflow_solver::ColormapKind::Turbo;
+                        self.view.show_streamlines = true;
+                        self.view.show_particles = true;
                     } else {
-                        self.view.field = kflow_solver::FieldKind::Temperature;
-                        self.view.colormap = kflow_solver::ColormapKind::Thermal;
+                        self.view.field = kflow_solver::FieldKind::VelocityMag;
+                        self.view.colormap = kflow_solver::ColormapKind::Turbo;
                         self.view.show_streamlines = true;
                         self.view.show_particles = true;
                     }
@@ -521,7 +526,7 @@ impl KFlowApp {
                     }
                 }
                 UiAction::StepOnce(n) => {
-                    self.engine.step_n(n, self.ui_state.thermal_substeps);
+                    self.engine.step_n(n);
                     self.engine.record_probes(&self.project);
                     self.summary = self.engine.summary(&self.project);
                     if let Some(ap) = self.view.active_probe {
@@ -564,13 +569,13 @@ impl KFlowApp {
                         let pr = probe_at_point(pt, self.engine.grid(), self.engine.fields());
                         self.view.active_probe = Some(pt);
                         self.ui_state.status_banner = format!(
-                            "📍 ({:.1}, {:.1}, {:.1}) mm — T = {:.2} °C, |u| = {:.2} m/s, Δp = {:.2} Pa",
+                            "📍 ({:.1}, {:.1}, {:.1}) mm — |u| = {:.2} m/s, Δp = {:.2} Pa, τ = {:.1} s",
                             pt[0] * 1000.0,
                             pt[1] * 1000.0,
                             pt[2] * 1000.0,
-                            pr.temperature_c,
                             pr.speed,
-                            pr.pressure_pa
+                            pr.pressure_pa,
+                            pr.air_age_s
                         );
                         self.ui_state.last_click_probe = Some(pr);
                         self.geom_dirty = true;
@@ -582,12 +587,12 @@ impl KFlowApp {
                             self.push_undo_snapshot(pre_ui_snapshot.clone());
                             pushed_undo_this_frame = true;
                         }
-                        let name = format!("TC-{}", self.project.next_probe_id);
+                        let name = format!("P-{}", self.project.next_probe_id);
                         self.project.add_probe(&name, pt);
                         self.engine.record_probes(&self.project);
                         self.summary = self.engine.summary(&self.project);
                         self.geom_dirty = true;
-                        self.ui_state.status_banner = format!("📍 센서 고정됨: {name}");
+                        self.ui_state.status_banner = format!("📍 유동 센서 고정됨: {name}");
                     }
                 }
                 UiAction::AddCenterProbe => {
@@ -596,12 +601,12 @@ impl KFlowApp {
                         pushed_undo_this_frame = true;
                     }
                     let c = self.project.domain.center();
-                    let name = format!("TC-{}", self.project.next_probe_id);
+                    let name = format!("P-{}", self.project.next_probe_id);
                     self.project.add_probe(&name, c);
                     self.engine.record_probes(&self.project);
                     self.summary = self.engine.summary(&self.project);
                     self.geom_dirty = true;
-                    self.ui_state.status_banner = format!("📍 중심 센서 추가됨: {name}");
+                    self.ui_state.status_banner = format!("📍 중심 유동 센서 추가됨: {name}");
                 }
                 UiAction::RemoveProbe(id) => {
                     if !pushed_undo_this_frame {
@@ -891,8 +896,7 @@ impl KFlowApp {
         self.poll_mcp_bridge();
 
         if self.ui_state.running {
-            self.engine
-                .step_n(self.ui_state.steps_per_frame, self.ui_state.thermal_substeps);
+            self.engine.step_n(self.ui_state.steps_per_frame);
             self.engine.record_probes(&self.project);
             self.summary = self.engine.summary(&self.project);
             if let Some(ap) = self.view.active_probe {
@@ -965,8 +969,8 @@ impl KFlowApp {
             );
             self.ui_state.field_min = geom.field_min;
             self.ui_state.field_max = geom.field_max;
-            self.ui_state.hotspot_pos = geom.hotspot_pos;
-            self.ui_state.hotspot_temp_c = geom.hotspot_temp_c;
+            self.ui_state.peak_pos = geom.peak_pos;
+            self.ui_state.peak_value = geom.peak_value;
             self.cached_geom = Some(geom);
             self.geom_dirty = false;
         }
@@ -1059,7 +1063,10 @@ impl ApplicationHandler<UserWake> for KFlowApp {
             return;
         }
         let attrs = Window::default_attributes()
-            .with_title(format!("KFlow {} — 3D 열·유체 시뮬레이터", env!("CARGO_PKG_VERSION")))
+            .with_title(format!(
+                "KFlow {} — 3D 유체 시뮬레이터 (CFD)",
+                env!("CARGO_PKG_VERSION")
+            ))
             .with_inner_size(LogicalSize::new(1360.0, 840.0));
         let window = Arc::new(event_loop.create_window(attrs).expect("create window"));
 

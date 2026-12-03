@@ -1,7 +1,7 @@
 //! `kflow-mcp`: Model Context Protocol server for KFlow (stdio JSON-RPC 2.0 & Streamable HTTP).
 //!
 //! Connects automatically to a running KFlow GUI window via `bridge.json`, or
-//! executes CFD & CHT simulations headlessly in-process when no GUI is open.
+//! executes 3D CFD simulations headlessly in-process when no GUI is open.
 
 use kflow_mcp_core::{serve_http, serve_stdio, McpRouter};
 

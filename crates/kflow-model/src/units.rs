@@ -1,15 +1,11 @@
-//! Safe arithmetic expression and engineering unit parser for CFD/thermal inputs.
+//! Safe arithmetic expression and engineering unit parser for pure fluid CFD inputs.
 //!
-//! Accepts plain numbers (`2.5`), expressions (`= 65 / 2` or `12 * 5.4`), and
-//! numbers with engineering units (`65 W`, `25 C`, `300 K`, `120 CFM`, `50 mm`,
-//! `2.5 m/s`, `15 L/min`, `1.2 kPa`). Never calls `eval`; parses via a small
-//! recursive-descent parser and converts to KFlow's internal SI conventions:
+//! Accepts plain numbers (`2.5`), expressions (`= 15 / 2` or `12 * 5.4`), and
+//! numbers with engineering units (`120 CFM`, `50 mm`, `2.5 m/s`, `15 L/min`, `1.2 kPa`).
+//! Converts to KFlow's internal SI conventions:
 //! - Length: `m`
 //! - Velocity: `m/s`
 //! - Volumetric flow rate: `m^3/s`
-//! - Temperature: `°C` (Celsius at UI/model boundary; solver converts `K = °C + 273.15` where needed)
-//! - Temperature difference: `K` (= `Δ°C`)
-//! - Power / Heat rate: `W`
 //! - Pressure: `Pa`
 
 use serde::{Deserialize, Serialize};
@@ -19,8 +15,6 @@ pub enum QuantityKind {
     Length,
     Velocity,
     FlowRate,
-    TemperatureC,
-    Power,
     Pressure,
     Dimensionless,
 }
@@ -31,8 +25,6 @@ impl QuantityKind {
             Self::Length => "m",
             Self::Velocity => "m/s",
             Self::FlowRate => "m³/s",
-            Self::TemperatureC => "°C",
-            Self::Power => "W",
             Self::Pressure => "Pa",
             Self::Dimensionless => "",
         }
@@ -40,16 +32,13 @@ impl QuantityKind {
 }
 
 /// Parses a user input string (with optional `=` prefix and trailing unit) into
-/// KFlow's canonical unit for `kind`.
+/// KFlow's canonical SI unit for `kind`.
 pub fn parse_quantity(input: &str, kind: QuantityKind) -> Result<f32, String> {
     let trimmed = input.trim().trim_start_matches('=').trim();
     if trimmed.is_empty() {
         return Err("empty input".into());
     }
 
-    // Split numeric expression prefix from trailing unit characters.
-    // Note: units can start after the last digit or closing parenthesis, except
-    // scientific notation `1e-5` / `1E+3`.
     let bytes = trimmed.as_bytes();
     let mut split_idx = bytes.len();
     let mut i = bytes.len();
@@ -107,19 +96,6 @@ fn convert_unit(val: f64, unit: &str, kind: QuantityKind) -> Result<f64, String>
             "l/s" => Ok(val * 1e-3),
             "cfm" => Ok(val * 0.000_471_947_45),
             _ => Err(format!("unknown flow rate unit `{unit}`")),
-        },
-        QuantityKind::TemperatureC => match u.as_str() {
-            "C" | "°C" | "℃" | "c" => Ok(val),
-            "K" | "k" => Ok(val - 273.15),
-            "F" | "°F" | "℉" | "f" => Ok((val - 32.0) * (5.0 / 9.0)),
-            _ => Err(format!("unknown temperature unit `{unit}`")),
-        },
-        QuantityKind::Power => match u.to_ascii_lowercase().as_str() {
-            "w" => Ok(val),
-            "mw" => Ok(val * 1e-3),
-            "kw" => Ok(val * 1e3),
-            "btu/h" | "btuh" => Ok(val * 0.293_071_07),
-            _ => Err(format!("unknown power unit `{unit}`")),
         },
         QuantityKind::Pressure => match u.to_ascii_lowercase().as_str() {
             "pa" => Ok(val),
@@ -258,9 +234,8 @@ mod tests {
 
     #[test]
     fn parses_units_and_expressions() {
-        assert!((parse_quantity("65 W", QuantityKind::Power).unwrap() - 65.0).abs() < 1e-5);
-        assert!((parse_quantity("= 0.065 kW", QuantityKind::Power).unwrap() - 65.0).abs() < 1e-4);
-        assert!((parse_quantity("300 K", QuantityKind::TemperatureC).unwrap() - 26.85).abs() < 1e-2);
+        assert!((parse_quantity("1.5 kPa", QuantityKind::Pressure).unwrap() - 1500.0).abs() < 1e-3);
+        assert!((parse_quantity("120 CFM", QuantityKind::FlowRate).unwrap() - 0.0566337).abs() < 1e-4);
         assert!((parse_quantity("50 mm", QuantityKind::Length).unwrap() - 0.05).abs() < 1e-6);
         assert!((parse_quantity("36 km/h", QuantityKind::Velocity).unwrap() - 10.0).abs() < 1e-4);
         assert!(

@@ -127,21 +127,19 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_name }}
         run: |
-          echo "### KFlow ${TAG} — 3D Multiphysics CFD & Production Thermal Engineering Simulator" > RELEASE_NOTES.md
+          echo "### KFlow ${TAG} — Pure 3D Fluid Dynamics (CFD) Simulator" > RELEASE_NOTES.md
           cat >> RELEASE_NOTES.md <<'EOF'
 
-          - **Studio 3D Visualization Upgrade (v0.4.0)**:
-            - **True Linear PBR Studio Lighting + ACES Filmic Tone Mapping** with deep radial studio vignette backdrop (eliminates sRGB double-gamma washout)
-            - **Hardware 4× MSAA Anti-Aliasing** across all opaque, translucent, slice, and wireframe render pipelines
-            - **Smooth Subdivided Thermal CAD Surfaces** (`6×6` face subdivision + trilinear temperature sampling + closed cylinder end-caps + crisp CAD crease edges)
-            - **Gradient-Guarded Major & Minor Iso-Contours** (16 minor + 4 adaptive-contrast major bands) & adjustable **Slice Opacity** slider
-            - **3D Velocity Vector Arrows** (`벡터(→)` / `--vectors`), **3D Inlet/Outlet Boundary Cones** across all 6 domain faces, and high-visibility cold/hot **3D Streamlines + Emissive Flow Darts**
-            - **Automatic 3D Peak Thermal Hotspot Beacon (`T_max`)** with elevated crown pin & floating `"Peak XX.X °C"` viewport pill
-            - **Interactive 3D XYZ Orientation Triad Gizmo** with live camera rotation and quick-snap `ISO / F / R / T` buttons
-          - **Multiphysics Solver (CPU + GPU)**: 3D D3Q19 Regularized LBM + Smagorinsky LES + Harmonic-Interface CHT + Stefan-Boltzmann Radiation + Rotating Axial Fan (P-Q + Swirl) + 3D MULES VOF + CSF Surface Tension + CO₂ Species Transport
-          - **Production Engineering Suite (v0.2.0 – v0.3.0)**: Async Background Workers (Parametric Sweep & GCI Grid-Independence Study), Compressed `.kflow` Checkpoints, Orthotropic PCB Conductivity & Custom Materials, Robin/Neumann Wall BCs, Transient Thermal Inertia, TIM Contact Resistance, 3D Virtual Thermocouples & Click-to-Probe, Manual Colorbar Scale Lock, Altitude Derating, Pre-Flight Diagnostics
-          - **Kreate Integration**: Live `bridge.json` sync, `kreate-collab` session follower, and native `.kreate` / CAD reader
-          - **MCP Server**: `kflow-mcp` (stdio JSON-RPC 2.0 + Streamable HTTP) with **22** CFD/probe/sweep/grid-study/viewport tools
+          - **Pure 3D Fluid Dynamics (CFD) Focus**:
+            - Dedicated, streamlined 3D fluid-only solver and UI (all thermal/CHT/radiation/temperature code removed — >60% leaner voxel RAM & 9-binding GPU compute kernel)
+            - **6 Fluid Presets**: External Wind Tunnel (`wind_tunnel`), Rotating Axial Fan Duct (`axial_fan_duct`), 3D Dam-Break VOF Tank (`dam_break_tank`), Indoor Ventilation & CO₂ IAQ (`room_ventilation`), Water Pipe Manifold (`pipe_manifold`), Urban Wind Environment (`urban_wind`)
+            - **Core Fluid Physics (CPU + GPU)**: 3D D3Q19 Regularized LBM + Smagorinsky SGS LES + Rotating Axial Fan (Quadratic P-Q curve + helical RPM swirl) + Darcy-Forchheimer Porous Filter + 3D MULES VOF Two-Phase Free-Surface + Brackbill CSF Surface Tension + Passive Scalar CO₂ Transport + Mean Age of Air (`τ`) + ICAO Altitude Density Scaling
+          - **Studio 3D Visualization**:
+            - **4× MSAA + Linear PBR + ACES Filmic Tone Mapping** with deep studio vignette backdrop
+            - **Surface Pressure CAD Mapping (`PressureSurface`)**, **Gradient-Guarded Iso-Contours**, **3D Velocity Vector Arrows (`→`)**, **3D Inlet/Outlet Boundary Cones**, **Active-Field 3D Peak Beacon (`Peak`)**, and **Interactive 3D XYZ Orientation Triad Gizmo**
+          - **Production Engineering Suite**:
+            - Async Background **Parametric Sweep** (`inlet_velocity`, `fan_pressure`, `porous_resistance`, `altitude_m`) & **GCI Grid-Independence Study** (`Fast → Standard → Fine`), Compressed `.kflow` Checkpoints, 3D Virtual Flow Probes (`|u|(t)` history + Click-to-Probe), Manual Colorbar Scale Lock, Pre-Flight Diagnostics
+          - **Kreate Integration & MCP Server**: Live `bridge.json` sync, `kreate-collab` session follower, native `.kreate` / CAD reader, and `kflow-mcp` (stdio + Streamable HTTP) with **22** pure-fluid CFD tools
           - **Included Builds**: Windows x86_64 (`.zip`), macOS Apple Silicon & Intel (`.dmg` / `.zip`), Linux x86_64 (`.tar.gz`), Android arm64-v8a Vulkan (`.apk`), and `SHA256SUMS.txt`.
           EOF
           sed -i 's/^          //' RELEASE_NOTES.md

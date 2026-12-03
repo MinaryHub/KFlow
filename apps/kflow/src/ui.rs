@@ -1,9 +1,9 @@
-//! Beginner-friendly 6-step CFD/Thermal workflow UI + Expert controls + Floating 3D Viewport HUD.
+//! Beginner-friendly 6-step pure 3D Fluid Dynamics (CFD) workflow UI + Expert controls + Floating 3D Viewport HUD.
 
 use egui::{Align, Color32, CornerRadius, Frame, Layout, Margin, Rect, RichText, Sense, Stroke, Vec2};
 use kflow_model::{
-    builtin_fluids, help_topic, list_presets, parse_quantity, FaceBoundary, FaceId, GridPreset,
-    Language, PartRole, PartShape, PartThermalMode, Project, QuantityKind, SolidMaterial,
+    altitude_density_factor, builtin_fluids, help_topic, list_presets, parse_quantity,
+    FaceBoundary, FaceId, GridPreset, Language, PartRole, PartShape, Project, QuantityKind,
     SolverBackendPref, TurbulenceModel, WarningSeverity,
 };
 use kflow_render::{OrbitCamera, PartShadeMode, SliceAxis, ViewportSettings};
@@ -18,7 +18,7 @@ use crate::theme::Palette;
 pub enum WizardStep {
     ModelKreate = 0,
     FluidDomain = 1,
-    BoundaryHeat = 2,
+    BoundaryFlow = 2,
     PhysicsSolver = 3,
     RunMonitor = 4,
     ResultsReport = 5,
@@ -28,7 +28,7 @@ impl WizardStep {
     pub const ALL: [Self; 6] = [
         Self::ModelKreate,
         Self::FluidDomain,
-        Self::BoundaryHeat,
+        Self::BoundaryFlow,
         Self::PhysicsSolver,
         Self::RunMonitor,
         Self::ResultsReport,
@@ -40,9 +40,9 @@ impl WizardStep {
             (Self::ModelKreate, false) => "1. Model",
             (Self::FluidDomain, true) => "2. 유체·격자",
             (Self::FluidDomain, false) => "2. Fluid",
-            (Self::BoundaryHeat, true) => "3. 경계·발열",
-            (Self::BoundaryHeat, false) => "3. Thermal",
-            (Self::PhysicsSolver, true) => "4. 난류·물리",
+            (Self::BoundaryFlow, true) => "3. 경계·유동원",
+            (Self::BoundaryFlow, false) => "3. Flow BCs",
+            (Self::PhysicsSolver, true) => "4. 난류·다상",
             (Self::PhysicsSolver, false) => "4. Physics",
             (Self::RunMonitor, true) => "5. 실행·센서",
             (Self::RunMonitor, false) => "5. Run",
@@ -89,7 +89,6 @@ pub struct UiState {
     pub dark: bool,
     pub running: bool,
     pub steps_per_frame: usize,
-    pub thermal_substeps: usize,
     pub show_sidebar: bool,
     pub kreate_session_addr: String,
     pub kreate_session_key: String,
@@ -101,8 +100,8 @@ pub struct UiState {
     pub bridge_port: Option<u16>,
     pub field_min: f32,
     pub field_max: f32,
-    pub hotspot_pos: Option<[f32; 3]>,
-    pub hotspot_temp_c: f32,
+    pub peak_pos: Option<[f32; 3]>,
+    pub peak_value: f32,
     pub can_undo: bool,
     pub can_redo: bool,
     pub probe_mode: bool,
@@ -115,11 +114,6 @@ pub struct UiState {
     pub grid_results: Vec<GridStudyRow>,
     pub worker_busy: Option<&'static str>,
     pub worker_progress: Option<(usize, usize)>,
-    pub custom_mat_name: String,
-    pub custom_mat_k_xy: f32,
-    pub custom_mat_k_z: f32,
-    pub custom_mat_rho: f32,
-    pub custom_mat_cp: f32,
 }
 
 impl Default for UiState {
@@ -130,20 +124,19 @@ impl Default for UiState {
             dark: true,
             running: true,
             steps_per_frame: 3,
-            thermal_substeps: 4,
             show_sidebar: true,
             kreate_session_addr: "127.0.0.1:7878".into(),
             kreate_session_key: String::new(),
             kreate_session_active: false,
             kreate_status: String::new(),
-            status_banner: "프리셋이 준비되었습니다 — '실행' 중 실시간 열·유동이 계산됩니다.".into(),
+            status_banner: "프리셋이 준비되었습니다 — '실행' 중 실시간 3D 유동이 계산됩니다.".into(),
             active_help: None,
             expr_buf: String::new(),
             bridge_port: None,
-            field_min: 20.0,
-            field_max: 80.0,
-            hotspot_pos: None,
-            hotspot_temp_c: 0.0,
+            field_min: 0.0,
+            field_max: 15.0,
+            peak_pos: None,
+            peak_value: 0.0,
             can_undo: false,
             can_redo: false,
             probe_mode: false,
@@ -156,11 +149,6 @@ impl Default for UiState {
             grid_results: Vec::new(),
             worker_busy: None,
             worker_progress: None,
-            custom_mat_name: "Custom PCB / Alloy".into(),
-            custom_mat_k_xy: 35.0,
-            custom_mat_k_z: 1.0,
-            custom_mat_rho: 2200.0,
-            custom_mat_cp: 950.0,
         }
     }
 }
@@ -222,7 +210,7 @@ pub fn draw_shell(
                         .color(pal.accent),
                 );
                 ui.label(
-                    RichText::new(if ko { "3D 열·유체 시뮬레이터" } else { "3D CFD & Thermal" })
+                    RichText::new(if ko { "3D 유체 시뮬레이터" } else { "3D Fluid CFD" })
                         .size(12.5)
                         .color(pal.text_muted),
                 );
@@ -317,7 +305,7 @@ pub fn draw_shell(
                     if ui.button(if ko { "EN" } else { "한국어" }).clicked() {
                         state.lang = if ko { Language::En } else { Language::Ko };
                     }
-                    // Safety Verdict Pill
+                    // Fluid Verdict Pill
                     let v_col = verdict_color(summary.overall_verdict, pal);
                     Frame::NONE
                         .fill(v_col.linear_multiply(0.18))
@@ -327,9 +315,9 @@ pub fn draw_shell(
                         .show(ui, |ui| {
                             ui.label(
                                 RichText::new(format!(
-                                    "{} · {:.1} °C",
+                                    "{} · {:.1} m/s",
                                     summary.overall_verdict.label(ko),
-                                    summary.max_temp_c
+                                    summary.max_velocity_m_s
                                 ))
                                 .size(12.0)
                                 .strong()
@@ -444,8 +432,8 @@ pub fn draw_shell(
                         WizardStep::FluidDomain => {
                             draw_step_fluid_domain(ui, pal, state, project, actions, ko);
                         }
-                        WizardStep::BoundaryHeat => {
-                            draw_step_boundary_heat(ui, pal, state, project, view, actions, ko);
+                        WizardStep::BoundaryFlow => {
+                            draw_step_boundary_flow(ui, pal, state, project, view, actions, ko);
                         }
                         WizardStep::PhysicsSolver => {
                             draw_step_physics(ui, pal, state, project, actions, ko);
@@ -487,7 +475,7 @@ pub fn draw_shell(
                 Color32::WHITE,
             );
 
-            // Floating 3D Virtual Thermocouple Labels & Peak Hotspot Pill projected into screen-space
+            // Floating 3D Virtual Flow Probe Labels & Active-Field Peak Pill projected into screen-space
             {
                 let aspect = rect.width() / rect.height().max(1.0);
                 let painter = ui.painter().with_clip_rect(rect);
@@ -496,7 +484,10 @@ pub fn draw_shell(
                         if let Some(uv) = camera.project_to_uv(pr.probe.position, aspect) {
                             let px = rect.left() + uv[0] * rect.width();
                             let py = rect.top() + uv[1] * rect.height() - 18.0;
-                            let text = format!("{}: {:.1} °C", pr.name, pr.probe.temperature_c);
+                            let text = format!(
+                                "{}: {:.2} m/s ({:.1} Pa)",
+                                pr.name, pr.probe.speed, pr.probe.pressure_pa
+                            );
                             let galley = painter.layout_no_wrap(
                                 text,
                                 egui::FontId::monospace(11.0),
@@ -522,12 +513,13 @@ pub fn draw_shell(
                         }
                     }
                 }
-                if view.show_hotspot {
-                    if let Some(hp) = state.hotspot_pos {
+                if view.show_peak {
+                    if let Some(hp) = state.peak_pos {
                         if let Some(uv) = camera.project_to_uv(hp, aspect) {
                             let px = rect.left() + uv[0] * rect.width();
                             let py = rect.top() + uv[1] * rect.height() - 20.0;
-                            let text = format!("Peak {:.1} °C", state.hotspot_temp_c);
+                            let text =
+                                format!("Peak {:.2} {}", state.peak_value, view.field.unit());
                             let galley = painter.layout_no_wrap(
                                 text,
                                 egui::FontId::monospace(11.0),
@@ -541,12 +533,12 @@ pub fn draw_shell(
                             painter.rect_filled(
                                 pill,
                                 CornerRadius::same(4),
-                                Color32::from_rgba_unmultiplied(150, 28, 22, 225),
+                                Color32::from_rgba_unmultiplied(16, 82, 130, 225),
                             );
                             painter.rect_stroke(
                                 pill,
                                 CornerRadius::same(4),
-                                Stroke::new(1.1, Color32::from_rgb(255, 165, 92)),
+                                Stroke::new(1.1, Color32::from_rgb(96, 214, 255)),
                                 egui::StrokeKind::Outside,
                             );
                             painter.galley(pill.min + pad, galley, Color32::WHITE);
@@ -806,32 +798,23 @@ fn draw_step_model_kreate(
     ui.add_space(6.0);
     card(ui, pal, if ko { "➕ 빠른 부품 추가" } else { "➕ Add Quick Primitive" }, None, state, |ui, _| {
         ui.horizontal_wrapped(|ui| {
-            if ui.button(if ko { "+ 발열 칩 (25 W)" } else { "+ 25 W Chip" }).clicked() {
-                let c = [
-                    0.5 * (project.domain.min[0] + project.domain.max[0]),
-                    0.5 * (project.domain.min[1] + project.domain.max[1]),
-                    project.domain.min[2] + 0.008,
-                ];
-                let r = (project.domain.size()[0] * 0.08).max(0.008);
+            if ui.button(if ko { "+ 장애물 블록" } else { "+ Obstacle Box" }).clicked() {
+                let c = project.domain.center();
+                let r = (project.domain.size()[0] * 0.08).max(0.012);
                 project.add_part(
-                    if ko { "추가 발열 소자 (25 W)" } else { "Added Chip (25 W)" },
+                    if ko { "유동 장애물 블록" } else { "Flow Obstacle Block" },
                     PartShape::Box {
-                        min: [c[0] - r, c[1] - r, c[2]],
-                        max: [c[0] + r, c[1] + r, c[2] + r * 0.5],
+                        min: [c[0] - r, c[1] - r, c[2] - r],
+                        max: [c[0] + r, c[1] + r, c[2] + r],
                     },
-                    PartRole::Solid {
-                        material_id: "silicon_die".into(),
-                        thermal: PartThermalMode::HeatPower { watts: 25.0 },
+                    PartRole::SolidObstacle {
+                        color_rgb: [0.56, 0.62, 0.70],
                     },
                 );
                 actions.push(UiAction::RebuildSolver);
             }
             if ui.button(if ko { "+ 가이드 배플" } else { "+ Guide Baffle" }).clicked() {
-                let c = [
-                    0.5 * (project.domain.min[0] + project.domain.max[0]),
-                    0.5 * (project.domain.min[1] + project.domain.max[1]),
-                    0.5 * (project.domain.min[2] + project.domain.max[2]),
-                ];
+                let c = project.domain.center();
                 let s = (project.domain.size()[0] * 0.12).max(0.01);
                 project.add_part(
                     if ko { "유동 가이드 배플" } else { "Flow Guide Baffle" },
@@ -839,9 +822,8 @@ fn draw_step_model_kreate(
                         min: [c[0] - s * 0.15, c[1] - s, c[2] - s * 0.5],
                         max: [c[0] + s * 0.15, c[1] + s, c[2] + s * 0.5],
                     },
-                    PartRole::Solid {
-                        material_id: "al_6061".into(),
-                        thermal: PartThermalMode::Conduction,
+                    PartRole::SolidObstacle {
+                        color_rgb: [0.45, 0.54, 0.66],
                     },
                 );
                 actions.push(UiAction::RebuildSolver);
@@ -867,8 +849,21 @@ fn draw_step_model_kreate(
                         max_pressure_pa: 85.0,
                         max_flow_m3s: 0.035,
                         rpm: 3600.0,
-                        supply_temp_c: None,
                     },
+                );
+                actions.push(UiAction::RebuildSolver);
+            }
+            if ui.button(if ko { "+ 다공성 필터" } else { "+ Porous Filter" }).clicked() {
+                let sz = project.domain.size();
+                let c = project.domain.center();
+                let thick = (sz[0] * 0.07).max(0.008);
+                project.add_part(
+                    if ko { "다공성 필터 (K=20/m)" } else { "Porous Filter (K=20/m)" },
+                    PartShape::Box {
+                        min: [c[0] - thick * 0.5, project.domain.min[1] + sz[1] * 0.1, project.domain.min[2] + sz[2] * 0.1],
+                        max: [c[0] + thick * 0.5, project.domain.max[1] - sz[1] * 0.1, project.domain.max[2] - sz[2] * 0.1],
+                    },
+                    PartRole::PorousFilter { loss_coeff: 20.0 },
                 );
                 actions.push(UiAction::RebuildSolver);
             }
@@ -925,14 +920,18 @@ fn draw_step_fluid_domain(
             });
         ui.add_space(4.0);
         let cur = project.domain.fluid();
+        let rho_factor = if cur.density < 50.0 {
+            altitude_density_factor(project.domain.altitude_m)
+        } else {
+            1.0
+        };
         ui.label(
             RichText::new(format!(
-                "ρ = {:.2} kg/m³  |  ν = {:.2e} m²/s\nk = {:.4} W/m·K  |  cp = {:.0} J/kg·K  |  Pr = {:.2}",
-                cur.density,
+                "ρ = {:.3} kg/m³  |  ν = {:.2e} m²/s\nμ = {:.2e} Pa·s  |  고도 보정 ×{:.2}",
+                cur.density * rho_factor,
                 cur.kinematic_viscosity,
-                cur.thermal_conductivity,
-                cur.specific_heat,
-                cur.prandtl()
+                cur.dynamic_viscosity() * rho_factor,
+                rho_factor
             ))
             .monospace()
             .size(11.5)
@@ -941,21 +940,7 @@ fn draw_step_fluid_domain(
 
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            ui.label(if ko { "주변 기준 온도 (°C)" } else { "Ambient Temp (°C)" });
-            if ui
-                .add(
-                    egui::DragValue::new(&mut project.domain.ambient_temp_c)
-                        .speed(0.5)
-                        .range(-40.0..=150.0)
-                        .suffix(" °C"),
-                )
-                .changed()
-            {
-                dirty = true;
-            }
-        });
-        ui.horizontal(|ui| {
-            ui.label(if ko { "설치 고도 (해발고도)" } else { "Altitude (ASL)" });
+            ui.label(if ko { "설치 고도 (ICAO 기체 밀도)" } else { "Altitude (ICAO Density)" });
             if ui
                 .add(
                     egui::DragValue::new(&mut project.domain.altitude_m)
@@ -1045,7 +1030,7 @@ fn draw_step_fluid_domain(
     }
 }
 
-fn draw_step_boundary_heat(
+fn draw_step_boundary_flow(
     ui: &mut egui::Ui,
     pal: Palette,
     state: &mut UiState,
@@ -1055,7 +1040,7 @@ fn draw_step_boundary_heat(
     ko: bool,
 ) {
     let mut dirty = false;
-    card(ui, pal, if ko { "🌬 외곽 6면 경계조건" } else { "🌬 Outer Domain Boundaries" }, Some("robin_bc"), state, |ui, _| {
+    card(ui, pal, if ko { "🌬 외곽 6면 유동 경계조건" } else { "🌬 Outer Domain Flow BCs" }, Some("pressure_drop"), state, |ui, _| {
         for face in FaceId::ALL {
             let bc = project.domain.boundaries.get_mut(face);
             ui.horizontal(|ui| {
@@ -1064,7 +1049,6 @@ fn draw_step_boundary_heat(
                     .selected_text(bc.kind_label(ko))
                     .width(165.0)
                     .show_ui(ui, |ui| {
-                        let amb = project.domain.ambient_temp_c;
                         if ui
                             .selectable_label(
                                 matches!(bc, FaceBoundary::VelocityInlet { .. }),
@@ -1073,8 +1057,7 @@ fn draw_step_boundary_heat(
                             .clicked()
                         {
                             *bc = FaceBoundary::VelocityInlet {
-                                velocity: [2.0, 0.0, 0.0],
-                                temperature_c: amb,
+                                velocity: [5.0, 0.0, 0.0],
                             };
                             dirty = true;
                         }
@@ -1085,59 +1068,23 @@ fn draw_step_boundary_heat(
                             )
                             .clicked()
                         {
-                            *bc = FaceBoundary::PressureOutlet {
-                                gauge_pa: 0.0,
-                                backflow_temp_c: amb,
-                            };
+                            *bc = FaceBoundary::PressureOutlet { gauge_pa: 0.0 };
                             dirty = true;
                         }
                         if ui
                             .selectable_label(
-                                matches!(bc, FaceBoundary::NoSlipAdiabatic),
-                                if ko { "단열 벽면" } else { "Adiabatic Wall" },
+                                matches!(bc, FaceBoundary::NoSlipWall),
+                                if ko { "점착 벽면 (No-Slip)" } else { "No-Slip Wall" },
                             )
                             .clicked()
                         {
-                            *bc = FaceBoundary::NoSlipAdiabatic;
-                            dirty = true;
-                        }
-                        if ui
-                            .selectable_label(
-                                matches!(bc, FaceBoundary::NoSlipIsothermal { .. }),
-                                if ko { "등온 벽면" } else { "Isothermal Wall" },
-                            )
-                            .clicked()
-                        {
-                            *bc = FaceBoundary::NoSlipIsothermal { temperature_c: amb };
-                            dirty = true;
-                        }
-                        if ui
-                            .selectable_label(
-                                matches!(bc, FaceBoundary::NoSlipConvection { .. }),
-                                if ko { "외부 대류 벽면 (h_ext)" } else { "Convection Wall (h)" },
-                            )
-                            .clicked()
-                        {
-                            *bc = FaceBoundary::NoSlipConvection {
-                                h_w_m2k: 10.0,
-                                ambient_temp_c: amb,
-                            };
-                            dirty = true;
-                        }
-                        if ui
-                            .selectable_label(
-                                matches!(bc, FaceBoundary::NoSlipHeatFlux { .. }),
-                                if ko { "열유속 벽면 (W/m²)" } else { "Heat Flux Wall (q'')" },
-                            )
-                            .clicked()
-                        {
-                            *bc = FaceBoundary::NoSlipHeatFlux { flux_w_m2: 500.0 };
+                            *bc = FaceBoundary::NoSlipWall;
                             dirty = true;
                         }
                         if ui
                             .selectable_label(
                                 matches!(bc, FaceBoundary::FreeSlipSymmetry),
-                                if ko { "대칭/슬립 벽면" } else { "Symmetry" },
+                                if ko { "대칭/슬립 벽면" } else { "Symmetry / Slip" },
                             )
                             .clicked()
                         {
@@ -1146,80 +1093,41 @@ fn draw_step_boundary_heat(
                         }
                         if ui
                             .selectable_label(
-                                matches!(bc, FaceBoundary::NaturalVent { .. }),
-                                if ko { "자연 통풍구" } else { "Natural Vent" },
+                                matches!(bc, FaceBoundary::OpenVent),
+                                if ko { "개방 통풍구" } else { "Open Vent" },
                             )
                             .clicked()
                         {
-                            *bc = FaceBoundary::NaturalVent {
-                                ambient_temp_c: amb,
-                            };
+                            *bc = FaceBoundary::OpenVent;
                             dirty = true;
                         }
                     });
             });
 
             match bc {
-                FaceBoundary::VelocityInlet {
-                    velocity,
-                    temperature_c,
-                } => {
+                FaceBoundary::VelocityInlet { velocity } => {
                     ui.horizontal(|ui| {
                         ui.add_space(12.0);
                         ui.label("Vx:");
                         dirty |= ui
                             .add(egui::DragValue::new(&mut velocity[0]).speed(0.1).suffix(" m/s"))
                             .changed();
-                        ui.label("T:");
+                        ui.label("Vy:");
                         dirty |= ui
-                            .add(egui::DragValue::new(temperature_c).speed(0.5).suffix(" °C"))
+                            .add(egui::DragValue::new(&mut velocity[1]).speed(0.1))
+                            .changed();
+                        ui.label("Vz:");
+                        dirty |= ui
+                            .add(egui::DragValue::new(&mut velocity[2]).speed(0.1))
                             .changed();
                     });
                 }
-                FaceBoundary::NoSlipIsothermal { temperature_c }
-                | FaceBoundary::NaturalVent {
-                    ambient_temp_c: temperature_c,
-                } => {
+                FaceBoundary::PressureOutlet { gauge_pa } => {
                     ui.horizontal(|ui| {
                         ui.add_space(12.0);
-                        ui.label("T:");
+                        ui.label("Δp:");
                         dirty |= ui
-                            .add(egui::DragValue::new(temperature_c).speed(0.5).suffix(" °C"))
-                            .changed();
-                    });
-                }
-                FaceBoundary::NoSlipConvection {
-                    h_w_m2k,
-                    ambient_temp_c,
-                } => {
-                    ui.horizontal(|ui| {
-                        ui.add_space(12.0);
-                        ui.label("h:");
-                        dirty |= ui
-                            .add(
-                                egui::DragValue::new(h_w_m2k)
-                                    .speed(0.5)
-                                    .range(0.1..=5000.0)
-                                    .suffix(" W/m²K"),
-                            )
-                            .changed();
-                        ui.label("T∞:");
-                        dirty |= ui
-                            .add(egui::DragValue::new(ambient_temp_c).speed(0.5).suffix(" °C"))
-                            .changed();
-                    });
-                }
-                FaceBoundary::NoSlipHeatFlux { flux_w_m2 } => {
-                    ui.horizontal(|ui| {
-                        ui.add_space(12.0);
-                        ui.label("q'':");
-                        dirty |= ui
-                            .add(
-                                egui::DragValue::new(flux_w_m2)
-                                    .speed(10.0)
-                                    .range(-100_000.0..=500_000.0)
-                                    .suffix(" W/m²"),
-                            )
+                            .add(egui::DragValue::new(gauge_pa).speed(1.0).suffix(" Pa"))
                             .changed();
                     });
                 }
@@ -1229,7 +1137,7 @@ fn draw_step_boundary_heat(
     });
 
     ui.add_space(6.0);
-    card(ui, pal, if ko { "🔥 부품별 재질 · 발열(W) · 팬 설정" } else { "🔥 Parts · Materials · Heat Sources" }, Some("anisotropic_pcb"), state, |ui, state| {
+    card(ui, pal, if ko { "🌀 부품별 유동 역할 · 팬 · 필터" } else { "🌀 Parts · Fans · Filters" }, Some("axial_fan"), state, |ui, state| {
         ui.label(
             RichText::new(if ko {
                 "3D 뷰에서 부품을 클릭하거나 아래 목록에서 선택하세요."
@@ -1239,7 +1147,6 @@ fn draw_step_boundary_heat(
             .size(11.5)
             .color(pal.text_muted),
         );
-        let solids = project.all_solids();
         let mut remove_id = None;
         let mut duplicate_id = None;
 
@@ -1264,66 +1171,20 @@ fn draw_step_boundary_heat(
                     .show(ui, |ui| {
                         ui.horizontal_wrapped(|ui| {
                             ui.label(if ko { "역할" } else { "Role" });
-                            let cur_is_heat = matches!(
-                                part.role,
-                                PartRole::Solid {
-                                    thermal: PartThermalMode::HeatPower { .. },
-                                    ..
-                                }
-                            );
-                            let cur_is_cond = matches!(
-                                part.role,
-                                PartRole::Solid {
-                                    thermal: PartThermalMode::Conduction,
-                                    ..
-                                }
-                            );
-                            let cur_is_fixed = matches!(
-                                part.role,
-                                PartRole::Solid {
-                                    thermal: PartThermalMode::FixedTemperature { .. },
-                                    ..
-                                }
-                            );
+                            let cur_is_solid = matches!(part.role, PartRole::SolidObstacle { .. });
                             let cur_is_fan = matches!(part.role, PartRole::SupplyFan { .. });
                             let cur_is_axial = matches!(part.role, PartRole::AxialFan { .. });
-                            let cur_is_liquid = matches!(part.role, PartRole::LiquidRegion { .. });
+                            let cur_is_exhaust = matches!(part.role, PartRole::ExhaustVent { .. });
+                            let cur_is_porous = matches!(part.role, PartRole::PorousFilter { .. });
+                            let cur_is_liquid = matches!(part.role, PartRole::LiquidRegion);
                             let cur_is_species = matches!(part.role, PartRole::SpeciesSource { .. });
-                            let cur_mat = part
-                                .role
-                                .solid_material()
-                                .map(|m| m.id)
-                                .unwrap_or_else(|| "al_6061".into());
 
                             if ui
-                                .selectable_label(cur_is_cond, if ko { "방열/전도" } else { "CHT" })
+                                .selectable_label(cur_is_solid, if ko { "고체 장애물" } else { "Solid" })
                                 .clicked()
                             {
-                                part.role = PartRole::Solid {
-                                    material_id: cur_mat.clone(),
-                                    thermal: PartThermalMode::Conduction,
-                                };
-                                dirty = true;
-                            }
-                            if ui
-                                .selectable_label(cur_is_heat, if ko { "발열(W)" } else { "Heat" })
-                                .clicked()
-                            {
-                                part.role = PartRole::Solid {
-                                    material_id: cur_mat.clone(),
-                                    thermal: PartThermalMode::HeatPower { watts: 35.0 },
-                                };
-                                dirty = true;
-                            }
-                            if ui
-                                .selectable_label(cur_is_fixed, if ko { "고정온도" } else { "Temp" })
-                                .clicked()
-                            {
-                                part.role = PartRole::Solid {
-                                    material_id: cur_mat,
-                                    thermal: PartThermalMode::FixedTemperature {
-                                        temperature_c: 60.0,
-                                    },
+                                part.role = PartRole::SolidObstacle {
+                                    color_rgb: [0.56, 0.62, 0.70],
                                 };
                                 dirty = true;
                             }
@@ -1332,8 +1193,7 @@ fn draw_step_boundary_heat(
                                 .clicked()
                             {
                                 part.role = PartRole::SupplyFan {
-                                    velocity: [2.0, 0.0, 0.0],
-                                    supply_temp_c: 20.0,
+                                    velocity: [2.5, 0.0, 0.0],
                                 };
                                 dirty = true;
                             }
@@ -1346,8 +1206,21 @@ fn draw_step_boundary_heat(
                                     max_pressure_pa: 85.0,
                                     max_flow_m3s: 0.035,
                                     rpm: 3600.0,
-                                    supply_temp_c: None,
                                 };
+                                dirty = true;
+                            }
+                            if ui
+                                .selectable_label(cur_is_exhaust, if ko { "배기구" } else { "Exhaust" })
+                                .clicked()
+                            {
+                                part.role = PartRole::ExhaustVent { gauge_pa: 0.0 };
+                                dirty = true;
+                            }
+                            if ui
+                                .selectable_label(cur_is_porous, if ko { "필터" } else { "Porous" })
+                                .clicked()
+                            {
+                                part.role = PartRole::PorousFilter { loss_coeff: 20.0 };
                                 dirty = true;
                             }
                             if ui
@@ -1355,9 +1228,7 @@ fn draw_step_boundary_heat(
                                 .clicked()
                             {
                                 project.domain.multiphase_vof = true;
-                                part.role = PartRole::LiquidRegion {
-                                    initial_temp_c: 20.0,
-                                };
+                                part.role = PartRole::LiquidRegion;
                                 dirty = true;
                             }
                             if ui
@@ -1373,128 +1244,27 @@ fn draw_step_boundary_heat(
                         });
 
                         match &mut part.role {
-                            PartRole::Solid {
-                                material_id,
-                                thermal,
-                            } => {
-                                let cur_m = solids
-                                    .iter()
-                                    .find(|s| s.id == *material_id)
-                                    .cloned()
-                                    .unwrap_or_else(|| kflow_model::find_solid(material_id));
-                                egui::ComboBox::from_id_salt(("mat", part.id))
-                                    .selected_text(if ko { &cur_m.name_ko } else { &cur_m.name_en })
-                                    .width(250.0)
-                                    .show_ui(ui, |ui| {
-                                        for s in &solids {
-                                            let t = if ko { &s.name_ko } else { &s.name_en };
-                                            if ui
-                                                .selectable_label(*material_id == s.id, t)
-                                                .clicked()
-                                            {
-                                                *material_id = s.id.clone();
-                                                dirty = true;
-                                            }
-                                        }
-                                    });
-                                let k_str = if let Some([kx, _, kz]) = cur_m.k_xyz {
-                                    format!("k_xy={kx:.1} / k_z={kz:.2}")
-                                } else {
-                                    format!("k={:.1}", cur_m.thermal_conductivity)
-                                };
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{k_str} W/m·K | ρ·cp={:.2e} | ε={:.2}",
-                                        cur_m.density * cur_m.specific_heat,
-                                        cur_m.emissivity
-                                    ))
-                                    .monospace()
-                                    .size(10.5)
-                                    .color(pal.text_muted),
-                                );
-
-                                // TIM Contact Thermal Resistance
-                                ui.horizontal(|ui| {
-                                    ui.label(if ko { "TIM 접촉저항" } else { "TIM R''c" });
-                                    dirty |= ui
-                                        .add(
-                                            egui::DragValue::new(&mut part.contact_resistance_k_cm2_w)
-                                                .speed(0.05)
-                                                .range(0.0..=50.0)
-                                                .suffix(" K·cm²/W"),
-                                        )
-                                        .changed();
-                                    if ui.small_button("?").clicked() {
-                                        state.active_help = Some("tim_contact");
-                                    }
-                                });
+                            PartRole::SolidObstacle { color_rgb } => {
                                 ui.horizontal_wrapped(|ui| {
-                                    for (lbl_ko, lbl_en, val) in [
-                                        ("이상(0)", "Ideal", 0.0f32),
-                                        ("그리스(0.25)", "Grease", 0.25),
-                                        ("패드(3.0)", "Pad", 3.0),
-                                        ("건조(5.0)", "Dry", 5.0),
+                                    ui.label(if ko { "표시 색상" } else { "Color" });
+                                    for (lbl_ko, lbl_en, rgb) in [
+                                        ("스틸", "Steel", [0.56f32, 0.62, 0.70]),
+                                        ("티타늄", "Titanium", [0.42, 0.48, 0.56]),
+                                        ("카본", "Carbon", [0.22, 0.25, 0.30]),
+                                        ("아크릴", "Slate", [0.34, 0.52, 0.68]),
+                                        ("오렌지", "Orange", [0.85, 0.45, 0.22]),
                                     ] {
                                         if ui
                                             .small_button(if ko { lbl_ko } else { lbl_en })
                                             .clicked()
                                         {
-                                            part.contact_resistance_k_cm2_w = val;
-                                            dirty = true;
+                                            *color_rgb = rgb;
+                                            actions.push(UiAction::MarkGeomDirty);
                                         }
                                     }
                                 });
-
-                                match thermal {
-                                    PartThermalMode::HeatPower { watts } => {
-                                        ui.horizontal(|ui| {
-                                            ui.label(if ko { "발열량" } else { "Power" });
-                                            dirty |= ui
-                                                .add(
-                                                    egui::DragValue::new(watts)
-                                                        .speed(1.0)
-                                                        .range(0.0..=50_000.0)
-                                                        .suffix(" W"),
-                                                )
-                                                .changed();
-                                        });
-                                        ui.horizontal(|ui| {
-                                            ui.add(
-                                                egui::TextEdit::singleline(&mut state.expr_buf)
-                                                    .hint_text("예: 65 W, 0.1 kW, =12*5")
-                                                    .desired_width(155.0),
-                                            );
-                                            if ui.button(if ko { "적용" } else { "Set" }).clicked() {
-                                                if let Ok(v) =
-                                                    parse_quantity(&state.expr_buf, QuantityKind::Power)
-                                                {
-                                                    *watts = v.max(0.0);
-                                                    state.expr_buf.clear();
-                                                    dirty = true;
-                                                }
-                                            }
-                                        });
-                                    }
-                                    PartThermalMode::FixedTemperature { temperature_c } => {
-                                        ui.horizontal(|ui| {
-                                            ui.label(if ko { "고정 온도" } else { "Fixed T" });
-                                            dirty |= ui
-                                                .add(
-                                                    egui::DragValue::new(temperature_c)
-                                                        .speed(0.5)
-                                                        .range(-50.0..=600.0)
-                                                        .suffix(" °C"),
-                                                )
-                                                .changed();
-                                        });
-                                    }
-                                    _ => {}
-                                }
                             }
-                            PartRole::SupplyFan {
-                                velocity,
-                                supply_temp_c,
-                            } => {
+                            PartRole::SupplyFan { velocity } => {
                                 ui.horizontal(|ui| {
                                     ui.label("Vx:");
                                     dirty |= ui.add(egui::DragValue::new(&mut velocity[0]).speed(0.1)).changed();
@@ -1504,10 +1274,20 @@ fn draw_step_boundary_heat(
                                     dirty |= ui.add(egui::DragValue::new(&mut velocity[2]).speed(0.1)).changed();
                                 });
                                 ui.horizontal(|ui| {
-                                    ui.label(if ko { "급기 온도" } else { "Supply T" });
-                                    dirty |= ui
-                                        .add(egui::DragValue::new(supply_temp_c).speed(0.5).suffix(" °C"))
-                                        .changed();
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut state.expr_buf)
+                                            .hint_text("예: 10 m/s, 36 km/h, 500 fpm")
+                                            .desired_width(155.0),
+                                    );
+                                    if ui.button(if ko { "Vx 적용" } else { "Set Vx" }).clicked() {
+                                        if let Ok(v) =
+                                            parse_quantity(&state.expr_buf, QuantityKind::Velocity)
+                                        {
+                                            velocity[0] = v;
+                                            state.expr_buf.clear();
+                                            dirty = true;
+                                        }
+                                    }
                                 });
                             }
                             PartRole::AxialFan {
@@ -1538,6 +1318,14 @@ fn draw_step_boundary_heat(
                                     }
                                 });
                             }
+                            PartRole::ExhaustVent { gauge_pa } => {
+                                ui.horizontal(|ui| {
+                                    ui.label(if ko { "출구 정압 Δp" } else { "Gauge Δp" });
+                                    dirty |= ui
+                                        .add(egui::DragValue::new(gauge_pa).speed(1.0).suffix(" Pa"))
+                                        .changed();
+                                });
+                            }
                             PartRole::PorousFilter { loss_coeff } => {
                                 ui.horizontal(|ui| {
                                     ui.label(if ko { "저항 계수 K" } else { "Loss K" });
@@ -1546,13 +1334,16 @@ fn draw_step_boundary_heat(
                                         .changed();
                                 });
                             }
-                            PartRole::LiquidRegion { initial_temp_c } => {
-                                ui.horizontal(|ui| {
-                                    ui.label(if ko { "초기 수온" } else { "Liquid T" });
-                                    dirty |= ui
-                                        .add(egui::DragValue::new(initial_temp_c).speed(0.5).suffix(" °C"))
-                                        .changed();
-                                });
+                            PartRole::LiquidRegion => {
+                                ui.label(
+                                    RichText::new(if ko {
+                                        "초기 자유표면 액체 영역 (α = 1.0)"
+                                    } else {
+                                        "Initial VOF liquid volume region (α = 1.0)"
+                                    })
+                                    .size(11.0)
+                                    .color(pal.text_muted),
+                                );
                             }
                             PartRole::SpeciesSource {
                                 emission_rate_ppm_m3s,
@@ -1569,7 +1360,6 @@ fn draw_step_boundary_heat(
                                         .changed();
                                 });
                             }
-                            _ => {}
                         }
 
                         // CAD Position & Size mm-precision editing
@@ -1656,82 +1446,6 @@ fn draw_step_boundary_heat(
             view.selected_part_id = None;
             dirty = true;
         }
-
-        ui.add_space(6.0);
-        egui::CollapsingHeader::new(if ko {
-            "➕ 커스텀 고체 재질 등록 (등방/이방성 k_xy·k_z)"
-        } else {
-            "➕ Register Custom Solid Material (k_xy / k_z)"
-        })
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(if ko { "이름" } else { "Name" });
-                ui.add(egui::TextEdit::singleline(&mut state.custom_mat_name).desired_width(160.0));
-            });
-            ui.horizontal(|ui| {
-                ui.label("k_xy:");
-                ui.add(
-                    egui::DragValue::new(&mut state.custom_mat_k_xy)
-                        .speed(0.5)
-                        .range(0.05..=2000.0)
-                        .suffix(" W/mK"),
-                );
-                ui.label("k_z:");
-                ui.add(
-                    egui::DragValue::new(&mut state.custom_mat_k_z)
-                        .speed(0.1)
-                        .range(0.05..=2000.0)
-                        .suffix(" W/mK"),
-                );
-            });
-            ui.horizontal(|ui| {
-                ui.label("ρ:");
-                ui.add(
-                    egui::DragValue::new(&mut state.custom_mat_rho)
-                        .speed(50.0)
-                        .range(100.0..=25_000.0),
-                );
-                ui.label("cp:");
-                ui.add(
-                    egui::DragValue::new(&mut state.custom_mat_cp)
-                        .speed(20.0)
-                        .range(100.0..=5000.0),
-                );
-            });
-            if ui
-                .small_button(if ko { "+ 재질 목록에 추가" } else { "+ Add Material" })
-                .clicked()
-            {
-                let idx = project.custom_solids.len() + 1;
-                let id = format!("custom_mat_{idx}");
-                let name = if state.custom_mat_name.trim().is_empty() {
-                    format!("Custom #{idx}")
-                } else {
-                    state.custom_mat_name.trim().to_string()
-                };
-                let k_xy = state.custom_mat_k_xy.max(0.05);
-                let k_z = state.custom_mat_k_z.max(0.05);
-                let is_aniso = (k_xy - k_z).abs() > 0.01;
-                project.custom_solids.push(SolidMaterial {
-                    id,
-                    name_ko: name.clone(),
-                    name_en: name,
-                    thermal_conductivity: (k_xy * k_z).sqrt(),
-                    k_xyz: is_aniso.then_some([k_xy, k_xy, k_z]),
-                    density: state.custom_mat_rho.max(100.0),
-                    specific_heat: state.custom_mat_cp.max(100.0),
-                    emissivity: 0.80,
-                    warning_temp_c: 95.0,
-                    max_temp_c: 125.0,
-                    color_rgb: [0.46, 0.56, 0.68],
-                });
-                state.status_banner = if ko {
-                    format!("커스텀 재질 등록 완료 (총 {}개)", project.custom_solids.len())
-                } else {
-                    format!("Registered custom solid ({} total)", project.custom_solids.len())
-                };
-            }
-        });
     });
 
     if dirty {
@@ -1771,66 +1485,6 @@ fn draw_step_physics(
                     .add(egui::Slider::new(&mut project.domain.smagorinsky_cs, 0.08..=0.22))
                     .changed();
             });
-            ui.horizontal(|ui| {
-                ui.label("Turbulent Pr_t");
-                dirty |= ui
-                    .add(egui::Slider::new(&mut project.domain.turbulent_prandtl, 0.65..=1.05))
-                    .changed();
-            });
-        }
-    });
-
-    ui.add_space(6.0);
-    card(ui, pal, if ko { "🌡 자연대류 부력 (Boussinesq)" } else { "🌡 Buoyancy (Boussinesq)" }, Some("buoyancy"), state, |ui, _| {
-        dirty |= ui
-            .checkbox(
-                &mut project.domain.buoyancy_enabled,
-                if ko { "열부력 활성화 (공기 상승·자연대류)" } else { "Enable Thermal Buoyancy" },
-            )
-            .changed();
-        if project.domain.buoyancy_enabled {
-            ui.horizontal(|ui| {
-                ui.label(if ko { "중력 gz" } else { "Gravity gz" });
-                dirty |= ui
-                    .add(
-                        egui::DragValue::new(&mut project.domain.gravity[2])
-                            .speed(0.1)
-                            .suffix(" m/s²"),
-                    )
-                    .changed();
-            });
-        }
-    });
-
-    ui.add_space(6.0);
-    card(ui, pal, if ko { "☀ 표면 복사 열전달 (Stefan-Boltzmann)" } else { "☀ Surface Thermal Radiation" }, Some("radiation"), state, |ui, _| {
-        dirty |= ui
-            .checkbox(
-                &mut project.domain.radiation_enabled,
-                if ko { "표면 복사 냉각 활성화 (ε·σ·T⁴)" } else { "Enable Stefan-Boltzmann Radiation" },
-            )
-            .changed();
-        if project.domain.radiation_enabled {
-            ui.horizontal(|ui| {
-                ui.label(if ko { "외벽 복사 기준 온도" } else { "Radiative Ambient" });
-                dirty |= ui
-                    .add(
-                        egui::DragValue::new(&mut project.domain.radiation_ambient_c)
-                            .speed(0.5)
-                            .range(-50.0..=300.0)
-                            .suffix(" °C"),
-                    )
-                    .changed();
-            });
-            ui.label(
-                RichText::new(if ko {
-                    "고체 재질별 방사율(ε)이 자동 적용됩니다 (흑색 아노다이징 Al: 0.85)."
-                } else {
-                    "Per-material emissivity ε applies automatically (black anodized Al: 0.85)."
-                })
-                .size(11.0)
-                .color(pal.text_muted),
-            );
         }
     });
 
@@ -1843,6 +1497,16 @@ fn draw_step_physics(
             )
             .changed();
         if project.domain.multiphase_vof {
+            ui.horizontal(|ui| {
+                ui.label(if ko { "중력 gz" } else { "Gravity gz" });
+                dirty |= ui
+                    .add(
+                        egui::DragValue::new(&mut project.domain.gravity[2])
+                            .speed(0.1)
+                            .suffix(" m/s²"),
+                    )
+                    .changed();
+            });
             ui.horizontal(|ui| {
                 ui.label(if ko { "액체 밀도 ρ_L" } else { "Liquid ρ_L" });
                 dirty |= ui
@@ -1892,53 +1556,12 @@ fn draw_step_physics(
     });
 
     ui.add_space(6.0);
-    card(ui, pal, if ko { "⏱ 비정상 과도 열해석 (ρ·cp·∂T/∂t)" } else { "⏱ Transient Thermal Inertia" }, Some("transient"), state, |ui, _| {
-        dirty |= ui
-            .checkbox(
-                &mut project.domain.transient_thermal,
-                if ko { "시간 의존 과도 열해석 활성화 (열용량 반영)" } else { "Enable Transient Thermal (Backward-Euler)" },
-            )
-            .changed();
-        if project.domain.transient_thermal {
-            ui.horizontal(|ui| {
-                ui.label(if ko { "스텝당 물리 시간 Δt" } else { "Time Step Δt" });
-                dirty |= ui
-                    .add(
-                        egui::DragValue::new(&mut project.domain.thermal_dt_s)
-                            .speed(0.1)
-                            .range(0.05..=60.0)
-                            .suffix(" s/step"),
-                    )
-                    .changed();
-            });
-            ui.label(
-                RichText::new(if ko {
-                    "고체·유체 열용량(ρ·cp)을 반영해 예열·과열 곡선 T(t)을 실시간 추적합니다."
-                } else {
-                    "Integrates per-material ρ·cp storage to track realistic warm-up/cool-down curves T(t)."
-                })
-                .size(11.0)
-                .color(pal.text_muted),
-            );
-        }
-    });
-
-    ui.add_space(6.0);
     card(ui, pal, if ko { "🎯 자동 수렴 정지 (Auto-Stop)" } else { "🎯 Auto-Convergence Stopping" }, Some("convergence"), state, |ui, _| {
         ui.checkbox(
             &mut project.domain.auto_stop_converged,
             if ko { "수렴 기준 도달 시 자동 일시정지" } else { "Auto-pause when converged" },
         );
         if project.domain.auto_stop_converged {
-            ui.horizontal(|ui| {
-                ui.label(if ko { "온도 허용 오차" } else { "Temp Tol." });
-                ui.add(
-                    egui::DragValue::new(&mut project.domain.convergence_temp_tol_c)
-                        .speed(0.005)
-                        .range(0.001..=1.0)
-                        .suffix(" °C"),
-                );
-            });
             ui.horizontal(|ui| {
                 ui.label(if ko { "속도 잔차 기준" } else { "Vel Tol." });
                 ui.add(
@@ -1989,30 +1612,26 @@ fn draw_step_run_monitor(
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.label(if ko { "프레임당 스텝" } else { "Steps / frame" });
-            ui.add(egui::Slider::new(&mut state.steps_per_frame, 1..=12));
-        });
-        ui.horizontal(|ui| {
-            ui.label(if ko { "열전달 부반복" } else { "CHT substeps" });
-            ui.add(egui::Slider::new(&mut state.thermal_substeps, 2..=12));
+            ui.add(egui::Slider::new(&mut state.steps_per_frame, 1..=16));
         });
     });
 
     ui.add_space(6.0);
-    card(ui, pal, if ko { "📈 수렴 잔차 & 최고 온도 추이" } else { "📈 Convergence & Peak Temp History" }, Some("convergence"), state, |ui, _| {
+    card(ui, pal, if ko { "📈 수렴 잔차 & 유동 추이" } else { "📈 Convergence & Flow History" }, Some("convergence"), state, |ui, _| {
         ui.label(
             RichText::new(format!(
-                "Step {}  |  t = {:.2} s  |  T_max = {:.2} °C",
-                summary.steps, summary.sim_time_s, summary.max_temp_c
+                "Step {}  |  t = {:.2} s  |  |u|_max = {:.2} m/s  |  ΔP = {:.1} Pa",
+                summary.steps, summary.sim_time_s, summary.max_velocity_m_s, summary.pressure_drop_pa
             ))
             .monospace()
-            .size(11.5),
+            .size(11.0),
         );
         if summary.converged {
             ui.label(
                 RichText::new(if ko {
-                    "✅ 정상상태 수렴 기준 충족"
+                    "✅ 정상상태 유동 수렴 기준 충족"
                 } else {
-                    "✅ Steady-state convergence achieved"
+                    "✅ Steady-state flow convergence achieved"
                 })
                 .strong()
                 .size(11.5)
@@ -2022,9 +1641,9 @@ fn draw_step_run_monitor(
         draw_sparkline(
             ui,
             pal,
-            history.iter().map(|p| p.max_temp_c).collect(),
-            if ko { "최고 온도 (°C)" } else { "Peak Temp (°C)" },
-            pal.critical,
+            history.iter().map(|p| p.max_speed_m_s).collect(),
+            if ko { "최대 유속 |u|_max (m/s)" } else { "Max Speed |u|_max (m/s)" },
+            pal.safe,
         );
         ui.add_space(6.0);
         draw_sparkline(
@@ -2040,17 +1659,10 @@ fn draw_step_run_monitor(
     });
 
     ui.add_space(6.0);
-    card(ui, pal, if ko { "⚖ 질량 · 에너지 보존성 감사" } else { "⚖ Mass & Energy Conservation Audit" }, None, state, |ui, _| {
+    card(ui, pal, if ko { "⚖ 질량 보존성 감사 (Mass Balance)" } else { "⚖ Mass Conservation Audit" }, None, state, |ui, _| {
         let m_col = if summary.mass_balance_err_pct <= 5.0 {
             pal.safe
         } else if summary.mass_balance_err_pct <= 15.0 {
-            pal.caution
-        } else {
-            pal.critical
-        };
-        let e_col = if summary.energy_balance_err_pct <= 10.0 {
-            pal.safe
-        } else if summary.energy_balance_err_pct <= 25.0 {
             pal.caution
         } else {
             pal.critical
@@ -2071,28 +1683,10 @@ fn draw_step_run_monitor(
                 );
             });
         });
-        if summary.total_heat_watts > 0.05 && !project.domain.transient_thermal {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(if ko { "열수지 (입력 vs 방출)" } else { "Heat (In vs Out)" }).size(11.5).color(pal.text_muted));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(format!(
-                            "{:.1} W vs {:.1} W ({:.1}%)",
-                            summary.total_heat_watts,
-                            summary.convective_heat_out_watts + summary.radiation_heat_watts,
-                            summary.energy_balance_err_pct
-                        ))
-                        .monospace()
-                        .size(11.0)
-                        .color(e_col),
-                    );
-                });
-            });
-        }
     });
 
     ui.add_space(6.0);
-    card(ui, pal, if ko { "📍 가상 열전대 / 모니터 센서" } else { "📍 Virtual Thermocouple Probes" }, Some("probes"), state, |ui, state| {
+    card(ui, pal, if ko { "📍 가상 유동 센서 (풍속·압력계)" } else { "📍 Virtual Flow Probes" }, Some("probes"), state, |ui, state| {
         ui.horizontal_wrapped(|ui| {
             if ui
                 .selectable_label(
@@ -2139,8 +1733,8 @@ fn draw_step_run_monitor(
                         }
                         ui.label(
                             RichText::new(format!(
-                                "{:.1} °C · {:.2} m/s",
-                                pr.probe.temperature_c, pr.probe.speed
+                                "{:.2} m/s · {:.1} Pa",
+                                pr.probe.speed, pr.probe.pressure_pa
                             ))
                             .monospace()
                             .size(11.0)
@@ -2166,7 +1760,7 @@ fn draw_step_results(
     actions: &mut Vec<UiAction>,
     ko: bool,
 ) {
-    // 1. Plain-Language Safety Verdict Card
+    // 1. Plain-Language Fluid Verdict Card
     let v_col = verdict_color(summary.overall_verdict, pal);
     Frame::NONE
         .fill(v_col.linear_multiply(0.14))
@@ -2189,7 +1783,7 @@ fn draw_step_results(
         });
 
     ui.add_space(6.0);
-    card(ui, pal, if ko { "📊 핵심 공학 지표" } else { "📊 Engineering KPIs" }, Some("thermal_resistance"), state, |ui, _| {
+    card(ui, pal, if ko { "📊 핵심 유체 공학 지표" } else { "📊 Fluid Engineering KPIs" }, Some("pressure_drop"), state, |ui, _| {
         egui::Grid::new("kpi_grid")
             .num_columns(2)
             .striped(true)
@@ -2200,14 +1794,13 @@ fn draw_step_results(
                     ui.label(RichText::new(v).monospace().strong().size(12.5));
                     ui.end_row();
                 };
-                row(if ko { "최고 온도 T_max" } else { "Peak Temp" }, format!("{:.2} °C", summary.max_temp_c));
-                row(if ko { "유체 평균 온도" } else { "Mean Fluid T" }, format!("{:.2} °C", summary.mean_fluid_temp_c));
-                if let Some(rt) = summary.thermal_resistance_k_w {
-                    row(if ko { "시스템 열저항 Rθ" } else { "Thermal Res. Rθ" }, format!("{:.4} K/W", rt));
-                }
-                if project.domain.radiation_enabled {
-                    row(if ko { "표면 복사 방열 Q_rad" } else { "Radiation Q_rad" }, format!("{:.2} W", summary.radiation_heat_watts));
-                }
+                row(if ko { "최대 유속 |u|_max" } else { "Max Speed" }, format!("{:.2} m/s", summary.max_velocity_m_s));
+                row(if ko { "평균 유속 |u|_mean" } else { "Mean Speed" }, format!("{:.2} m/s", summary.mean_velocity_m_s));
+                row(if ko { "정압 강하 ΔP" } else { "Pressure Drop" }, format!("{:.2} Pa", summary.pressure_drop_pa));
+                row(if ko { "정압 범위 (min/max)" } else { "Pressure (min/max)" }, format!("{:.1} / {:.1} Pa", summary.min_pressure_pa, summary.max_pressure_pa));
+                row("Cd / Cl", format!("{:.3} / {:.3}", summary.drag_coeff_cd, summary.lift_coeff_cl));
+                row(if ko { "공력 힘 (Fx / Fz)" } else { "Aero Force (Fx/Fz)" }, format!("{:.3} / {:.3} N", summary.aero_force_n[0], summary.aero_force_n[2]));
+                row("Reynolds (Re)", format!("{:.0}", summary.reynolds_number));
                 if summary.fan_flow_cfm > 0.05 {
                     row(if ko { "축류팬 작동 풍량" } else { "Axial Fan Flow" }, format!("{:.1} CFM", summary.fan_flow_cfm));
                 }
@@ -2220,12 +1813,6 @@ fn draw_step_results(
                         format!("{:.0} / {:.0} ppm", summary.mean_species_ppm, summary.peak_species_ppm),
                     );
                 }
-                row("Nusselt (Nu)", format!("{:.2}", summary.nusselt_number));
-                row("Reynolds (Re)", format!("{:.0}", summary.reynolds_number));
-                row("Rayleigh (Ra)", format!("{:.2e}", summary.rayleigh_number));
-                row(if ko { "최대 유속 |u|" } else { "Max Speed" }, format!("{:.2} m/s", summary.max_velocity_m_s));
-                row(if ko { "정압 강하 ΔP" } else { "Pressure Drop" }, format!("{:.2} Pa", summary.pressure_drop_pa));
-                row("Cd / Cl", format!("{:.3} / {:.3}", summary.drag_coeff_cd, summary.lift_coeff_cl));
                 row(if ko { "환기 ACH / 공기연령" } else { "ACH / Air Age" }, format!("{:.1} / {:.1} s", summary.air_changes_per_hour, summary.mean_air_age_s));
                 row(if ko { "정체 구역 (Dead-zone)" } else { "Dead-zone %" }, format!("{:.1} %", summary.dead_zone_pct));
                 row(if ko { "질량 보존 오차" } else { "Mass Bal. Err" }, format!("{:.1} %", summary.mass_balance_err_pct));
@@ -2234,18 +1821,20 @@ fn draw_step_results(
 
     if !summary.part_summaries.is_empty() {
         ui.add_space(6.0);
-        card(ui, pal, if ko { "🧩 부품별 온도 판정" } else { "🧩 Component Temperatures" }, None, state, |ui, _| {
+        card(ui, pal, if ko { "🧩 부품별 표면 압력 · 공력 하중" } else { "🧩 Component Surface Pressure & Force" }, None, state, |ui, _| {
             for p in &summary.part_summaries {
-                let pc = verdict_color(p.verdict, pal);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("●").color(pc));
+                    ui.label(RichText::new("●").color(pal.accent));
                     ui.label(RichText::new(&p.name).size(12.0));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(
-                            RichText::new(format!("{:.1} / {:.0} °C", p.max_temp_c, p.max_limit_c))
-                                .monospace()
-                                .size(11.5)
-                                .color(pc),
+                            RichText::new(format!(
+                                "Δp {:.1} Pa · Fx {:.3} N",
+                                p.peak_pressure_pa, p.force_n[0]
+                            ))
+                            .monospace()
+                            .size(11.0)
+                            .color(pal.text),
                         );
                     });
                 });
@@ -2278,7 +1867,7 @@ fn draw_step_results(
             ui.label(if ko { "비교 값" } else { "Values" });
             ui.add(
                 egui::TextEdit::singleline(&mut state.sweep_values_str)
-                    .hint_text("1.0, 2.5, 4.5")
+                    .hint_text("5.0, 10.0, 15.0")
                     .desired_width(175.0),
             );
         });
@@ -2334,25 +1923,17 @@ fn draw_step_results(
                 .spacing([8.0, 3.0])
                 .show(ui, |ui| {
                     ui.label(RichText::new(state.sweep_param.unit()).strong().size(11.0));
-                    ui.label(RichText::new("T_max").strong().size(11.0));
-                    ui.label(RichText::new("Rθ").strong().size(11.0));
+                    ui.label(RichText::new("|u|_max").strong().size(11.0));
                     ui.label(RichText::new("ΔP").strong().size(11.0));
+                    ui.label(RichText::new("Cd").strong().size(11.0));
                     ui.label(RichText::new(if ko { "판정" } else { "Status" }).strong().size(11.0));
                     ui.end_row();
                     for r in &state.sweep_results {
                         let vc = verdict_color(r.verdict, pal);
                         ui.label(RichText::new(format!("{:.2}", r.param_value)).monospace().size(11.0));
-                        ui.label(RichText::new(format!("{:.1}°C", r.max_temp_c)).monospace().size(11.0));
-                        ui.label(
-                            RichText::new(
-                                r.thermal_resistance_k_w
-                                    .map(|v| format!("{v:.3}"))
-                                    .unwrap_or_else(|| "-".into()),
-                            )
-                            .monospace()
-                            .size(11.0),
-                        );
+                        ui.label(RichText::new(format!("{:.2}m/s", r.max_velocity_m_s)).monospace().size(11.0));
                         ui.label(RichText::new(format!("{:.1}Pa", r.pressure_drop_pa)).monospace().size(11.0));
+                        ui.label(RichText::new(format!("{:.2}", r.drag_coeff_cd)).monospace().size(11.0));
                         ui.label(RichText::new("●").color(vc));
                         ui.end_row();
                     }
@@ -2424,7 +2005,7 @@ fn draw_step_results(
                     .show(ui, |ui| {
                         ui.label(RichText::new(if ko { "격자" } else { "Mesh" }).strong().size(11.0));
                         ui.label(RichText::new("Δx").strong().size(11.0));
-                        ui.label(RichText::new("T_max").strong().size(11.0));
+                        ui.label(RichText::new("|u|_max").strong().size(11.0));
                         ui.label(RichText::new("ΔP").strong().size(11.0));
                         ui.label(RichText::new("GCI").strong().size(11.0));
                         ui.end_row();
@@ -2436,7 +2017,7 @@ fn draw_step_results(
                                     .size(11.0),
                             );
                             ui.label(
-                                RichText::new(format!("{:.1}°C", r.max_temp_c))
+                                RichText::new(format!("{:.2}m/s", r.max_velocity_m_s))
                                     .monospace()
                                     .size(11.0),
                             );
@@ -2460,7 +2041,7 @@ fn draw_step_results(
     );
 
     ui.add_space(6.0);
-    card(ui, pal, if ko { "💡 설계 개선 조언" } else { "💡 Design Advice" }, Some("nusselt"), state, |ui, _| {
+    card(ui, pal, if ko { "💡 유동 설계 개선 조언" } else { "💡 Flow Design Advice" }, Some("pressure_drop"), state, |ui, _| {
         let tips = if ko { &summary.advice_ko } else { &summary.advice_en };
         for tip in tips {
             ui.label(RichText::new(format!("• {tip}")).size(12.0));
@@ -2493,9 +2074,9 @@ fn draw_step_results(
         ui.add_space(4.0);
         ui.label(
             RichText::new(if ko {
-                "※ 본 결과는 설계 검토 참고용이며, 최종 안전 판단은 자격 있는 기술자가 확인해야 합니다."
+                "※ 본 결과는 유동 설계 검토 참고용이며, 최종 안전 판단은 자격 있는 기술자가 확인해야 합니다."
             } else {
-                "Note: Numerical guidance only; final engineering certification requires a qualified engineer."
+                "Note: Numerical CFD guidance only; final engineering certification requires a qualified engineer."
             })
             .size(10.5)
             .color(pal.text_muted),
@@ -2639,7 +2220,7 @@ fn draw_viewport_hud(
                         if ui
                             .checkbox(
                                 &mut view.show_isosurface,
-                                if ko { "등온/와류면" } else { "Iso" },
+                                if ko { "등치면" } else { "Iso" },
                             )
                             .changed()
                         {
@@ -2652,11 +2233,11 @@ fn draw_viewport_hud(
                             viz_dirty = true;
                         }
                         if ui
-                            .checkbox(&mut view.show_hotspot, if ko { "핫스팟" } else { "Peak" })
+                            .checkbox(&mut view.show_peak, if ko { "최댓값" } else { "Peak" })
                             .on_hover_text(if ko {
-                                "최고 온도 지점(T_max) 자동 3D 비콘 표시"
+                                "현재 활성 유동 필드의 최댓값 지점 3D 비콘 표시"
                             } else {
-                                "Highlight 3D peak thermal hotspot (T_max)"
+                                "Highlight 3D peak beacon of the active fluid field"
                             })
                             .changed()
                         {
@@ -2672,9 +2253,9 @@ fn draw_viewport_hud(
                         if ui
                             .add(probe_btn)
                             .on_hover_text(if ko {
-                                "활성화 후 3D 단면 위를 클릭하면 온도·유속·압력을 즉시 측정합니다"
+                                "활성화 후 3D 단면 위를 클릭하면 유속·정압·공기연령을 즉시 측정합니다"
                             } else {
-                                "Click anywhere on the 3D slice plane to inspect T, |u|, Δp"
+                                "Click anywhere on the 3D slice plane to inspect |u|, Δp, τ_age"
                             })
                             .clicked()
                         {
@@ -2684,13 +2265,24 @@ fn draw_viewport_hud(
                         ui.separator();
                         if ui
                             .selectable_label(
-                                view.part_mode == PartShadeMode::ThermalSurface,
-                                if ko { "열화상 CAD" } else { "Thermal CAD" },
+                                view.part_mode == PartShadeMode::SolidCad,
+                                if ko { "솔리드 CAD" } else { "Solid CAD" },
                             )
                             .clicked()
-                            && view.part_mode != PartShadeMode::ThermalSurface
+                            && view.part_mode != PartShadeMode::SolidCad
                         {
-                            view.part_mode = PartShadeMode::ThermalSurface;
+                            view.part_mode = PartShadeMode::SolidCad;
+                            viz_dirty = true;
+                        }
+                        if ui
+                            .selectable_label(
+                                view.part_mode == PartShadeMode::PressureSurface,
+                                if ko { "표면 압력" } else { "Surface Δp" },
+                            )
+                            .clicked()
+                            && view.part_mode != PartShadeMode::PressureSurface
+                        {
+                            view.part_mode = PartShadeMode::PressureSurface;
                             viz_dirty = true;
                         }
                         if ui
@@ -2904,8 +2496,8 @@ fn draw_probe_hud(
                     });
                     ui.label(
                         RichText::new(format!(
-                            "T = {:.2} °C  |  |u| = {:.3} m/s  |  Δp = {:.2} Pa",
-                            pr.temperature_c, pr.speed, pr.pressure_pa
+                            "|u| = {:.3} m/s  |  Δp = {:.2} Pa",
+                            pr.speed, pr.pressure_pa
                         ))
                         .monospace()
                         .size(11.5)
@@ -3056,9 +2648,9 @@ fn draw_multi_probe_chart(
     ];
     ui.label(
         RichText::new(if ko {
-            "센서 온도 시계열 T(t) (°C)"
+            "센서 유속 시계열 |u|(t) (m/s)"
         } else {
-            "Probe Time-History T(t) (°C)"
+            "Probe Speed History |u|(t) (m/s)"
         })
         .size(11.5)
         .color(pal.text_muted),

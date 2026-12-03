@@ -1,8 +1,7 @@
-//! Compressed `.kflow` Checkpoint Persistence & Instant Restart.
+//! Compressed `.kflow` Checkpoint Persistence & Instant Restart (Pure Fluid CFD).
 //!
-//! Embeds full 3D solved fields (`fields.bin` + `checkpoint_meta.json`) inside the standard
-//! `.kflow` ZIP container alongside `manifest.json` and `project.json`, maintaining 100%
-//! backward compatibility with `Project::load_file`.
+//! Embeds full 3D solved fluid fields (`fields.bin` + `checkpoint_meta.json`) inside the standard
+//! `.kflow` ZIP container alongside `manifest.json` and `project.json`.
 
 use std::io::{Cursor, Read, Write};
 use std::path::Path;
@@ -14,12 +13,12 @@ use zip::CompressionMethod;
 
 use crate::{MacroFields, ResidualPoint, SimulationEngine};
 
-/// Single time-series sample of all virtual thermocouple probe temperatures.
+/// Single time-series sample of all virtual anemometer/flow probe speeds (`|u|` in m/s).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ProbeHistoryPoint {
     pub step: u64,
     pub sim_time_s: f32,
-    /// `(probe_id, temperature_c)` pairs sampled at this step.
+    /// `(probe_id, speed_m_s)` pairs sampled at this step.
     pub readings: Vec<(u64, f32)>,
 }
 
@@ -47,7 +46,7 @@ struct CheckpointMeta {
     probe_history: Vec<ProbeHistoryPoint>,
 }
 
-/// Serializes project + full solved 3D simulation state into `.kflow` ZIP bytes.
+/// Serializes project + full solved 3D fluid simulation state into `.kflow` ZIP bytes.
 pub fn save_checkpoint_bytes(
     project: &Project,
     engine: &SimulationEngine,
@@ -62,7 +61,8 @@ pub fn save_checkpoint_bytes(
         let has_checkpoint = engine.step_count() > 0;
         let manifest = serde_json::json!({
             "format": "kflow",
-            "version": 1,
+            "version": 2,
+            "mode": "fluid_only",
             "has_checkpoint": has_checkpoint,
             "generator": format!("KFlow {}", env!("CARGO_PKG_VERSION")),
         });
@@ -79,7 +79,7 @@ pub fn save_checkpoint_bytes(
         if has_checkpoint {
             let fields = engine.fields();
             let meta = CheckpointMeta {
-                format_version: 1,
+                format_version: 2,
                 dims: fields.dims,
                 origin: fields.origin,
                 dx: fields.dx,
@@ -94,16 +94,15 @@ pub fn save_checkpoint_bytes(
             let meta_bytes = serde_json::to_vec(&meta).map_err(|e| e.to_string())?;
             zip.write_all(&meta_bytes).map_err(|e| e.to_string())?;
 
-            // Pack 9 f32 scalars per cell: [ux, uy, uz, p, T, nut, age, alpha, species]
+            // Pack 8 f32 scalars per cell: [ux, uy, uz, p, nut, age, alpha, species]
             let total = fields.dims[0] * fields.dims[1] * fields.dims[2];
-            let mut packed = Vec::<f32>::with_capacity(total * 9);
+            let mut packed = Vec::<f32>::with_capacity(total * 8);
             for i in 0..total {
                 let v = fields.velocity[i];
                 packed.push(v[0]);
                 packed.push(v[1]);
                 packed.push(v[2]);
                 packed.push(fields.pressure_pa[i]);
-                packed.push(fields.temperature_c[i]);
                 packed.push(fields.eddy_viscosity[i]);
                 packed.push(fields.air_age_s[i]);
                 packed.push(fields.liquid_alpha[i]);
@@ -132,7 +131,7 @@ pub fn save_checkpoint_file(
     std::fs::rename(&tmp, path).map_err(|e| e.to_string())
 }
 
-/// Loads a `.kflow` archive (or raw JSON) and restores embedded 3D checkpoint fields if present and matching.
+/// Loads a `.kflow` archive (or raw JSON) and restores embedded 3D fluid checkpoint fields if matching.
 pub fn load_checkpoint_bytes(bytes: &[u8]) -> Result<(Project, Option<LoadedCheckpoint>), String> {
     let project = Project::load_bytes(bytes)?;
     if !bytes.starts_with(b"PK") {
@@ -164,7 +163,7 @@ pub fn load_checkpoint_bytes(bytes: &[u8]) -> Result<(Project, Option<LoadedChec
     }
 
     let total = meta.dims[0] * meta.dims[1] * meta.dims[2];
-    let expected_bytes = total * 9 * std::mem::size_of::<f32>();
+    let expected_bytes = total * 8 * std::mem::size_of::<f32>();
     let raw_bytes = match archive.by_name("fields.bin") {
         Ok(entry) => {
             if entry.size() as usize != expected_bytes || entry.size() > (512 << 20) {
@@ -186,13 +185,12 @@ pub fn load_checkpoint_bytes(bytes: &[u8]) -> Result<(Project, Option<LoadedChec
 
     let mut velocity = Vec::with_capacity(total);
     let mut pressure_pa = Vec::with_capacity(total);
-    let mut temperature_c = Vec::with_capacity(total);
     let mut eddy_viscosity = Vec::with_capacity(total);
     let mut air_age_s = Vec::with_capacity(total);
     let mut liquid_alpha = Vec::with_capacity(total);
     let mut species_ppm = Vec::with_capacity(total);
 
-    for chunk in raw_bytes.chunks_exact(9 * 4) {
+    for chunk in raw_bytes.chunks_exact(8 * 4) {
         let f = |k: usize| -> f32 {
             let b = [
                 chunk[k * 4],
@@ -204,11 +202,10 @@ pub fn load_checkpoint_bytes(bytes: &[u8]) -> Result<(Project, Option<LoadedChec
         };
         velocity.push([f(0), f(1), f(2)]);
         pressure_pa.push(f(3));
-        temperature_c.push(f(4));
-        eddy_viscosity.push(f(5));
-        air_age_s.push(f(6));
-        liquid_alpha.push(f(7));
-        species_ppm.push(f(8));
+        eddy_viscosity.push(f(4));
+        air_age_s.push(f(5));
+        liquid_alpha.push(f(6));
+        species_ppm.push(f(7));
     }
 
     let fields = MacroFields {
@@ -217,7 +214,6 @@ pub fn load_checkpoint_bytes(bytes: &[u8]) -> Result<(Project, Option<LoadedChec
         dx: meta.dx,
         velocity,
         pressure_pa,
-        temperature_c,
         eddy_viscosity,
         air_age_s,
         liquid_alpha,

@@ -1,5 +1,6 @@
-// GPU WGSL Compute Shader for 3D D3Q19 Regularized LBM + Smagorinsky LES + Guo Buoyancy
-// + Patankar Power-Law Harmonic-Interface Conjugate Heat Transfer (CHT).
+// GPU WGSL Compute Shader for Pure 3D Fluid Dynamics:
+// D3Q19 Regularized LBM + Smagorinsky LES + Rotating Axial Fan (P-Q + Swirl)
+// + Porous Darcy Media + 3D VOF Hydrostatic Gravity & CSF Surface Tension.
 
 struct Params {
     nx: u32,
@@ -14,41 +15,26 @@ struct Params {
 
     cs_les: f32,
     rho_phys: f32,
-    cp_phys: f32,
-    nu_phys: f32,
-
-    prandtl: f32,
-    prandtl_turb: f32,
-    beta: f32,
-    ambient_temp_c: f32,
+    vof_liquid_density: f32,
+    vof_surface_tension: f32,
 
     gx: f32,
     gy: f32,
     gz: f32,
-    flags: u32, // bit 0: buoyancy, bit 1: wall_bl, bit 2: radiation, bit 3: multiphase_vof, bit 4: transient_thermal
-
-    rad_ambient_k: f32,
-    vof_liquid_density: f32,
-    vof_surface_tension: f32,
-    thermal_dt_s: f32,
+    flags: u32, // bit 0: multiphase_vof
 }
 
 @group(0) @binding(0) var<uniform> params: Params;
-@group(0) @binding(1) var<storage, read> cell_info: array<u32>; // low 8: cell_type, bit 8: fixed_temp, bits 16..31: part_index
-@group(0) @binding(2) var<storage, read> cell_props: array<vec4<f32>>; // x: cond, y: q_w_m3, z: presc_temp, w: porous_loss or fan u_max
-@group(0) @binding(3) var<storage, read> presc_vel: array<vec4<f32>>; // xyz: inlet vel or fan axis, w: emissivity (solid) or fan a_max (fan)
+@group(0) @binding(1) var<storage, read> cell_info: array<u32>; // low 8: cell_type, bits 16..31: part_index
+@group(0) @binding(2) var<storage, read> cell_props: array<vec4<f32>>; // x: porous_loss or fan u_max, y: fan a_max
+@group(0) @binding(3) var<storage, read> presc_vel: array<vec4<f32>>; // xyz: inlet vel or fan axis
 @group(0) @binding(4) var<storage, read> f_src: array<f32>;
 @group(0) @binding(5) var<storage, read_write> f_dst: array<f32>;
 @group(0) @binding(6) var<storage, read_write> macro_vel_p: array<vec4<f32>>; // xyz: vel [m/s], w: p [Pa]
-@group(0) @binding(7) var<storage, read> temp_src: array<f32>;
-@group(0) @binding(8) var<storage, read_write> temp_dst: array<f32>;
-@group(0) @binding(9) var<storage, read_write> nut_buf: array<f32>;
-@group(0) @binding(10) var<storage, read> fan_swirl_alpha: array<vec4<f32>>; // xyz: fan swirl [m/s], w: VOF liquid alpha
-@group(0) @binding(11) var<storage, read> thermal_props: array<vec4<f32>>; // x: rho_cp, y: contact_res/R_ext, z: k_xy_ratio, w: k_z_ratio
-@group(0) @binding(12) var<storage, read_write> temp_prev: array<f32>;
+@group(0) @binding(7) var<storage, read_write> nut_buf: array<f32>;
+@group(0) @binding(8) var<storage, read> fan_swirl_alpha: array<vec4<f32>>; // xyz: fan swirl [m/s], w: VOF liquid alpha
 
 const Q: u32 = 19u;
-const SIGMA_SB: f32 = 5.670374e-8;
 
 fn dir_c(k: u32) -> vec3<i32> {
     switch k {
@@ -256,18 +242,12 @@ fn lbm_step(@builtin(global_invocation_id) gid: vec3<u32>) {
     let accel_to_lb = (params.dt * params.dt) / params.dx;
 
     var force = vec3<f32>(0.0);
-    if (params.flags & 1u) != 0u {
-        let dt_temp = clamp(temp_src[idx] - params.ambient_temp_c, -200.0, 400.0);
-        let factor = -rho * params.beta * dt_temp * accel_to_lb;
-        force = force + factor * vec3<f32>(params.gx, params.gy, params.gz);
-    }
 
     // CELL_FAN_DISK == 5: Quadratic P-Q axial thrust + rotating blade helical swirl
     if ct == 5u {
-        let pv = presc_vel[idx];
-        let ax = pv.xyz;
-        let a_max = pv.w;
-        let u_max = max(cell_props[idx].w, 0.1);
+        let ax = presc_vel[idx].xyz;
+        let u_max = max(cell_props[idx].x, 0.1);
+        let a_max = cell_props[idx].y;
         let v_sw = fan_swirl_alpha[idx].xyz;
         let u_pre = (mom * inv_rho) * params.vel_scale;
         let u_ax = dot(u_pre, ax);
@@ -286,7 +266,7 @@ fn lbm_step(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     // Multiphase VOF hydrostatic gravity (Atwood-compensated for single-density LBM) + Brackbill CSF
-    if (params.flags & 8u) != 0u {
+    if (params.flags & 1u) != 0u {
         let a_val = clamp(fan_swirl_alpha[idx].w, 0.0, 1.0);
         if a_val > 0.005 {
             var gf = 1.85 * rho * a_val * vec3<f32>(params.gx, params.gy, params.gz) * accel_to_lb;
@@ -331,7 +311,7 @@ fn lbm_step(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     var u = (mom + 0.5 * force) * inv_rho;
     if ct == 4u {
-        let damp = 1.0 / (1.0 + 0.5 * cell_props[idx].w * params.dx);
+        let damp = 1.0 / (1.0 + 0.5 * cell_props[idx].x * params.dx);
         u = u * damp;
     }
     let u_len = length(u);
@@ -385,188 +365,4 @@ fn lbm_step(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     macro_vel_p[idx] = vec4<f32>(u * params.vel_scale, (rho - 1.0) * p_scale);
-}
-
-fn thermal_cell(gid: vec3<u32>, color: u32) {
-    if gid.x >= params.nx || gid.y >= params.ny || gid.z >= params.nz {
-        return;
-    }
-    let idx = cell_idx(gid.x, gid.y, gid.z);
-    let info = cell_info[idx];
-    let props = cell_props[idx];
-    if (info & 0x100u) != 0u {
-        temp_dst[idx] = props.z;
-        return;
-    }
-    if ((gid.x + gid.y + gid.z) & 1u) != color {
-        temp_dst[idx] = temp_src[idx];
-        return;
-    }
-    let ct = info & 0xffu;
-    if ct == 1u && props.x < 1e-4 && props.y == 0.0 {
-        temp_dst[idx] = temp_src[idx];
-        return;
-    }
-
-    let dx = params.dx;
-    let area = dx * dx;
-    let vol = dx * dx * dx;
-    let rho_cp = params.rho_phys * params.cp_phys;
-    let inv_prt = 1.0 / params.prandtl_turb;
-    let pr_cbrt = pow(params.prandtl, 1.0 / 3.0);
-    let inv_nu = 1.0 / max(params.nu_phys, 1e-12);
-    let bl_enhance = (params.flags & 2u) != 0u;
-    let rad_enabled = (params.flags & 4u) != 0u;
-    let transient = (params.flags & 16u) != 0u;
-    let part_idx = info >> 16u;
-    let t_rad_k = params.rad_ambient_k;
-    let eps_solid = presc_vel[idx].w;
-    let t_old = temp_src[idx];
-
-    var k_p = props.x;
-    if ct != 1u {
-        k_p = k_p + rho_cp * nut_buf[idx] * inv_prt;
-    }
-
-    var sum_a_nb = 0.0;
-    var sum_a_t = 0.0;
-    var net_f = 0.0;
-
-    let offsets = array<vec3<i32>, 6>(
-        vec3<i32>(-1, 0, 0),
-        vec3<i32>( 1, 0, 0),
-        vec3<i32>( 0,-1, 0),
-        vec3<i32>( 0, 1, 0),
-        vec3<i32>( 0, 0,-1),
-        vec3<i32>( 0, 0, 1),
-    );
-
-    let vel_p = macro_vel_p[idx].xyz;
-
-    for (var n: u32 = 0u; n < 6u; n = n + 1u) {
-        let off = offsets[n];
-        let nxi = i32(gid.x) + off.x;
-        let nyi = i32(gid.y) + off.y;
-        let nzi = i32(gid.z) + off.z;
-        if nxi < 0 || nxi >= i32(params.nx) || nyi < 0 || nyi >= i32(params.ny) || nzi < 0 || nzi >= i32(params.nz) {
-            continue;
-        }
-        let nb = cell_idx(u32(nxi), u32(nyi), u32(nzi));
-        let info_nb = cell_info[nb];
-        let ct_nb = info_nb & 0xffu;
-        let part_idx_nb = info_nb >> 16u;
-        let props_nb = cell_props[nb];
-
-        if ct_nb == 1u && (info_nb & 0x100u) == 0u && props_nb.x < 1e-4 {
-            continue;
-        }
-
-        let k_p_ax = select(
-            k_p,
-            k_p * select(thermal_props[idx].z, thermal_props[idx].w, off.z != 0),
-            ct == 1u,
-        );
-
-        var k_nb = props_nb.x;
-        if ct_nb != 1u {
-            k_nb = k_nb + rho_cp * nut_buf[nb] * inv_prt;
-        } else {
-            k_nb = k_nb * select(thermal_props[nb].z, thermal_props[nb].w, off.z != 0);
-        }
-
-        var k_harm = (2.0 * k_p_ax * k_nb) / max(k_p_ax + k_nb, 1e-12);
-        let is_sf = (ct == 1u) != (ct_nb == 1u);
-        if bl_enhance && is_sf {
-            let fl_idx = select(idx, nb, ct == 1u);
-            let speed = length(macro_vel_p[fl_idx].xyz);
-            let re_dx = speed * dx * inv_nu;
-            if re_dx > 2.2 {
-                let nu_bl = max(0.664 * sqrt(re_dx) * pr_cbrt, 1.0);
-                let k_fl = cell_props[fl_idx].x * nu_bl + rho_cp * nut_buf[fl_idx] * inv_prt;
-                let k_sol = select(k_nb, k_p_ax, ct == 1u);
-                k_harm = (2.0 * k_fl * k_sol) / max(k_fl + k_sol, 1e-12);
-            }
-        }
-
-        var d_face = k_harm * area / dx;
-        if ct_nb == 1u && part_idx_nb == 0xffffu && (info_nb & 0x100u) != 0u && thermal_props[nb].y > 0.0 {
-            d_face = area / (0.5 * dx / max(k_p_ax, 1e-12) + thermal_props[nb].y);
-        } else if ct == 1u && ct_nb == 1u && part_idx != 0xffffu && part_idx_nb != 0xffffu && part_idx != part_idx_nb {
-            let r_c = max(thermal_props[idx].y, thermal_props[nb].y);
-            if r_c > 0.0 {
-                d_face = area / (dx / max(k_harm, 1e-12) + r_c);
-            }
-        }
-
-        var f_face = 0.0;
-        if ct != 1u && ct_nb != 1u {
-            let vel_nb = macro_vel_p[nb].xyz;
-            let u_avg = 0.5 * (vel_p + vel_nb);
-            let u_n = dot(u_avg, vec3<f32>(off));
-            f_face = rho_cp * u_n * area;
-        }
-
-        var pe = 1e6;
-        if d_face > 1e-15 {
-            pe = abs(f_face / d_face);
-        }
-        var weight = 0.0;
-        if pe < 10.0 {
-            let base = 1.0 - 0.1 * pe;
-            let b2 = base * base;
-            weight = b2 * b2 * base;
-        }
-        let a_nb = d_face * weight + max(-f_face, 0.0);
-        sum_a_nb = sum_a_nb + a_nb;
-        sum_a_t = sum_a_t + a_nb * temp_src[nb];
-        net_f = net_f + f_face;
-
-        if rad_enabled && ct == 1u && ct_nb != 1u && eps_solid > 0.0 {
-            let t_s_k = clamp(t_old + 273.15, 150.0, 2500.0);
-            let t_s2 = t_s_k * t_s_k;
-            let t_r2 = t_rad_k * t_rad_k;
-            let h_rad = 4.0 * eps_solid * SIGMA_SB * t_s2 * t_s_k;
-            let q0 = eps_solid * SIGMA_SB * (t_s2 * t_s2 - t_r2 * t_r2);
-            let t_eff_c = t_old - q0 / max(h_rad, 1e-12);
-            let a_rad = h_rad * area;
-            sum_a_nb = sum_a_nb + a_rad;
-            sum_a_t = sum_a_t + a_rad * t_eff_c;
-        }
-    }
-
-    let source_w = props.y * vol;
-    var a_p0 = 0.0;
-    if transient {
-        a_p0 = thermal_props[idx].x * vol / max(params.thermal_dt_s, 1e-4);
-    }
-    let a_p = sum_a_nb + max(net_f, 0.0) + a_p0;
-    if a_p > 1e-15 {
-        let t_target = clamp((sum_a_t + max(net_f, 0.0) * t_old + a_p0 * temp_prev[idx] + source_w) / a_p, -100.0, 1200.0);
-        let steady_omega = select(0.85, 1.4025, ct == 1u);
-        let mu = clamp(sum_a_nb / a_p, 0.0, 0.995);
-        let tr_omega = clamp(2.0 / (1.0 + sqrt(max(1.0 - mu * mu, 0.0))), 1.0, 1.72);
-        let cell_omega = select(steady_omega, select(0.95, tr_omega, ct == 1u), transient);
-        temp_dst[idx] = clamp((1.0 - cell_omega) * t_old + cell_omega * t_target, -100.0, 1200.0);
-    } else {
-        temp_dst[idx] = t_old;
-    }
-}
-
-@compute @workgroup_size(4, 4, 4)
-fn snapshot_temp_prev(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if gid.x >= params.nx || gid.y >= params.ny || gid.z >= params.nz {
-        return;
-    }
-    let idx = cell_idx(gid.x, gid.y, gid.z);
-    temp_prev[idx] = temp_src[idx];
-}
-
-@compute @workgroup_size(4, 4, 4)
-fn thermal_step_red(@builtin(global_invocation_id) gid: vec3<u32>) {
-    thermal_cell(gid, 0u);
-}
-
-@compute @workgroup_size(4, 4, 4)
-fn thermal_step_black(@builtin(global_invocation_id) gid: vec3<u32>) {
-    thermal_cell(gid, 1u);
 }

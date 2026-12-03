@@ -1,11 +1,10 @@
 use kflow_kreate::read_kreate_or_cad_bytes;
-use kflow_model::{PartRole, PartThermalMode};
+use kflow_model::PartRole;
 
 #[test]
 fn test_kreate_and_obj_import_with_smart_roles() {
-    // Simple 100mm x 100mm x 20mm OBJ cube named `CPU_65W`
     let obj = "\
-o CPU_65W
+o Porous_Filter_Mesh
 v 0.0 0.0 0.0
 v 0.1 0.0 0.0
 v 0.1 0.1 0.0
@@ -27,17 +26,13 @@ f 3 8 7
 f 4 1 5
 f 4 5 8
 ";
-    let parts = read_kreate_or_cad_bytes("chip.obj", obj.as_bytes(), None, 1)
+    let parts = read_kreate_or_cad_bytes("filter.obj", obj.as_bytes(), None, 1)
         .expect("OBJ import succeeds");
     assert_eq!(parts.len(), 1);
     match &parts[0].role {
-        PartRole::Solid {
-            material_id,
-            thermal: PartThermalMode::HeatPower { watts },
-        } => {
-            assert_eq!(material_id, "silicon_die");
-            assert!((*watts - 65.0).abs() < 1e-4);
+        PartRole::PorousFilter { loss_coeff } => {
+            assert!(*loss_coeff > 0.0);
         }
-        other => panic!("expected 65W silicon die role, got {other:?}"),
+        other => panic!("expected PorousFilter role, got {other:?}"),
     }
 }
