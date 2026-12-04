@@ -351,6 +351,30 @@ struct CameraUniform {
     bg_top: [f32; 4],
     bg_bottom: [f32; 4],
     viewport_params: [f32; 4],
+    /// x: fog start distance, y: fog end distance, z: fog strength `[0..1]`, w: reserved
+    fog_params: [f32; 4],
+}
+
+/// Per-frame presentation options for [`ViewportRenderer::draw_region`].
+#[derive(Clone, Copy, Debug)]
+pub struct DrawOptions {
+    pub dark_bg: bool,
+    pub show_contours: bool,
+    /// Continuous animation phase driving streamline pulses (seconds-ish, monotonic).
+    pub anim_phase: f32,
+    /// Subtle atmospheric depth cue that fades distant geometry toward the backdrop.
+    pub depth_fog: bool,
+}
+
+impl Default for DrawOptions {
+    fn default() -> Self {
+        Self {
+            dark_bg: true,
+            show_contours: true,
+            anim_phase: 0.0,
+            depth_fog: true,
+        }
+    }
 }
 
 #[repr(C)]
@@ -365,18 +389,181 @@ struct GpuVertex {
 
 static NEXT_GEOM_GEN: AtomicU64 = AtomicU64::new(1);
 
+/// Cached inputs needed to re-animate Lagrangian comet tracers without re-tracing streamlines.
+struct ParticleLayer {
+    enabled: bool,
+    lines: Vec<Vec<StreamlinePoint>>,
+    v_min: f32,
+    v_span: f32,
+    head_r: f32,
+    colormap: ColormapKind,
+}
+
 pub struct SceneGeometryBuffers {
+    /// Changes whenever the static (non-animated) layers are rebuilt.
     pub generation: u64,
+    /// Changes whenever the animated tracer-particle layer is regenerated.
+    pub particle_generation: u64,
     opaque_verts: Vec<GpuVertex>,
     opaque_indices: Vec<u32>,
     alpha_verts: Vec<GpuVertex>,
     alpha_indices: Vec<u32>,
     line_verts: Vec<GpuVertex>,
+    particle_verts: Vec<GpuVertex>,
+    particle_indices: Vec<u32>,
+    particles: ParticleLayer,
     pub field_min: f32,
     pub field_max: f32,
     pub peak_pos: Option<[f32; 3]>,
     pub peak_value: f32,
     pub streamline_mesh: ColoredMesh,
+}
+
+impl SceneGeometryBuffers {
+    /// `true` when the scene contains animated flow tracers that change every frame.
+    pub fn has_animated_particles(&self) -> bool {
+        self.particles.enabled && !self.particles.lines.is_empty()
+    }
+
+    /// Regenerates only the animated comet-tracer layer for a new animation phase.
+    ///
+    /// This is orders of magnitude cheaper than [`build_scene_geometry`]: streamlines are
+    /// traced once per static rebuild and merely re-sampled here, so idle viewports can keep
+    /// animating smoothly without re-running field evaluation, iso-surfacing or tessellation.
+    pub fn update_particles(&mut self, anim_phase: f32) {
+        self.particle_verts.clear();
+        self.particle_indices.clear();
+        if self.has_animated_particles() {
+            build_particle_layer(
+                &mut self.particle_verts,
+                &mut self.particle_indices,
+                &self.particles,
+                anim_phase,
+            );
+        }
+        self.particle_generation = NEXT_GEOM_GEN.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn build_particle_layer(
+    verts: &mut Vec<GpuVertex>,
+    indices: &mut Vec<u32>,
+    layer: &ParticleLayer,
+    anim_phase: f32,
+) {
+    let head_r = layer.head_r;
+    for (li, line) in layer.lines.iter().enumerate() {
+        if line.len() < 6 {
+            continue;
+        }
+        let total_t = line.last().map(|p| p.time_s).unwrap_or(0.0);
+        if total_t.is_nan() || total_t <= 1e-5 {
+            continue;
+        }
+        let comet_count = if line.len() >= 48 { 5 } else { 4 };
+        for seed_k in 0..comet_count {
+            let phase_u = (anim_phase * 0.85
+                + (li as f32) * 0.618_034
+                + (seed_k as f32) / (comet_count as f32))
+                .fract();
+            let t_head = phase_u * total_t;
+            let (head_pos, head_dir, head_spd) = sample_streamline_at_time(line, t_head);
+            let nv = ((head_spd - layer.v_min) / layer.v_span).clamp(0.0, 1.0);
+            let c = layer.colormap.sample(nv);
+            let head_col = [
+                (c[0] * 0.34 + 0.66).min(1.0),
+                (c[1] * 0.34 + 0.66).min(1.0),
+                (c[2] * 0.34 + 0.66).min(1.0),
+                0.98,
+            ];
+            let tail_base_col = [
+                (c[0] * 0.62 + 0.38).min(1.0),
+                (c[1] * 0.62 + 0.38).min(1.0),
+                (c[2] * 0.62 + 0.38).min(1.0),
+                1.0,
+            ];
+
+            // Long gossamer comet wake ribbon following exact streamline curvature
+            let tail_dt = total_t * (0.14 + 0.10 * nv);
+            push_comet_tail(
+                verts,
+                indices,
+                line,
+                t_head,
+                tail_dt,
+                head_r * 0.88,
+                tail_base_col,
+            );
+
+            // Sleek glowing teardrop comet head
+            push_arrow_diamond(verts, indices, head_pos, head_dir, head_r, head_col, 3);
+        }
+    }
+}
+
+/// Minimum/maximum of `|u|` over fluid cells without allocating a full scalar field.
+fn fluid_speed_range(grid: &VoxelGrid, fields: &MacroFields) -> (f32, f32) {
+    let mut lo = f32::INFINITY;
+    let mut hi = f32::NEG_INFINITY;
+    for (i, &ct) in grid.cell_type.iter().enumerate() {
+        if ct == CELL_SOLID {
+            continue;
+        }
+        let v = fields.velocity[i];
+        let s = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        if s.is_finite() {
+            lo = lo.min(s);
+            hi = hi.max(s);
+        }
+    }
+    sanitize_range(lo, hi)
+}
+
+/// Minimum/maximum of gauge pressure over fluid cells without allocating a full scalar field.
+fn fluid_pressure_range(grid: &VoxelGrid, fields: &MacroFields) -> (f32, f32) {
+    let mut lo = f32::INFINITY;
+    let mut hi = f32::NEG_INFINITY;
+    for (i, &ct) in grid.cell_type.iter().enumerate() {
+        if ct == CELL_SOLID {
+            continue;
+        }
+        let p = fields.pressure_pa[i];
+        if p.is_finite() {
+            lo = lo.min(p);
+            hi = hi.max(p);
+        }
+    }
+    sanitize_range(lo, hi)
+}
+
+fn sanitize_range(lo: f32, hi: f32) -> (f32, f32) {
+    if !lo.is_finite() || !hi.is_finite() {
+        return (0.0, 1.0);
+    }
+    if (hi - lo).abs() < 1e-6 {
+        return (lo, lo + 1.0);
+    }
+    (lo, hi)
+}
+
+/// Rounds `raw` up to a "nice" 1 / 2 / 5 × 10ⁿ step for engineering grids and axis ticks.
+pub fn nice_step(raw: f32) -> f32 {
+    if !(raw.is_finite() && raw > 0.0) {
+        return 1.0;
+    }
+    let exp = raw.log10().floor();
+    let base = 10f32.powf(exp);
+    let frac = raw / base;
+    let nice = if frac <= 1.0 {
+        1.0
+    } else if frac <= 2.0 {
+        2.0
+    } else if frac <= 5.0 {
+        5.0
+    } else {
+        10.0
+    };
+    nice * base
 }
 
 fn sample_trilinear_scalar(grid: &VoxelGrid, field: &[f32], pos: [f32; 3]) -> f32 {
@@ -420,11 +607,29 @@ pub fn build_scene_geometry(
     let nu_phys = project.domain.fluid().kinematic_viscosity;
     let (scalar, auto_f_min, auto_f_max) =
         compute_scalar_field(settings.field, grid, fields, nu_phys);
-    let (_, auto_v_min, auto_v_max) =
-        compute_scalar_field(FieldKind::VelocityMag, grid, fields, nu_phys);
-    let (_, auto_p_min, auto_p_max) =
-        compute_scalar_field(FieldKind::Pressure, grid, fields, nu_phys);
-    let (f_min, f_max) = if settings.scale_lock && settings.scale_max > settings.scale_min + 1e-4 {
+    // Reuse the active field's range when it already is |u| / Δp instead of re-evaluating
+    // (and re-allocating) whole-grid scalar fields every rebuild.
+    let (auto_v_min, auto_v_max) = if settings.field == FieldKind::VelocityMag {
+        (auto_f_min, auto_f_max)
+    } else {
+        fluid_speed_range(grid, fields)
+    };
+    let needs_pressure = settings.part_mode == PartShadeMode::PressureSurface
+        && project
+            .parts
+            .iter()
+            .any(|p| p.visible && matches!(p.role, kflow_model::PartRole::SolidObstacle { .. }));
+    let (auto_p_min, auto_p_max) = if settings.field == FieldKind::Pressure {
+        (auto_f_min, auto_f_max)
+    } else if needs_pressure {
+        fluid_pressure_range(grid, fields)
+    } else {
+        (0.0, 1.0)
+    };
+    let scale_ok = settings.scale_min.is_finite()
+        && settings.scale_max.is_finite()
+        && settings.scale_max > settings.scale_min + 1e-4;
+    let (f_min, f_max) = if settings.scale_lock && scale_ok {
         (settings.scale_min, settings.scale_max)
     } else {
         (auto_f_min, auto_f_max)
@@ -441,6 +646,17 @@ pub fn build_scene_geometry(
     let mut alpha_verts = Vec::new();
     let mut alpha_indices = Vec::new();
     let mut line_verts = Vec::new();
+
+    // 0. Soft studio ground shadow beneath the domain (drawn first in the blended pass)
+    if settings.show_domain_box {
+        push_ground_shadow(
+            &mut alpha_verts,
+            &mut alpha_indices,
+            project.domain.min,
+            project.domain.max,
+            settings.dark_background,
+        );
+    }
 
     // 1. CAD / Scene Parts (studio solid CAD or surface-pressure Cp mapping + crisp CAD crease edges)
     let crease_col = if settings.dark_background {
@@ -609,6 +825,14 @@ pub fn build_scene_geometry(
         uvs: Vec::new(),
         indices: Vec::new(),
     };
+    let mut particle_layer = ParticleLayer {
+        enabled: false,
+        lines: Vec::new(),
+        v_min,
+        v_span,
+        head_r: 0.0,
+        colormap: settings.colormap,
+    };
     if settings.show_streamlines || settings.show_particles {
         let lines = trace_streamlines(grid, fields, settings.streamline_count.max(8));
         if settings.show_streamlines && !lines.is_empty() {
@@ -635,62 +859,9 @@ pub fn build_scene_geometry(
         }
 
         if settings.show_particles && !lines.is_empty() {
-            let head_r = (grid.dx * 0.19).max(0.00055);
-            for (li, line) in lines.iter().enumerate() {
-                if line.len() < 6 {
-                    continue;
-                }
-                let total_t = line.last().map(|p| p.time_s).unwrap_or(0.0);
-                if total_t <= 1e-5 {
-                    continue;
-                }
-                let comet_count = if line.len() >= 48 { 5 } else { 4 };
-                for seed_k in 0..comet_count {
-                    let phase_u = (anim_phase * 0.85
-                        + (li as f32) * 0.618_034
-                        + (seed_k as f32) / (comet_count as f32))
-                        .fract();
-                    let t_head = phase_u * total_t;
-                    let (head_pos, head_dir, head_spd) = sample_streamline_at_time(line, t_head);
-                    let nv = ((head_spd - v_min) / v_span).clamp(0.0, 1.0);
-                    let c = settings.colormap.sample(nv);
-                    let head_col = [
-                        (c[0] * 0.34 + 0.66).min(1.0),
-                        (c[1] * 0.34 + 0.66).min(1.0),
-                        (c[2] * 0.34 + 0.66).min(1.0),
-                        0.98,
-                    ];
-                    let tail_base_col = [
-                        (c[0] * 0.62 + 0.38).min(1.0),
-                        (c[1] * 0.62 + 0.38).min(1.0),
-                        (c[2] * 0.62 + 0.38).min(1.0),
-                        1.0,
-                    ];
-
-                    // Long gossamer comet wake ribbon following exact streamline curvature
-                    let tail_dt = total_t * (0.14 + 0.10 * nv);
-                    push_comet_tail(
-                        &mut alpha_verts,
-                        &mut alpha_indices,
-                        line,
-                        t_head,
-                        tail_dt,
-                        head_r * 0.88,
-                        tail_base_col,
-                    );
-
-                    // Sleek glowing teardrop comet head
-                    push_arrow_diamond(
-                        &mut alpha_verts,
-                        &mut alpha_indices,
-                        head_pos,
-                        head_dir,
-                        head_r,
-                        head_col,
-                        3,
-                    );
-                }
-            }
+            particle_layer.enabled = true;
+            particle_layer.head_r = (grid.dx * 0.19).max(0.00055);
+            particle_layer.lines = lines;
         }
     }
 
@@ -853,19 +1024,25 @@ pub fn build_scene_geometry(
         );
     }
 
-    SceneGeometryBuffers {
+    let mut out = SceneGeometryBuffers {
         generation: NEXT_GEOM_GEN.fetch_add(1, Ordering::Relaxed),
+        particle_generation: 0,
         opaque_verts,
         opaque_indices,
         alpha_verts,
         alpha_indices,
         line_verts,
+        particle_verts: Vec::new(),
+        particle_indices: Vec::new(),
+        particles: particle_layer,
         field_min: f_min,
         field_max: f_max,
         peak_pos,
         peak_value: if best_val.is_finite() { best_val } else { 0.0 },
         streamline_mesh,
-    }
+    };
+    out.update_particles(anim_phase);
+    out
 }
 
 fn append_colored_mesh(
@@ -1570,26 +1747,120 @@ fn push_box_wireframe(lines: &mut Vec<GpuVertex>, min: [f32; 3], max: [f32; 3], 
     }
 }
 
+/// Engineering floor grid on "nice" 1/2/5 metric spacing with brighter major lines,
+/// extending a little beyond the domain footprint and fading out radially so the scene
+/// sits on a soft studio ground instead of a hard-edged lattice.
 fn push_floor_grid(lines: &mut Vec<GpuVertex>, min: [f32; 3], max: [f32; 3], dark: bool) {
-    let col = if dark {
-        [0.18, 0.23, 0.31, 0.48]
+    let (minor_rgb, major_rgb) = if dark {
+        ([0.20, 0.26, 0.35], [0.30, 0.38, 0.50])
     } else {
-        [0.64, 0.69, 0.76, 0.58]
+        ([0.62, 0.67, 0.75], [0.48, 0.54, 0.64])
     };
-    let z = min[2];
-    let divs = 10;
-    for i in 1..divs {
-        let t = i as f32 / divs as f32;
-        let x = min[0] + (max[0] - min[0]) * t;
-        let y = min[1] + (max[1] - min[1]) * t;
-        push_line(lines, [x, min[1], z], [x, max[1], z], col);
-        push_line(lines, [min[0], y, z], [max[0], y, z], col);
+    let sx = (max[0] - min[0]).max(1e-6);
+    let sy = (max[1] - min[1]).max(1e-6);
+    let step = nice_step(sx.max(sy) / 12.0);
+    if !(step.is_finite() && step > 0.0) {
+        return;
     }
-    // RGB XYZ axis triad at domain min corner
-    let span = ((max[0] - min[0]).min(max[1] - min[1])) * 0.14;
-    push_line(lines, min, [min[0] + span, min[1], min[2]], [0.96, 0.30, 0.30, 1.0]);
-    push_line(lines, min, [min[0], min[1] + span, min[2]], [0.28, 0.88, 0.44, 1.0]);
-    push_line(lines, min, [min[0], min[1], min[2] + span], [0.28, 0.64, 0.98, 1.0]);
+    let cx = 0.5 * (min[0] + max[0]);
+    let cy = 0.5 * (min[1] + max[1]);
+    let ext = 0.5 * sx.max(sy) * 1.45;
+    let z = min[2];
+    let x0 = ((cx - ext) / step).floor() as i64;
+    let x1 = ((cx + ext) / step).ceil() as i64;
+    let y0 = ((cy - ext) / step).floor() as i64;
+    let y1 = ((cy + ext) / step).ceil() as i64;
+    // Guard against pathological domains producing millions of lines
+    if (x1 - x0) > 400 || (y1 - y0) > 400 {
+        return;
+    }
+    const SEGS: usize = 10;
+    let fade = |x: f32, y: f32| -> f32 {
+        let dx = (x - cx) / ext;
+        let dy = (y - cy) / ext;
+        let r = (dx * dx + dy * dy).sqrt();
+        (1.0 - r).clamp(0.0, 1.0).powf(0.8)
+    };
+    let mut emit = |a: [f32; 2], b: [f32; 2], major: bool| {
+        let rgb = if major { major_rgb } else { minor_rgb };
+        let base_a = if major { 0.62 } else { 0.36 };
+        for k in 0..SEGS {
+            let t0 = k as f32 / SEGS as f32;
+            let t1 = (k + 1) as f32 / SEGS as f32;
+            let p0 = [a[0] + (b[0] - a[0]) * t0, a[1] + (b[1] - a[1]) * t0];
+            let p1 = [a[0] + (b[0] - a[0]) * t1, a[1] + (b[1] - a[1]) * t1];
+            let f0 = fade(p0[0], p0[1]);
+            let f1 = fade(p1[0], p1[1]);
+            if f0 <= 0.01 && f1 <= 0.01 {
+                continue;
+            }
+            lines.push(GpuVertex {
+                pos: [p0[0], p0[1], z],
+                normal: [0.0, 0.0, 1.0],
+                color: [rgb[0], rgb[1], rgb[2], base_a * f0],
+                uv: [0.0, 0.0],
+                mode: 1,
+            });
+            lines.push(GpuVertex {
+                pos: [p1[0], p1[1], z],
+                normal: [0.0, 0.0, 1.0],
+                color: [rgb[0], rgb[1], rgb[2], base_a * f1],
+                uv: [0.0, 0.0],
+                mode: 1,
+            });
+        }
+    };
+    for i in x0..=x1 {
+        let x = i as f32 * step;
+        emit([x, cy - ext], [x, cy + ext], i.rem_euclid(5) == 0);
+    }
+    for j in y0..=y1 {
+        let y = j as f32 * step;
+        emit([cx - ext, y], [cx + ext, y], j.rem_euclid(5) == 0);
+    }
+
+    // RGB XYZ axis triad at domain min corner (doubled offset strokes read bolder under MSAA)
+    let span = ((max[0] - min[0]).min(max[1] - min[1])) * 0.16;
+    let off = span * 0.012;
+    for d in [0.0, off] {
+        let o = [min[0] + d, min[1] + d, min[2] + d];
+        push_line(lines, o, [o[0] + span, o[1], o[2]], [0.96, 0.30, 0.30, 1.0]);
+        push_line(lines, o, [o[0], o[1] + span, o[2]], [0.28, 0.88, 0.44, 1.0]);
+        push_line(lines, o, [o[0], o[1], o[2] + span], [0.28, 0.64, 0.98, 1.0]);
+    }
+}
+
+/// Large soft radial contact-shadow quad under the domain (mode 6, shaded in `viewport.wgsl`).
+fn push_ground_shadow(
+    verts: &mut Vec<GpuVertex>,
+    indices: &mut Vec<u32>,
+    min: [f32; 3],
+    max: [f32; 3],
+    dark: bool,
+) {
+    let sx = (max[0] - min[0]).max(1e-6);
+    let sy = (max[1] - min[1]).max(1e-6);
+    let cx = 0.5 * (min[0] + max[0]);
+    let cy = 0.5 * (min[1] + max[1]);
+    let ext = 0.5 * sx.max(sy) * 1.5;
+    // Sit a hair below the floor grid to avoid z-fighting with grid lines
+    let z = min[2] - 1e-4 * sx.max(sy);
+    let col = if dark {
+        [0.0, 0.0, 0.0, 0.38]
+    } else {
+        [0.22, 0.27, 0.36, 0.20]
+    };
+    let base = verts.len() as u32;
+    for (u, v) in [(-1.0f32, -1.0f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+        verts.push(GpuVertex {
+            pos: [cx + u * ext, cy + v * ext, z],
+            normal: [0.0, 0.0, 1.0],
+            color: col,
+            uv: [u * (ext / (0.5 * sx)), v * (ext / (0.5 * sy))],
+            mode: 6,
+        });
+    }
+    indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
 }
 
 /// Renders 3D cyan inlet cones and warm amber outlet/vent cones on open outer domain faces.
@@ -1691,6 +1962,71 @@ struct CachedGpuMeshes {
     ln_count: u32,
 }
 
+/// Persistent, growable vertex/index buffers for the per-frame animated particle layer.
+/// Re-used across frames via `queue.write_buffer` instead of allocating new GPU buffers.
+struct DynamicMeshBuffers {
+    generation: u64,
+    vb: Option<wgpu::Buffer>,
+    vb_cap: u64,
+    ib: Option<wgpu::Buffer>,
+    ib_cap: u64,
+    count: u32,
+}
+
+impl DynamicMeshBuffers {
+    fn new() -> Self {
+        Self {
+            generation: 0,
+            vb: None,
+            vb_cap: 0,
+            ib: None,
+            ib_cap: 0,
+            count: 0,
+        }
+    }
+
+    fn upload(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        verts: &[GpuVertex],
+        indices: &[u32],
+        generation: u64,
+    ) {
+        self.generation = generation;
+        self.count = indices.len() as u32;
+        if verts.is_empty() || indices.is_empty() {
+            self.count = 0;
+            return;
+        }
+        let vb_bytes: &[u8] = bytemuck::cast_slice(verts);
+        let ib_bytes: &[u8] = bytemuck::cast_slice(indices);
+        let grow = |need: u64| (need.next_power_of_two()).max(64 * 1024);
+        if self.vb.is_none() || (vb_bytes.len() as u64) > self.vb_cap {
+            self.vb_cap = grow(vb_bytes.len() as u64);
+            self.vb = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("vp particle vbuf"),
+                size: self.vb_cap,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+        }
+        if self.ib.is_none() || (ib_bytes.len() as u64) > self.ib_cap {
+            self.ib_cap = grow(ib_bytes.len() as u64);
+            self.ib = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("vp particle ibuf"),
+                size: self.ib_cap,
+                usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+        }
+        if let (Some(vb), Some(ib)) = (&self.vb, &self.ib) {
+            queue.write_buffer(vb, 0, vb_bytes);
+            queue.write_buffer(ib, 0, ib_bytes);
+        }
+    }
+}
+
 struct CachedMsaaTargets {
     size: (u32, u32),
     _msaa_color: wgpu::Texture,
@@ -1708,6 +2044,7 @@ pub struct ViewportRenderer {
     cam_bg: wgpu::BindGroup,
     cached_targets: Option<CachedMsaaTargets>,
     cached_meshes: Option<CachedGpuMeshes>,
+    particle_buffers: DynamicMeshBuffers,
 }
 
 impl ViewportRenderer {
@@ -1897,6 +2234,7 @@ impl ViewportRenderer {
             cam_bg,
             cached_targets: None,
             cached_meshes: None,
+            particle_buffers: DynamicMeshBuffers::new(),
         }
     }
 
@@ -1914,28 +2252,79 @@ impl ViewportRenderer {
         show_contours: bool,
         anim_phase: f32,
     ) {
-        let w = width.max(1);
-        let h = height.max(1);
-        let aspect = w as f32 / h as f32;
+        self.draw_region(
+            device,
+            queue,
+            color_view,
+            (width, height),
+            (width, height),
+            camera,
+            geom,
+            DrawOptions {
+                dark_bg,
+                show_contours,
+                anim_phase,
+                depth_fog: true,
+            },
+        );
+    }
+
+    /// Renders into the top-left `region` sub-rectangle of a (possibly larger, size-bucketed)
+    /// `target` texture. The projection aspect ratio follows the *region*, so callers can keep
+    /// a texture allocation across small window resizes without stretching the image.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_region(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        color_view: &wgpu::TextureView,
+        target: (u32, u32),
+        region: (u32, u32),
+        camera: &OrbitCamera,
+        geom: &SceneGeometryBuffers,
+        opts: DrawOptions,
+    ) {
+        let w = target.0.max(1);
+        let h = target.1.max(1);
+        let rw = region.0.clamp(1, w);
+        let rh = region.1.clamp(1, h);
+        let aspect = rw as f32 / rh as f32;
+        let dark_bg = opts.dark_bg;
         let eye = camera.eye();
         // Rich studio sRGB palette (converted to linear inside viewport.wgsl)
         let (bg_top, bg_bot) = if dark_bg {
-            ([0.095, 0.125, 0.175, 1.0], [0.038, 0.052, 0.082, 1.0])
+            ([0.105, 0.135, 0.190, 1.0], [0.034, 0.046, 0.072, 1.0])
         } else {
-            ([0.960, 0.968, 0.980, 1.0], [0.855, 0.882, 0.922, 1.0])
+            ([0.972, 0.978, 0.988, 1.0], [0.842, 0.870, 0.912, 1.0])
         };
+        let fog_start = camera.distance * 0.85;
+        let fog_end = camera.distance * 3.2;
 
         let u_cam = CameraUniform {
             view_proj: camera.view_proj(aspect).to_cols_array_2d(),
             eye_pos: [eye.x, eye.y, eye.z, 1.0],
-            light_dir: [0.52, -0.60, 0.80, anim_phase],
+            light_dir: [0.52, -0.60, 0.80, opts.anim_phase],
             bg_top,
             bg_bottom: bg_bot,
             viewport_params: [
-                w as f32,
-                h as f32,
-                if show_contours { 1.0 } else { 0.0 },
+                rw as f32,
+                rh as f32,
+                if opts.show_contours { 1.0 } else { 0.0 },
                 if dark_bg { 1.0 } else { 0.0 },
+            ],
+            fog_params: [
+                fog_start,
+                fog_end.max(fog_start + 1e-4),
+                if opts.depth_fog {
+                    if dark_bg {
+                        0.55
+                    } else {
+                        0.45
+                    }
+                } else {
+                    0.0
+                },
+                0.0,
             ],
         };
         queue.write_buffer(&self.cam_buf, 0, bytemuck::bytes_of(&u_cam));
@@ -2021,8 +2410,22 @@ impl ViewportRenderer {
             });
         }
 
-        let targets = self.cached_targets.as_ref().unwrap();
-        let meshes = self.cached_meshes.as_ref().unwrap();
+        if self.particle_buffers.generation != geom.particle_generation {
+            self.particle_buffers.upload(
+                device,
+                queue,
+                &geom.particle_verts,
+                &geom.particle_indices,
+                geom.particle_generation,
+            );
+        }
+
+        let (Some(targets), Some(meshes)) =
+            (self.cached_targets.as_ref(), self.cached_meshes.as_ref())
+        else {
+            return;
+        };
+        let particles = &self.particle_buffers;
 
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("kflow vp draw"),
@@ -2052,6 +2455,10 @@ impl ViewportRenderer {
                 multiview_mask: None,
             });
 
+            if (rw, rh) != (w, h) {
+                rpass.set_viewport(0.0, 0.0, rw as f32, rh as f32, 0.0, 1.0);
+                rpass.set_scissor_rect(0, 0, rw, rh);
+            }
             rpass.set_bind_group(0, &self.cam_bg, &[]);
             rpass.set_pipeline(&self.bg_pipeline);
             rpass.draw(0..3, 0..1);
@@ -2074,6 +2481,15 @@ impl ViewportRenderer {
                 rpass.set_vertex_buffer(0, vb.slice(..));
                 rpass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
                 rpass.draw_indexed(0..meshes.al_count, 0, 0..1);
+            }
+
+            if particles.count > 0 {
+                if let (Some(vb), Some(ib)) = (&particles.vb, &particles.ib) {
+                    rpass.set_pipeline(&self.alpha_pipeline);
+                    rpass.set_vertex_buffer(0, vb.slice(..));
+                    rpass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                    rpass.draw_indexed(0..particles.count, 0, 0..1);
+                }
             }
         }
         queue.submit(Some(enc.finish()));
