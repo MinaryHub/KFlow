@@ -62,7 +62,11 @@ pub fn parse_quantity(input: &str, kind: QuantityKind) -> Result<f32, String> {
         return Err("non-finite value".into());
     }
 
-    convert_unit(raw, unit_part, kind).map(|v| v as f32)
+    let v = convert_unit(raw, unit_part, kind)? as f32;
+    if !v.is_finite() {
+        return Err("value out of range".into());
+    }
+    Ok(v)
 }
 
 fn convert_unit(val: f64, unit: &str, kind: QuantityKind) -> Result<f64, String> {
@@ -118,9 +122,14 @@ fn convert_unit(val: f64, unit: &str, kind: QuantityKind) -> Result<f64, String>
     }
 }
 
+/// Maximum nesting of parentheses / unary signs accepted by the expression parser.
+/// Prevents stack overflow (process abort) on pathological user input like `((((...` .
+const MAX_EXPR_DEPTH: usize = 64;
+
 struct Parser<'a> {
     s: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -167,6 +176,16 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_factor(&mut self) -> Result<f64, String> {
+        self.depth += 1;
+        if self.depth > MAX_EXPR_DEPTH {
+            return Err("expression nested too deeply".into());
+        }
+        let out = self.parse_factor_inner();
+        self.depth -= 1;
+        out
+    }
+
+    fn parse_factor_inner(&mut self) -> Result<f64, String> {
         match self.peek() {
             Some(b'+') => {
                 self.pos += 1;
@@ -216,9 +235,13 @@ impl<'a> Parser<'a> {
 }
 
 fn eval_expr(expr: &str) -> Result<f64, String> {
+    if expr.len() > 4096 {
+        return Err("expression too long".into());
+    }
     let mut p = Parser {
         s: expr.as_bytes(),
         pos: 0,
+        depth: 0,
     };
     let val = p.parse_expr()?;
     p.skip_ws();
@@ -235,6 +258,12 @@ mod tests {
     #[test]
     fn parses_units_and_expressions() {
         assert!((parse_quantity("1.5 kPa", QuantityKind::Pressure).unwrap() - 1500.0).abs() < 1e-3);
+        // Pathological nesting must be rejected gracefully instead of overflowing the stack
+        let deep = format!("{}1{}", "(".repeat(5000), ")".repeat(5000));
+        assert!(parse_quantity(&deep, QuantityKind::Velocity).is_err());
+        let signs = format!("{}5 m/s", "-".repeat(3000));
+        assert!(parse_quantity(&signs, QuantityKind::Velocity).is_err());
+        assert!(parse_quantity("1 / 0 m/s", QuantityKind::Velocity).is_err());
         assert!((parse_quantity("120 CFM", QuantityKind::FlowRate).unwrap() - 0.0566337).abs() < 1e-4);
         assert!((parse_quantity("50 mm", QuantityKind::Length).unwrap() - 0.05).abs() < 1e-6);
         assert!((parse_quantity("36 km/h", QuantityKind::Velocity).unwrap() - 10.0).abs() < 1e-4);
