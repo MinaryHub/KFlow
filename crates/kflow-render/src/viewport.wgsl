@@ -14,6 +14,7 @@ struct CameraUniform {
     bg_bottom: vec4<f32>,
     viewport_params: vec4<f32>, // x: width, y: height, z: contours_enabled (0/1), w: dark_bg (0/1)
     fog_params: vec4<f32>,      // x: fog start, y: fog end, z: fog strength, w: reserved
+    flow_params: vec4<f32>,     // x: anim clock [visual s], y: streak rate [tiles/s at u_max], z: tile [m], w: enabled
 }
 
 @group(0) @binding(0) var<uniform> cam: CameraUniform;
@@ -25,7 +26,8 @@ struct MeshVertexIn {
     @location(3) uv: vec2<f32>,
     // 0: lit studio CAD, 1: unlit line, 2: scalar slice plane,
     // 3: emissive comet/beacon, 4: silky animated fluid filament, 5: glassy VOF water surface,
-    // 6: soft radial ground contact shadow
+    // 6: soft radial ground contact shadow,
+    // 7: scalar slice plane + animated flow streaks (normal.xy = in-plane velocity / u_max, normal.z = axis)
     @location(4) mode: u32,
 }
 
@@ -111,6 +113,85 @@ fn fs_bg(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
     return vec4<f32>(dither_linear(col, frag.xy), 1.0);
 }
 
+// Colormap slice shading with refined anti-aliased major & minor iso-contour lines (sRGB in/out).
+fn slice_contour_srgb(color: vec3<f32>, uv: vec2<f32>) -> vec3<f32> {
+    var rgb_srgb = color;
+    if cam.viewport_params.z > 0.5 && uv.y < 0.5 {
+        let s = clamp(uv.x, 0.0, 1.0);
+        let grad = fwidth(s);
+        let grad_ok = smoothstep(0.00035, 0.0025, grad)
+            * smoothstep(0.012, 0.04, s)
+            * smoothstep(0.988, 0.96, s);
+
+        // 20 delicate minor contours + 5 crisp major contours
+        let bands_minor = s * 20.0;
+        let dist_minor = abs(fract(bands_minor + 0.5) - 0.5);
+        let fw_minor = max(fwidth(bands_minor), 0.0035);
+        let minor_mask = (1.0 - smoothstep(0.0, fw_minor * 1.08, dist_minor)) * grad_ok;
+
+        let bands_major = s * 5.0;
+        let dist_major = abs(fract(bands_major + 0.5) - 0.5);
+        let fw_major = max(fwidth(bands_major), 0.0035);
+        let major_mask = (1.0 - smoothstep(0.0, fw_major * 1.42, dist_major)) * grad_ok;
+
+        let luma = dot(rgb_srgb, vec3<f32>(0.299, 0.587, 0.114));
+        let line_col = select(vec3<f32>(0.96, 0.98, 1.0), vec3<f32>(0.03, 0.05, 0.09), luma > 0.48);
+        rgb_srgb = mix(rgb_srgb, line_col, minor_mask * 0.20);
+        rgb_srgb = mix(rgb_srgb, line_col, major_mask * 0.50);
+    }
+    return rgb_srgb;
+}
+
+// One layer of flow-aligned dashes inside tile-local coordinates. Directions are evaluated per
+// tile so curved flow cannot shear the pattern across the whole plane; the tent weight `w`
+// makes four half-offset layers sum to a seamless texture.
+fn flow_dash_layer(q: vec2<f32>, d: vec2<f32>, travel: f32, offset: vec2<f32>) -> f32 {
+    let g = q + offset;
+    let cell = floor(g);
+    let f = fract(g) - vec2<f32>(0.5, 0.5);
+    let w = (1.0 - 2.0 * abs(f.x)) * (1.0 - 2.0 * abs(f.y));
+    let pp = vec2<f32>(-d.y, d.x);
+    let s = dot(f, d);
+    let t = dot(f, pp);
+    let r = hash12(cell * 1.37 + offset * 17.0);
+    let lane_t = t * 2.6 + r;
+    let lane = floor(lane_t);
+    let lateral = 1.0 - smoothstep(0.10, 0.32, abs(fract(lane_t) - 0.5));
+    let r2 = hash12(cell * 0.71 + vec2<f32>(lane, lane * 1.9) + offset * 5.0);
+    let ph = fract((s - travel) * 1.15 + r2);
+    // Tapered dash: soft tail, crisp downstream head
+    let dash = smoothstep(0.0, 0.62, ph) * (1.0 - smoothstep(0.82, 0.97, ph));
+    return dash * lateral * w;
+}
+
+// Animated LIC-style streaks on a slice plane, advected at the local physical speed.
+fn slice_flow_streaks(world: vec3<f32>, enc: vec3<f32>) -> f32 {
+    let vel = enc.xy;
+    let spd = length(vel);
+    if spd < 0.015 {
+        return 0.0;
+    }
+    let axis = enc.z;
+    var p2 = world.xy;
+    if axis < 0.5 {
+        p2 = world.yz;
+    } else if axis < 1.5 {
+        p2 = world.xz;
+    }
+    let q = p2 / max(cam.flow_params.z, 1e-6);
+    let d = vel / spd;
+    let travel = cam.flow_params.x * cam.flow_params.y * spd;
+    var sum = 0.0;
+    sum += flow_dash_layer(q, d, travel, vec2<f32>(0.0, 0.0));
+    sum += flow_dash_layer(q, d, travel, vec2<f32>(0.5, 0.0));
+    sum += flow_dash_layer(q, d, travel, vec2<f32>(0.0, 0.5));
+    sum += flow_dash_layer(q, d, travel, vec2<f32>(0.5, 0.5));
+    // Fade out where tiles shrink below a few pixels (no shimmering moiré in the distance)
+    let fw = fwidth(q.x) + fwidth(q.y);
+    let lod = 1.0 - smoothstep(0.10, 0.30, fw);
+    return clamp(sum * 1.35, 0.0, 1.0) * lod * smoothstep(0.015, 0.12, spd);
+}
+
 @vertex
 fn vs_main(in: MeshVertexIn) -> MeshVertexOut {
     var out: MeshVertexOut;
@@ -149,30 +230,16 @@ fn fs_main(in: MeshVertexOut) -> @location(0) vec4<f32> {
     }
 
     if in.mode == 2u {
-        // Scientific colormap slice plane with refined anti-aliased major & minor iso-contour lines
-        var rgb_srgb = in.color.rgb;
-        if cam.viewport_params.z > 0.5 && in.uv.y < 0.5 {
-            let s = clamp(in.uv.x, 0.0, 1.0);
-            let grad = fwidth(s);
-            let grad_ok = smoothstep(0.00035, 0.0025, grad)
-                * smoothstep(0.012, 0.04, s)
-                * smoothstep(0.988, 0.96, s);
+        return vec4<f32>(srgb_to_linear(slice_contour_srgb(in.color.rgb, in.uv)), in.color.a);
+    }
 
-            // 20 delicate minor contours + 5 crisp major contours
-            let bands_minor = s * 20.0;
-            let dist_minor = abs(fract(bands_minor + 0.5) - 0.5);
-            let fw_minor = max(fwidth(bands_minor), 0.0035);
-            let minor_mask = (1.0 - smoothstep(0.0, fw_minor * 1.08, dist_minor)) * grad_ok;
-
-            let bands_major = s * 5.0;
-            let dist_major = abs(fract(bands_major + 0.5) - 0.5);
-            let fw_major = max(fwidth(bands_major), 0.0035);
-            let major_mask = (1.0 - smoothstep(0.0, fw_major * 1.42, dist_major)) * grad_ok;
-
-            let luma = dot(rgb_srgb, vec3<f32>(0.299, 0.587, 0.114));
-            let line_col = select(vec3<f32>(0.96, 0.98, 1.0), vec3<f32>(0.03, 0.05, 0.09), luma > 0.48);
-            rgb_srgb = mix(rgb_srgb, line_col, minor_mask * 0.20);
-            rgb_srgb = mix(rgb_srgb, line_col, major_mask * 0.50);
+    if in.mode == 7u {
+        var rgb_srgb = slice_contour_srgb(in.color.rgb, in.uv);
+        if cam.flow_params.w > 0.5 && in.uv.y < 0.5 {
+            // LIC-style luminance modulation keeps the colour-map hue readable
+            let streak = slice_flow_streaks(in.world_pos, in.normal);
+            let gain = mix(0.86, 1.22, streak);
+            rgb_srgb = min(rgb_srgb * gain + vec3<f32>(0.07 * streak), vec3<f32>(1.0));
         }
         return vec4<f32>(srgb_to_linear(rgb_srgb), in.color.a);
     }

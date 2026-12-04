@@ -99,7 +99,38 @@ pub struct ViewportSettings {
     pub scale_max: f32,
     pub dark_background: bool,
     pub selected_part_id: Option<u64>,
+    /// Tracer particles released per reference domain-crossing time on each streamline.
+    #[serde(default = "default_particle_density")]
+    pub particle_density: f32,
+    /// Tracer tail duration as a fraction of the reference domain-crossing time.
+    #[serde(default = "default_trail_length")]
+    pub trail_length: f32,
+    /// Upper bound on simultaneously drawn tracer particles (level-of-detail cap).
+    #[serde(default = "default_particle_budget")]
+    pub particle_budget: usize,
+    /// Animated flow-aligned streak texture (LIC-style) on the slice plane.
+    #[serde(default = "default_true")]
+    pub slice_flow_texture: bool,
+    /// Colour streamlines & tracers by the active field so they match the colour bar
+    /// (off = always colour them by local speed `|u|`).
+    #[serde(default = "default_true")]
+    pub trace_color_by_field: bool,
 }
+
+fn default_particle_density() -> f32 {
+    6.0
+}
+
+fn default_trail_length() -> f32 {
+    0.12
+}
+
+fn default_particle_budget() -> usize {
+    2400
+}
+
+/// Visual seconds a tracer moving at the reference speed needs to cross the domain at 1× playback.
+pub const VISUAL_CROSSING_SECONDS: f32 = 6.0;
 
 impl Default for ViewportSettings {
     fn default() -> Self {
@@ -113,7 +144,7 @@ impl Default for ViewportSettings {
             show_contours: true,
             show_vectors: false,
             show_streamlines: true,
-            streamline_count: 56,
+            streamline_count: 96,
             show_particles: true,
             show_isosurface: false,
             iso_level_norm: 0.55,
@@ -127,6 +158,11 @@ impl Default for ViewportSettings {
             scale_max: 20.0,
             dark_background: true,
             selected_part_id: None,
+            particle_density: default_particle_density(),
+            trail_length: default_trail_length(),
+            particle_budget: default_particle_budget(),
+            slice_flow_texture: true,
+            trace_color_by_field: true,
         }
     }
 }
@@ -353,6 +389,9 @@ struct CameraUniform {
     viewport_params: [f32; 4],
     /// x: fog start distance, y: fog end distance, z: fog strength `[0..1]`, w: reserved
     fog_params: [f32; 4],
+    /// x: animation clock [visual s], y: slice streak rate [tiles / visual s at |u| = u_max],
+    /// z: streak tile size [m], w: slice flow texture enabled (0/1)
+    flow_params: [f32; 4],
 }
 
 /// Per-frame presentation options for [`ViewportRenderer::draw_region`].
@@ -390,13 +429,86 @@ struct GpuVertex {
 static NEXT_GEOM_GEN: AtomicU64 = AtomicU64::new(1);
 
 /// Cached inputs needed to re-animate Lagrangian comet tracers without re-tracing streamlines.
+///
+/// Tracers advance in *physical* advection time along each streamline, so faster flow moves
+/// visibly faster. The physical clock is derived from the (playback-speed scaled) visual clock
+/// through `phys_per_visual`, and every streamline keeps its own release offset that is advanced
+/// incrementally: changing the playback speed or re-tracing the streamlines never makes the
+/// tracers jump.
 struct ParticleLayer {
     enabled: bool,
     lines: Vec<Vec<StreamlinePoint>>,
+    /// Normalised colour-bar coordinate per streamline vertex.
+    line_colors: Vec<Vec<f32>>,
     v_min: f32,
     v_span: f32,
     head_r: f32,
     colormap: ColormapKind,
+    /// Physical seconds between successive tracers released along one streamline.
+    spacing_s: f32,
+    /// Physical duration covered by a tracer tail.
+    tail_s: f32,
+    /// Physical seconds advanced per visual second at 1× playback.
+    phys_per_visual: f32,
+    max_per_line: usize,
+    /// Grid spacing, used to pick the tail tessellation density.
+    cell: f32,
+    /// Per-streamline release clock in `[0, spacing_s)`.
+    offsets: Vec<f32>,
+    /// Visual clock value of the last update.
+    clock: Option<f32>,
+}
+
+impl ParticleLayer {
+    fn empty(colormap: ColormapKind) -> Self {
+        Self {
+            enabled: false,
+            lines: Vec::new(),
+            line_colors: Vec::new(),
+            v_min: 0.0,
+            v_span: 1.0,
+            head_r: 0.0,
+            colormap,
+            spacing_s: 1.0,
+            tail_s: 0.0,
+            phys_per_visual: 0.0,
+            max_per_line: 48,
+            cell: 0.01,
+            offsets: Vec::new(),
+            clock: None,
+        }
+    }
+
+    /// Advances the per-line release clocks to the visual time `anim_seconds`.
+    fn advance(&mut self, anim_seconds: f32) {
+        let dt_vis = match self.clock {
+            Some(c) => {
+                let d = anim_seconds - c;
+                if d.is_finite() && (0.0..=1.0).contains(&d) {
+                    d
+                } else {
+                    0.0
+                }
+            }
+            None => 0.0,
+        };
+        self.clock = Some(anim_seconds);
+        let spacing = self.spacing_s;
+        if !(spacing.is_finite() && spacing > 0.0) {
+            return;
+        }
+        if self.offsets.len() != self.lines.len() {
+            self.offsets = (0..self.lines.len())
+                .map(|i| ((i as f32) * 0.618_034).fract() * spacing)
+                .collect();
+        }
+        let adv = dt_vis * self.phys_per_visual;
+        if adv > 0.0 && adv.is_finite() {
+            for o in &mut self.offsets {
+                *o = (*o + adv).rem_euclid(spacing);
+            }
+        }
+    }
 }
 
 pub struct SceneGeometryBuffers {
@@ -417,6 +529,12 @@ pub struct SceneGeometryBuffers {
     pub peak_pos: Option<[f32; 3]>,
     pub peak_value: f32,
     pub streamline_mesh: ColoredMesh,
+    /// Physical seconds shown per visual second at 1× playback (≪ 1 = slow motion).
+    pub phys_seconds_per_visual: f32,
+    /// Number of tracer particles emitted by the last particle update.
+    pub particle_count: usize,
+    /// Slice streak texture: `[rate (tiles / visual s at u_max), tile size (m), enabled]`.
+    slice_flow: [f32; 3],
 }
 
 impl SceneGeometryBuffers {
@@ -430,27 +548,72 @@ impl SceneGeometryBuffers {
     /// This is orders of magnitude cheaper than [`build_scene_geometry`]: streamlines are
     /// traced once per static rebuild and merely re-sampled here, so idle viewports can keep
     /// animating smoothly without re-running field evaluation, iso-surfacing or tessellation.
-    pub fn update_particles(&mut self, anim_phase: f32) {
+    ///
+    /// `anim_seconds` is the visual animation clock (already scaled by the playback speed).
+    pub fn update_particles(&mut self, anim_seconds: f32) {
+        self.particles.advance(anim_seconds);
+        if !self.has_animated_particles() && self.particle_verts.is_empty() {
+            return;
+        }
         self.particle_verts.clear();
         self.particle_indices.clear();
+        self.particle_count = 0;
         if self.has_animated_particles() {
-            build_particle_layer(
+            self.particle_count = build_particle_layer(
                 &mut self.particle_verts,
                 &mut self.particle_indices,
                 &self.particles,
-                anim_phase,
             );
         }
         self.particle_generation = NEXT_GEOM_GEN.fetch_add(1, Ordering::Relaxed);
     }
+
+    /// Carries the tracer release clocks over from the previous geometry so that a static
+    /// rebuild (new field snapshot, re-traced streamlines) continues the animation seamlessly.
+    pub fn inherit_animation_state(&mut self, prev: &SceneGeometryBuffers) {
+        let spacing = self.particles.spacing_s;
+        if let Some(c) = prev.particles.clock {
+            self.particles.clock = Some(c);
+        }
+        if spacing.is_finite() && spacing > 0.0 {
+            for (o, po) in self
+                .particles
+                .offsets
+                .iter_mut()
+                .zip(prev.particles.offsets.iter())
+            {
+                *o = po.rem_euclid(spacing);
+            }
+        }
+    }
+
+    /// Visual animation clock of the last particle update [s].
+    pub fn anim_clock(&self) -> f32 {
+        self.particles.clock.unwrap_or(0.0)
+    }
+
+    /// `true` when the slice plane carries the animated flow streak texture.
+    pub fn has_animated_slice(&self) -> bool {
+        self.slice_flow[2] > 0.5
+    }
+
+    /// Number of tracer particles currently emitted (for diagnostics / LOD readouts).
+    pub fn particle_vertex_count(&self) -> usize {
+        self.particle_verts.len()
+    }
 }
 
+/// Emits all tracer comets for the layer's current clock; returns the number of tracers drawn.
 fn build_particle_layer(
     verts: &mut Vec<GpuVertex>,
     indices: &mut Vec<u32>,
     layer: &ParticleLayer,
-    anim_phase: f32,
-) {
+) -> usize {
+    let spacing = layer.spacing_s;
+    if !(spacing.is_finite() && spacing > 0.0) {
+        return 0;
+    }
+    let mut emitted = 0usize;
     let head_r = layer.head_r;
     for (li, line) in layer.lines.iter().enumerate() {
         if line.len() < 6 {
@@ -460,45 +623,64 @@ fn build_particle_layer(
         if total_t.is_nan() || total_t <= 1e-5 {
             continue;
         }
-        let comet_count = if line.len() >= 48 { 5 } else { 4 };
-        for seed_k in 0..comet_count {
-            let phase_u = (anim_phase * 0.85
-                + (li as f32) * 0.618_034
-                + (seed_k as f32) / (comet_count as f32))
-                .fract();
-            let t_head = phase_u * total_t;
-            let (head_pos, head_dir, head_spd) = sample_streamline_at_time(line, t_head);
-            let nv = ((head_spd - layer.v_min) / layer.v_span).clamp(0.0, 1.0);
-            let c = layer.colormap.sample(nv);
-            let head_col = [
-                (c[0] * 0.34 + 0.66).min(1.0),
-                (c[1] * 0.34 + 0.66).min(1.0),
-                (c[2] * 0.34 + 0.66).min(1.0),
-                0.98,
-            ];
-            let tail_base_col = [
-                (c[0] * 0.62 + 0.38).min(1.0),
-                (c[1] * 0.62 + 0.38).min(1.0),
-                (c[2] * 0.62 + 0.38).min(1.0),
-                1.0,
-            ];
-
-            // Long gossamer comet wake ribbon following exact streamline curvature
-            let tail_dt = total_t * (0.14 + 0.10 * nv);
-            push_comet_tail(
-                verts,
-                indices,
-                line,
-                t_head,
-                tail_dt,
-                head_r * 0.88,
-                tail_base_col,
-            );
-
-            // Sleek glowing teardrop comet head
-            push_arrow_diamond(verts, indices, head_pos, head_dir, head_r, head_col, 3);
+        let colors = layer.line_colors.get(li).filter(|c| c.len() == line.len());
+        let window = total_t.min(spacing * layer.max_per_line as f32);
+        // Tracers fade in right after release and fade out before the end of their streamline
+        let fade = (spacing * 0.75).min(window * 0.25).max(1e-6);
+        let mut t = layer.offsets.get(li).copied().unwrap_or(0.0);
+        while t < window {
+            let life = smoothstep(0.0, fade, t) * smoothstep(0.0, fade, window - t);
+            if life > 0.02 {
+                let (lo, hi, f) = locate_streamline_time(line, t);
+                let p0 = Vec3::from_array(line[lo].pos);
+                let p1 = Vec3::from_array(line[hi].pos);
+                let head_pos = p0.lerp(p1, f);
+                let head_dir = (p1 - p0).normalize_or_zero();
+                let head_spd = line[lo].speed + (line[hi].speed - line[lo].speed) * f;
+                let nv_spd = ((head_spd - layer.v_min) / layer.v_span).clamp(0.0, 1.0);
+                let nv_col = match colors {
+                    Some(c) => (c[lo] + (c[hi] - c[lo]) * f).clamp(0.0, 1.0),
+                    None => nv_spd,
+                };
+                let c = layer.colormap.sample(nv_col);
+                // Bright, slightly whitened heads stand out against the colour-mapped tubes while
+                // keeping the colour-bar hue; tails carry the plain colour-map value.
+                let head_col = [
+                    (c[0] * 0.45 + 0.55).min(1.0),
+                    (c[1] * 0.45 + 0.55).min(1.0),
+                    (c[2] * 0.45 + 0.55).min(1.0),
+                    0.98 * life,
+                ];
+                let tail_base_col = [c[0], c[1], c[2], 1.0];
+                // Faster tracers are slightly bolder and more opaque; tail length already
+                // scales with speed because it spans a fixed physical duration.
+                let r = head_r * (0.8 + 0.45 * nv_spd);
+                let alpha = life * (0.55 + 0.45 * nv_spd);
+                let tail_len = head_spd * layer.tail_s;
+                let segs = ((tail_len / (layer.cell * 0.5).max(1e-6)).ceil() as usize).clamp(6, 24);
+                push_comet_tail(
+                    verts,
+                    indices,
+                    line,
+                    t,
+                    layer.tail_s,
+                    r * 0.86,
+                    tail_base_col,
+                    alpha,
+                    segs,
+                );
+                push_arrow_diamond(verts, indices, head_pos, head_dir, r, head_col, 3);
+                emitted += 1;
+            }
+            t += spacing;
         }
     }
+    emitted
+}
+
+fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = ((x - e0) / (e1 - e0).max(1e-9)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 /// Minimum/maximum of `|u|` over fluid cells without allocating a full scalar field.
@@ -771,6 +953,9 @@ pub fn build_scene_geometry(
 
     // 2. Cross-Section Colormap Slice Plane (mode = 2 with 2x sub-cell smooth contours)
     if settings.show_slice {
+        let flow = settings
+            .slice_flow_texture
+            .then_some((fields.velocity.as_slice(), 1.0 / v_max.abs().max(1e-4)));
         append_slice_plane(
             &mut alpha_verts,
             &mut alpha_indices,
@@ -780,6 +965,7 @@ pub fn build_scene_geometry(
             f_min,
             f_span,
             settings,
+            flow,
         );
     }
 
@@ -825,18 +1011,34 @@ pub fn build_scene_geometry(
         uvs: Vec::new(),
         indices: Vec::new(),
     };
-    let mut particle_layer = ParticleLayer {
-        enabled: false,
-        lines: Vec::new(),
-        v_min,
-        v_span,
-        head_r: 0.0,
-        colormap: settings.colormap,
-    };
+    // Reference advection time scale: a tracer at ~70 % of the peak speed crossing the domain.
+    let [gnx, gny, gnz] = grid.dims;
+    let l_ref = (gnx.max(gny).max(gnz) as f32 * grid.dx).max(1e-4);
+    let u_ref = (v_max * 0.7).max(1e-3);
+    let t_ref = l_ref / u_ref;
+    let phys_per_visual = t_ref / VISUAL_CROSSING_SECONDS;
+
+    let mut particle_layer = ParticleLayer::empty(settings.colormap);
+    particle_layer.v_min = v_min;
+    particle_layer.v_span = v_span;
+    particle_layer.phys_per_visual = phys_per_visual;
+    particle_layer.cell = grid.dx;
     if settings.show_streamlines || settings.show_particles {
-        let lines = trace_streamlines(grid, fields, settings.streamline_count.max(8));
+        let lines = trace_streamlines(grid, fields, settings.streamline_count.clamp(8, 512));
+        // Colour coordinate along each streamline: the active field (matches the colour bar)
+        // or the local speed.
+        let by_field = settings.trace_color_by_field;
+        let color_value = |pos: [f32; 3], speed: f32| -> f32 {
+            if by_field {
+                ((sample_trilinear_scalar(grid, &scalar, pos) - f_min) / f_span).clamp(0.0, 1.0)
+            } else {
+                ((speed - v_min) / v_span).clamp(0.0, 1.0)
+            }
+        };
         if settings.show_streamlines && !lines.is_empty() {
-            let radius = (grid.dx * 0.14).max(0.00045);
+            // Denser line sets get finer filaments so detail increases without clutter
+            let density_k = (56.0 / lines.len().max(1) as f32).sqrt().clamp(0.55, 1.15);
+            let radius = (grid.dx * 0.14 * density_k).max(0.0004);
             streamline_mesh = streamlines_to_tube_mesh(
                 &lines,
                 radius,
@@ -844,6 +1046,26 @@ pub fn build_scene_geometry(
                 v_max,
                 settings.colormap,
             );
+            if by_field {
+                // Tube rings are emitted as consecutive groups of 8 vertices centred on the
+                // streamline vertex: re-colour each ring from the active field at its centre.
+                const RING: usize = 8;
+                let n_rings = streamline_mesh.positions.len() / RING;
+                for r in 0..n_rings {
+                    let ring = &streamline_mesh.positions[r * RING..(r + 1) * RING];
+                    let mut c = Vec3::ZERO;
+                    for p in ring {
+                        c += Vec3::from_array(*p);
+                    }
+                    c /= RING as f32;
+                    let rgb = settings.colormap.sample(color_value(c.to_array(), 0.0));
+                    for col in &mut streamline_mesh.colors[r * RING..(r + 1) * RING] {
+                        col[0] = rgb[0];
+                        col[1] = rgb[1];
+                        col[2] = rgb[2];
+                    }
+                }
+            }
             if settings.dark_background {
                 for c in &mut streamline_mesh.colors {
                     let luma = 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
@@ -859,8 +1081,49 @@ pub fn build_scene_geometry(
         }
 
         if settings.show_particles && !lines.is_empty() {
+            let density = if settings.particle_density.is_finite() {
+                settings.particle_density.clamp(1.0, 60.0)
+            } else {
+                default_particle_density()
+            };
+            let mut spacing = t_ref / density;
+            // Level of detail: cap tracers per streamline relative to the budget, then widen the
+            // release spacing until the total fits.
+            let budget = settings.particle_budget.clamp(64, 50_000) as f32;
+            let n_lines = lines.len().max(1) as f32;
+            let mut max_per_line = (budget / n_lines * 1.5).ceil().clamp(4.0, 48.0);
+            let count_for = |spacing: f32, cap: f32| -> f32 {
+                lines
+                    .iter()
+                    .map(|l| {
+                        let tt = l.last().map(|p| p.time_s).unwrap_or(0.0);
+                        if tt.is_finite() && tt > 0.0 {
+                            (tt.min(spacing * cap) / spacing).ceil()
+                        } else {
+                            0.0
+                        }
+                    })
+                    .sum()
+            };
+            for _ in 0..4 {
+                let count = count_for(spacing, max_per_line);
+                if count <= budget {
+                    break;
+                }
+                spacing *= count / budget;
+            }
+            if count_for(spacing, max_per_line) > budget {
+                max_per_line = (budget / n_lines).floor().max(1.0);
+            }
+            particle_layer.max_per_line = max_per_line as usize;
             particle_layer.enabled = true;
-            particle_layer.head_r = (grid.dx * 0.19).max(0.00055);
+            particle_layer.head_r = (grid.dx * 0.23).max(0.0006);
+            particle_layer.spacing_s = spacing;
+            particle_layer.tail_s = settings.trail_length.clamp(0.02, 1.0) * t_ref;
+            particle_layer.line_colors = lines
+                .iter()
+                .map(|l| l.iter().map(|p| color_value(p.pos, p.speed)).collect())
+                .collect();
             particle_layer.lines = lines;
         }
     }
@@ -1040,6 +1303,17 @@ pub fn build_scene_geometry(
         peak_pos,
         peak_value: if best_val.is_finite() { best_val } else { 0.0 },
         streamline_mesh,
+        phys_seconds_per_visual: phys_per_visual,
+        particle_count: 0,
+        slice_flow: {
+            let tile = grid.dx * 2.2;
+            let on = settings.show_slice && settings.slice_flow_texture;
+            [
+                v_max.abs() * phys_per_visual / tile.max(1e-6),
+                tile,
+                if on { 1.0 } else { 0.0 },
+            ]
+        },
     };
     out.update_particles(anim_phase);
     out
@@ -1087,16 +1361,26 @@ fn sample_streamline_at_time(line: &[StreamlinePoint], t_query: f32) -> (Vec3, V
         let dir = (p1 - Vec3::from_array(line[last - 1].pos)).normalize_or_zero();
         return (p1, dir, line[last].speed);
     }
-    let hi = line.partition_point(|pt| pt.time_s < t_query).clamp(1, last);
-    let lo = hi - 1;
-    let dt = (line[hi].time_s - line[lo].time_s).max(1e-6);
-    let f = ((t_query - line[lo].time_s) / dt).clamp(0.0, 1.0);
+    let (lo, hi, f) = locate_streamline_time(line, t_query);
     let p0 = Vec3::from_array(line[lo].pos);
     let p1 = Vec3::from_array(line[hi].pos);
     let pos = p0.lerp(p1, f);
     let dir = (p1 - p0).normalize_or_zero();
     let spd = line[lo].speed + (line[hi].speed - line[lo].speed) * f;
     (pos, dir, spd)
+}
+
+/// Bracketing vertex indices `(lo, hi)` and blend factor for physical time `t_query` (`len >= 2`).
+fn locate_streamline_time(line: &[StreamlinePoint], t_query: f32) -> (usize, usize, f32) {
+    let last = line.len().saturating_sub(1);
+    if last == 0 {
+        return (0, 0, 0.0);
+    }
+    let hi = line.partition_point(|pt| pt.time_s < t_query).clamp(1, last);
+    let lo = hi - 1;
+    let dt = (line[hi].time_s - line[lo].time_s).max(1e-6);
+    let f = ((t_query - line[lo].time_s) / dt).clamp(0.0, 1.0);
+    (lo, hi, f)
 }
 
 /// Emits a sleek 4-sided tapered luminous comet wake trailing smoothly along exact streamline curvature.
@@ -1109,9 +1393,11 @@ fn push_comet_tail(
     tail_dt: f32,
     max_radius: f32,
     base_col: [f32; 4],
+    alpha_scale: f32,
+    segs: usize,
 ) {
-    const SEGS: usize = 8;
     const SIDES: usize = 4;
+    let segs = segs.max(2);
     if tail_dt <= 1e-6 || t_head <= 1e-6 {
         return;
     }
@@ -1125,8 +1411,8 @@ fn push_comet_tail(
     let mut prev_up = Vec3::Z;
     let mut rings = 0u32;
 
-    for s_idx in 0..=SEGS {
-        let u = s_idx as f32 / SEGS as f32; // 0 = far tail tip, 1 = just behind droplet head
+    for s_idx in 0..=segs {
+        let u = s_idx as f32 / segs as f32; // 0 = far tail tip, 1 = just behind droplet head
         let t_q = t_start + span * u;
         let (pos, tangent, _) = sample_streamline_at_time(line, t_q);
         if tangent.length_squared() < 1e-4 {
@@ -1144,7 +1430,7 @@ fn push_comet_tail(
 
         // Smooth needle-thin wake widening toward head with bright core fade-in
         let r = max_radius * (0.14 + 0.86 * u * u);
-        let alpha = 0.82 * u * u;
+        let alpha = 0.82 * u * u * alpha_scale;
         let lift = 0.35 * u;
         let col = [
             (base_col[0] + (1.0 - base_col[0]) * lift).min(1.0),
@@ -1188,10 +1474,54 @@ fn append_slice_plane(
     f_min: f32,
     f_span: f32,
     settings: &ViewportSettings,
+    flow: Option<(&[[f32; 3]], f32)>,
 ) {
     let [nx, ny, nz] = grid.dims;
     let dx = grid.dx;
     let pos_norm = settings.slice_pos.clamp(0.0, 1.0);
+    // Mode 7 = slice with animated flow streaks: the (otherwise unused, constant) slice normal
+    // carries the normalised in-plane velocity `[a, b]` plus the slice axis code.
+    let slice_mode = if flow.is_some() { 7 } else { 2 };
+    let sample_plane_vel = |fx: f32, fy: f32, fz: f32, axis: usize| -> [f32; 3] {
+        let Some((vel, inv_vmax)) = flow else {
+            let mut n = [0.0; 3];
+            n[axis] = 1.0;
+            return n;
+        };
+        let x0 = (fx.floor().max(0.0) as usize).min(nx.saturating_sub(1));
+        let y0 = (fy.floor().max(0.0) as usize).min(ny.saturating_sub(1));
+        let z0 = (fz.floor().max(0.0) as usize).min(nz.saturating_sub(1));
+        let x1 = (x0 + 1).min(nx.saturating_sub(1));
+        let y1 = (y0 + 1).min(ny.saturating_sub(1));
+        let z1 = (z0 + 1).min(nz.saturating_sub(1));
+        let tx = (fx - x0 as f32).clamp(0.0, 1.0);
+        let ty = (fy - y0 as f32).clamp(0.0, 1.0);
+        let tz = (fz - z0 as f32).clamp(0.0, 1.0);
+        let mut w_sum = 0.0f32;
+        let mut v = Vec3::ZERO;
+        for &(cz, wz) in &[(z0, 1.0 - tz), (z1, tz)] {
+            for &(cy, wy) in &[(y0, 1.0 - ty), (y1, ty)] {
+                for &(cx, wx) in &[(x0, 1.0 - tx), (x1, tx)] {
+                    let w = wx * wy * wz;
+                    let idx = grid.idx(cx, cy, cz);
+                    if w > 0.0 && grid.cell_type[idx] != CELL_SOLID {
+                        w_sum += w;
+                        v += Vec3::from_array(vel[idx]) * w;
+                    }
+                }
+            }
+        }
+        if w_sum < 1e-6 {
+            return [0.0, 0.0, axis as f32];
+        }
+        let v = v / w_sum * inv_vmax;
+        let (a, b) = match axis {
+            0 => (v.y, v.z),
+            1 => (v.x, v.z),
+            _ => (v.x, v.y),
+        };
+        [a.clamp(-1.5, 1.5), b.clamp(-1.5, 1.5), axis as f32]
+    };
     let alpha = settings.slice_opacity.clamp(0.15, 0.98);
 
     // Fluid-aware trilinear sampling prevents solid-cell zero bleeding while yielding silky 2x contours
@@ -1260,10 +1590,10 @@ fn append_slice_plane(
                     let (col, uv) = sample_fluid_color(fx, fy, fz);
                     verts.push(GpuVertex {
                         pos: [x, y, z],
-                        normal: [1.0, 0.0, 0.0],
+                        normal: sample_plane_vel(fx, fy, fz, 0),
                         color: col,
                         uv,
-                        mode: 2,
+                        mode: slice_mode,
                     });
                 }
             }
@@ -1299,10 +1629,10 @@ fn append_slice_plane(
                     let (col, uv) = sample_fluid_color(fx, fy, fz);
                     verts.push(GpuVertex {
                         pos: [x, y, z],
-                        normal: [0.0, 1.0, 0.0],
+                        normal: sample_plane_vel(fx, fy, fz, 1),
                         color: col,
                         uv,
-                        mode: 2,
+                        mode: slice_mode,
                     });
                 }
             }
@@ -1338,10 +1668,10 @@ fn append_slice_plane(
                     let (col, uv) = sample_fluid_color(fx, fy, fz);
                     verts.push(GpuVertex {
                         pos: [x, y, z],
-                        normal: [0.0, 0.0, 1.0],
+                        normal: sample_plane_vel(fx, fy, fz, 2),
                         color: col,
                         uv,
-                        mode: 2,
+                        mode: slice_mode,
                     });
                 }
             }
@@ -2326,6 +2656,12 @@ impl ViewportRenderer {
                 },
                 0.0,
             ],
+            flow_params: [
+                geom.anim_clock(),
+                geom.slice_flow[0],
+                geom.slice_flow[1],
+                geom.slice_flow[2],
+            ],
         };
         queue.write_buffer(&self.cam_buf, 0, bytemuck::bytes_of(&u_cam));
 
@@ -2625,4 +2961,76 @@ pub fn render_png_with_device(
     img.write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
         .map_err(|e| e.to_string())?;
     Ok(png_bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kflow_solver::SimulationEngine;
+
+    fn wind_tunnel_scene() -> (Project, SimulationEngine) {
+        let project = kflow_model::preset_by_id("wind_tunnel");
+        let mut engine = SimulationEngine::new_cpu(&project);
+        engine.step_n(60);
+        (project, engine)
+    }
+
+    fn head_positions(geom: &SceneGeometryBuffers) -> Vec<[f32; 3]> {
+        // Comet heads are the 6-vertex diamonds; their first vertex is the tip.
+        geom.particle_verts
+            .iter()
+            .filter(|v| v.mode == 3 && v.uv == [0.0, 0.0])
+            .map(|v| v.pos)
+            .collect()
+    }
+
+    #[test]
+    fn tracers_emitted_within_budget() {
+        let (project, engine) = wind_tunnel_scene();
+        let settings = ViewportSettings::default();
+        let geom = build_scene_geometry(&project, engine.grid(), engine.fields(), &settings, 0.0);
+        assert!(geom.has_animated_particles());
+        let heads = geom.particle_count;
+        assert!(heads > 50, "expected visible tracers, got {heads}");
+        // The LOD loop keeps the count near the budget (ceil() per line adds at most one each)
+        assert!(heads <= settings.particle_budget + geom.particles.lines.len());
+        eprintln!("tracers = {heads}, lines = {}", geom.particles.lines.len());
+        assert!(geom.phys_seconds_per_visual > 0.0 && geom.phys_seconds_per_visual.is_finite());
+    }
+
+    #[test]
+    fn tracers_freeze_without_clock_advance_and_move_slowly_in_slow_motion() {
+        let (project, engine) = wind_tunnel_scene();
+        let settings = ViewportSettings::default();
+        let mut geom =
+            build_scene_geometry(&project, engine.grid(), engine.fields(), &settings, 10.0);
+        let a = head_positions(&geom);
+        geom.update_particles(10.0);
+        assert_eq!(a, head_positions(&geom), "no clock advance must not move tracers");
+
+        // A tiny visual step (e.g. 0.05× playback for one 60 Hz frame) moves heads by a small
+        // fraction of a grid cell, i.e. slow motion is smooth rather than jumpy.
+        geom.update_particles(10.0 + 0.05 / 60.0);
+        let b = head_positions(&geom);
+        if a.len() == b.len() {
+            let max_move = a
+                .iter()
+                .zip(&b)
+                .map(|(p, q)| (Vec3::from_array(*p) - Vec3::from_array(*q)).length())
+                .fold(0.0f32, f32::max);
+            assert!(max_move < engine.grid().dx, "moved {max_move} m in one slow-motion frame");
+        }
+    }
+
+    #[test]
+    fn rebuild_inherits_tracer_clock() {
+        let (project, engine) = wind_tunnel_scene();
+        let settings = ViewportSettings::default();
+        let mut old = build_scene_geometry(&project, engine.grid(), engine.fields(), &settings, 3.0);
+        old.update_particles(3.2);
+        let mut new = build_scene_geometry(&project, engine.grid(), engine.fields(), &settings, 3.2);
+        new.inherit_animation_state(&old);
+        new.update_particles(3.2);
+        assert_eq!(head_positions(&old), head_positions(&new));
+    }
 }
