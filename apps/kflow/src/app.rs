@@ -24,7 +24,8 @@ use kflow_solver::{
 };
 use kflow_updater::{
     check_for_update, cleanup_previous_update, download_and_install_update, open_release_page,
-    relaunch_binary, InstallOutcome, ReleaseInfo, UpdateCheck, UpdaterPrefs,
+    relaunch_binary, trigger_android_apk_install, InstallOutcome, ReleaseInfo, UpdateCheck,
+    UpdaterPrefs,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -842,6 +843,20 @@ impl KFlowApp {
                         self.ui_state.status_banner = e;
                     }
                 },
+                UiAction::InstallAndroidApk(apk_path) => {
+                    match trigger_android_apk_install(&apk_path) {
+                        Ok(()) => {
+                            self.ui_state.status_banner = if self.ui_state.lang.is_ko() {
+                                "📲 Android 업데이트 설치 창을 열었습니다.".into()
+                            } else {
+                                "📲 Launched Android package installer for update.".into()
+                            };
+                        }
+                        Err(e) => {
+                            self.ui_state.status_banner = e;
+                        }
+                    }
+                }
                 UiAction::ToggleMobileLayout => {
                     self.ui_state.mobile_force = !self.ui_state.mobile_force;
                     self.ui_state.mobile_menu_open = false;

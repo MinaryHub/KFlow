@@ -99,6 +99,38 @@ pub fn enclosing_macos_app_bundle(exe: &Path) -> Option<PathBuf> {
     }
 }
 
+/// Signals Android's `KFlowActivity` (via atomic `.install-request` trigger in `KFlow-Updates`)
+/// to open the system PackageInstaller for a SHA-256 verified APK so the app upgrades in-place.
+pub fn trigger_android_apk_install(apk_path: &Path) -> Result<(), String> {
+    let file_name = apk_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| "APK 파일 이름을 확인할 수 없습니다.".to_string())?;
+    if !file_name.to_ascii_lowercase().ends_with(".apk")
+        || file_name.contains('/')
+        || file_name.contains('\\')
+        || file_name.contains("..")
+    {
+        return Err(format!("유효하지 않은 APK 파일 이름입니다: {file_name}"));
+    }
+    if !apk_path.is_file() {
+        return Err(format!(
+            "검증된 APK 파일을 찾을 수 없습니다: {}",
+            apk_path.display()
+        ));
+    }
+    let dir = apk_path
+        .parent()
+        .ok_or_else(|| "APK 저장 폴더를 확인할 수 없습니다.".to_string())?;
+    let tmp_req = dir.join(".install-request.tmp");
+    let req = dir.join(".install-request");
+    fs::write(&tmp_req, format!("{file_name}\n"))
+        .map_err(|e| format!("안드로이드 설치 요청 생성 실패: {e}"))?;
+    fs::rename(&tmp_req, &req)
+        .map_err(|e| format!("안드로이드 설치 요청 전달 실패: {e}"))?;
+    Ok(())
+}
+
 /// Installs a verified release archive (`tar.gz`, `zip`, or `apk`) targeting `target_exe`.
 pub fn install_verified_archive(
     archive_path: &Path,
@@ -108,7 +140,7 @@ pub fn install_verified_archive(
 ) -> Result<InstallOutcome, String> {
     let lower = asset_name.to_ascii_lowercase();
 
-    // Android APK flow: keep verified APK in user Documents/KFlow-Updates
+    // Android APK flow: keep verified APK in user Documents/KFlow-Updates and hand off to PackageInstaller
     if lower.ends_with(".apk") {
         let dest_dir = std::env::var_os("HOME")
             .map(PathBuf::from)
@@ -119,6 +151,10 @@ pub fn install_verified_archive(
             .map_err(|e| format!("APK 저장 폴더 생성 실패: {e}"))?;
         let dest = dest_dir.join(asset_name);
         fs::copy(archive_path, &dest).map_err(|e| format!("APK 복사 실패: {e}"))?;
+        #[cfg(target_os = "android")]
+        {
+            let _ = trigger_android_apk_install(&dest);
+        }
         return Ok(InstallOutcome::ApkDownloaded {
             apk_path: dest,
             sha256: verified_sha256.to_string(),

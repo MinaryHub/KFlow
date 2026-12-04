@@ -286,3 +286,28 @@ fn test_tampered_sha256_is_rejected_without_touching_binary() {
     assert_eq!(std::fs::read(&fake_exe).unwrap(), b"ORIGINAL_SAFE_BINARY");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_android_apk_install_trigger_is_atomic_and_validated() {
+    let dir = std::env::temp_dir().join(format!("kflow-test-apk-trigger-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let apk = dir.join("kflow-0.8.0-android-arm64.apk");
+    std::fs::write(&apk, b"PK\x03\x04FAKE_APK").unwrap();
+
+    kflow_updater::trigger_android_apk_install(&apk).expect("trigger succeeds for valid APK");
+    let req = dir.join(".install-request");
+    assert_eq!(
+        std::fs::read_to_string(&req).unwrap().trim(),
+        "kflow-0.8.0-android-arm64.apk"
+    );
+    assert!(!dir.join(".install-request.tmp").exists());
+
+    let non_apk = dir.join("not_an_apk.txt");
+    std::fs::write(&non_apk, b"hello").unwrap();
+    assert!(kflow_updater::trigger_android_apk_install(&non_apk).is_err());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+

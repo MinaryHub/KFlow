@@ -116,6 +116,7 @@ pub enum UiAction {
     ToggleAutoUpdateCheck(bool),
     OpenUpdateReleasePage(Option<String>),
     RelaunchUpdatedApp(PathBuf),
+    InstallAndroidApk(PathBuf),
     ToggleMobileLayout,
 }
 
@@ -2040,9 +2041,25 @@ fn draw_update_modal(
                                 .color(pal.text_muted),
                         );
                         ui.label(if ko {
-                            "파일 관리자에서 위 APK를 탭하여 새 버전을 설치해 주세요."
+                            "시스템 설치 창이 자동으로 열립니다. 창이 보이지 않으면 아래 버튼을 눌러 기존 앱 위로 바로 업데이트하세요."
                         } else {
-                            "Tap the downloaded APK in your file manager to complete installation."
+                            "Android's package installer opens automatically. Tap below to re-launch the in-place update anytime."
+                        });
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            let install_btn = egui::Button::new(
+                                RichText::new(if ko {
+                                    "📲 지금 업데이트 설치"
+                                } else {
+                                    "📲 Install Update Now"
+                                })
+                                .strong()
+                                .color(Color32::WHITE),
+                            )
+                            .fill(pal.safe);
+                            if ui.add(install_btn).clicked() {
+                                actions.push(UiAction::InstallAndroidApk(apk_path));
+                            }
                         });
                     }
                     InstallOutcome::ManualInstallNeeded {

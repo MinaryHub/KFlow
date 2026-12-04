@@ -18,7 +18,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-pub use install::{cleanup_previous_update, install_verified_archive, relaunch_binary, InstallOutcome};
+pub use install::{
+    cleanup_previous_update, install_verified_archive, relaunch_binary,
+    trigger_android_apk_install, InstallOutcome,
+};
 pub use prefs::UpdaterPrefs;
 pub use verify::{lookup_sha256_in_manifest, sha256_bytes, sha256_file, verify_file_sha256};
 
