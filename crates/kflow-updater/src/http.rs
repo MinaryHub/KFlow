@@ -252,10 +252,8 @@ pub fn download_to_writer(
                 match key.as_str() {
                     "location" => location = Some(val.to_string()),
                     "content-length" => content_length = val.parse::<u64>().ok(),
-                    "transfer-encoding" => {
-                        if val.to_ascii_lowercase().contains("chunked") {
-                            is_chunked = true;
-                        }
+                    "transfer-encoding" if val.to_ascii_lowercase().contains("chunked") => {
+                        is_chunked = true;
                     }
                     _ => {}
                 }

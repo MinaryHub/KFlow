@@ -96,7 +96,7 @@ impl GpuSolver {
         let [nx, ny, nz] = grid.dims;
         let total = nx * ny * nz;
         let f_bytes = (total * Q * std::mem::size_of::<f32>()) as u64;
-        if f_bytes > device.limits().max_storage_buffer_binding_size as u64 {
+        if f_bytes > device.limits().max_storage_buffer_binding_size {
             return Err("grid exceeds GPU max_storage_buffer_binding_size".into());
         }
 

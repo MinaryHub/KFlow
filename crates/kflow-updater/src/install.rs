@@ -339,7 +339,7 @@ pub fn extract_zip(archive_path: &Path, dest_dir: &Path) -> Result<(), String> {
         let mut entry = zip
             .by_index(i)
             .map_err(|e| format!("ZIP 엔트리 읽기 실패: {e}"))?;
-        let Some(rel) = entry.enclosed_name().map(PathBuf::from) else {
+        let Some(rel) = entry.enclosed_name() else {
             continue;
         };
         let out_path = dest_dir.join(rel);
