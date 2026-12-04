@@ -75,6 +75,24 @@ impl WizardStep {
             (Self::ResultsReport, false) => "6. Results",
         }
     }
+
+    /// One-line description shown as a tooltip on the workflow stepper.
+    pub fn description(self, ko: bool) -> &'static str {
+        match (self, ko) {
+            (Self::ModelKreate, true) => "프리셋 선택, CAD/Kreate 모델 가져오기, 부품 추가",
+            (Self::ModelKreate, false) => "Pick a preset, import CAD / Kreate models, add parts",
+            (Self::FluidDomain, true) => "작동 유체, 고도, 계산 격자 해상도, GPU/CPU 백엔드",
+            (Self::FluidDomain, false) => "Working fluid, altitude, grid resolution, GPU/CPU backend",
+            (Self::BoundaryFlow, true) => "외곽 6면 경계조건, 팬·필터·배기구 등 부품 역할",
+            (Self::BoundaryFlow, false) => "Outer boundary conditions and part roles (fans, filters, vents)",
+            (Self::PhysicsSolver, true) => "LES 난류, VOF 자유표면, CO₂ 확산, 자동 수렴 정지",
+            (Self::PhysicsSolver, false) => "LES turbulence, VOF free surface, CO₂ transport, auto-stop",
+            (Self::RunMonitor, true) => "솔버 실행, 수렴 잔차, 질량 보존, 가상 유동 센서",
+            (Self::RunMonitor, false) => "Run the solver, residuals, mass balance, virtual probes",
+            (Self::ResultsReport, true) => "핵심 지표, 파라메트릭 스윕, GCI 격자 검증, 내보내기",
+            (Self::ResultsReport, false) => "KPIs, parametric sweeps, GCI grid study, exports",
+        }
+    }
 }
 
 pub enum UiAction {
@@ -204,6 +222,20 @@ pub struct UiState {
     pub mobile_menu_open: bool,
     pub mobile_view_cycle: usize,
     pub touch_theme_applied: bool,
+    /// Animate streamline pulses & comet tracers (off = fully idle viewport when paused)
+    pub animate_flow: bool,
+    /// Subtle distance fog depth cue in the 3D viewport
+    pub depth_fog: bool,
+    /// Smoothed frame time (ms) for the status bar performance readout
+    pub frame_ms: f32,
+    /// Smoothed solver throughput (LBM steps / second)
+    pub steps_per_sec: f32,
+    /// Duration of the last static 3D geometry rebuild (ms)
+    pub geom_build_ms: f32,
+    /// Keyboard-shortcut reference window (F1)
+    pub show_shortcuts: bool,
+    /// Collapse the floating viewport visualization HUD to a single compact row
+    pub hud_collapsed: bool,
 }
 
 impl Default for UiState {
@@ -251,8 +283,237 @@ impl Default for UiState {
             mobile_menu_open: false,
             mobile_view_cycle: 0,
             touch_theme_applied: cfg!(target_os = "android"),
+            animate_flow: true,
+            depth_fog: true,
+            frame_ms: 0.0,
+            steps_per_sec: 0.0,
+            geom_build_ms: 0.0,
+            show_shortcuts: false,
+            hud_collapsed: false,
         }
     }
+}
+
+/// Granularity (physical pixels) of the offscreen viewport texture allocation.
+pub const VIEWPORT_SIZE_BUCKET: u32 = 64;
+
+/// Physical pixel size of the visible 3D viewport region for a logical `rect`.
+pub fn viewport_pixel_size(rect: Rect, pixels_per_point: f32) -> (u32, u32) {
+    let ppp = if pixels_per_point.is_finite() && pixels_per_point > 0.0 {
+        pixels_per_point
+    } else {
+        1.0
+    };
+    let w = (rect.width() * ppp).round();
+    let h = (rect.height() * ppp).round();
+    let clamp = |v: f32| if v.is_finite() { v.clamp(64.0, 8192.0) as u32 } else { 64 };
+    (clamp(w), clamp(h))
+}
+
+/// Size-bucketed texture allocation that contains `px` (rounded up to 64 px steps), so that
+/// interactive window resizes re-use GPU textures instead of reallocating every frame.
+pub fn viewport_bucket_size(px: (u32, u32)) -> (u32, u32) {
+    let b = VIEWPORT_SIZE_BUCKET;
+    (px.0.max(b).div_ceil(b) * b, px.1.max(b).div_ceil(b) * b)
+}
+
+/// Paints the offscreen 3D viewport texture into `rect`, sampling only the live sub-region
+/// of the size-bucketed texture so the image is never stretched (and picking/labels align).
+fn paint_viewport_image(ui: &egui::Ui, rect: Rect, tex_id: egui::TextureId) {
+    let px = viewport_pixel_size(rect, ui.ctx().pixels_per_point());
+    let tex = viewport_bucket_size(px);
+    let uv = Rect::from_min_max(
+        egui::pos2(0.0, 0.0),
+        egui::pos2(px.0 as f32 / tex.0 as f32, px.1 as f32 / tex.1 as f32),
+    );
+    ui.painter().image(tex_id, rect, uv, Color32::WHITE);
+}
+
+/// Compact human formatting for scalar field values (adaptive decimals, k/M suffixes).
+pub fn fmt_value(v: f32, span: f32) -> String {
+    if !v.is_finite() {
+        return "–".into();
+    }
+    let a = v.abs();
+    if a >= 1.0e6 {
+        return format!("{:.2}M", v / 1.0e6);
+    }
+    if a >= 1.0e4 {
+        return format!("{:.1}k", v / 1.0e3);
+    }
+    let span = span.abs().max(a * 1e-3).max(1e-9);
+    let decimals = if span >= 100.0 {
+        0
+    } else if span >= 10.0 {
+        1
+    } else if span >= 1.0 {
+        2
+    } else if span >= 0.1 {
+        3
+    } else {
+        4
+    };
+    format!("{v:.decimals$}")
+}
+
+/// Global keyboard shortcuts (ignored while a text field has keyboard focus).
+fn handle_shortcuts(ui: &egui::Ui, state: &mut UiState, actions: &mut Vec<UiAction>) {
+    use egui::{Key, KeyboardShortcut, Modifiers};
+    let typing = ui.ctx().egui_wants_keyboard_input();
+    let ctx = ui.ctx();
+    let cmd = |k: Key| KeyboardShortcut::new(Modifiers::COMMAND, k);
+    let cmd_shift = |k: Key| KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, k);
+
+    // F1 / Escape work everywhere
+    if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F1)) {
+        state.show_shortcuts = !state.show_shortcuts;
+    }
+    if !typing && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+        if state.show_shortcuts {
+            state.show_shortcuts = false;
+        } else if state.active_help.is_some() {
+            state.active_help = None;
+        } else if state.mobile_menu_open {
+            state.mobile_menu_open = false;
+        } else if state.probe_mode {
+            state.probe_mode = false;
+        }
+    }
+    if typing {
+        // Leave Ctrl+Z / Ctrl+Y etc. to the focused text field's own undo stack
+        return;
+    }
+
+    ctx.input_mut(|i| {
+        if i.consume_shortcut(&cmd_shift(Key::Z)) || i.consume_shortcut(&cmd(Key::Y)) {
+            if state.can_redo {
+                actions.push(UiAction::Redo);
+            }
+        } else if i.consume_shortcut(&cmd(Key::Z)) && state.can_undo {
+            actions.push(UiAction::Undo);
+        }
+        if i.consume_shortcut(&cmd(Key::O)) {
+            actions.push(UiAction::OpenFileDialog);
+        }
+        if i.consume_shortcut(&cmd(Key::S)) {
+            actions.push(UiAction::SaveProjectDialog);
+        }
+        if i.consume_shortcut(&cmd(Key::B)) {
+            state.show_sidebar = !state.show_sidebar;
+        }
+        for (k, step) in [
+            (Key::Num1, WizardStep::ModelKreate),
+            (Key::Num2, WizardStep::FluidDomain),
+            (Key::Num3, WizardStep::BoundaryFlow),
+            (Key::Num4, WizardStep::PhysicsSolver),
+            (Key::Num5, WizardStep::RunMonitor),
+            (Key::Num6, WizardStep::ResultsReport),
+        ] {
+            if i.consume_shortcut(&cmd(k)) {
+                state.step = step;
+                state.show_sidebar = true;
+            }
+        }
+        if i.consume_key(Modifiers::NONE, Key::Space) {
+            state.running = !state.running;
+        }
+        if i.consume_key(Modifiers::NONE, Key::N) {
+            actions.push(UiAction::StepOnce(50));
+        }
+        if i.consume_key(Modifiers::NONE, Key::F) || i.consume_key(Modifiers::NONE, Key::Home) {
+            actions.push(UiAction::FitCamera);
+        }
+        if i.consume_key(Modifiers::NONE, Key::P) {
+            state.probe_mode = !state.probe_mode;
+        }
+        if i.consume_key(Modifiers::NONE, Key::A) {
+            state.animate_flow = !state.animate_flow;
+        }
+        if i.consume_key(Modifiers::NONE, Key::H) {
+            state.hud_collapsed = !state.hud_collapsed;
+        }
+        for (k, v) in [
+            (Key::Num0, "iso"),
+            (Key::Num1, "front"),
+            (Key::Num3, "right"),
+            (Key::Num7, "top"),
+        ] {
+            if i.consume_key(Modifiers::NONE, k) {
+                actions.push(UiAction::StandardView(v));
+            }
+        }
+    });
+}
+
+/// Keyboard shortcut reference window (F1).
+fn draw_shortcuts_window(ctx: &egui::Context, pal: Palette, state: &mut UiState, ko: bool) {
+    let mut open = state.show_shortcuts;
+    let rows: &[(&str, &str, &str)] = &[
+        ("Space", "해석 실행 / 일시정지", "Run / pause solver"),
+        ("N", "+50 스텝 진행", "Advance +50 steps"),
+        ("F · Home", "카메라 자동 맞춤", "Fit camera to domain"),
+        ("0 · 1 · 3 · 7", "ISO · 정면 · 측면 · 상면 시점", "ISO / front / right / top view"),
+        ("P", "클릭 프로브 모드", "Click-to-probe mode"),
+        ("A", "유동 애니메이션 켜기/끄기", "Toggle flow animation"),
+        ("H", "뷰포트 HUD 접기/펼치기", "Collapse viewport HUD"),
+        ("Ctrl+B", "사이드바 표시/숨기기", "Toggle sidebar"),
+        ("Ctrl+1…6", "단계 1~6 바로 이동", "Jump to workflow step"),
+        ("Ctrl+O · Ctrl+S", "파일 열기 · 저장", "Open · save project"),
+        ("Ctrl+Z · Ctrl+Y", "실행 취소 · 다시 실행", "Undo · redo"),
+        ("Esc", "프로브 모드/창 닫기", "Exit probe mode / close"),
+        ("F1", "이 도움말", "This help"),
+    ];
+    let mouse: &[(&str, &str, &str)] = &[
+        ("좌클릭 드래그 · Drag", "회전 (Orbit)", "Orbit"),
+        ("우클릭/휠 드래그 · Shift", "이동 (Pan)", "Pan"),
+        ("휠 · 핀치", "확대/축소", "Zoom"),
+        ("더블클릭", "카메라 맞춤", "Fit camera"),
+        ("클릭", "부품 선택 / 프로브", "Select part / probe"),
+    ];
+    egui::Window::new(if ko { "⌨ 단축키 · 조작법" } else { "⌨ Shortcuts & Controls" })
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        .show(ctx, |ui| {
+            ui.set_min_width(340.0);
+            let table = |ui: &mut egui::Ui, id: &str, rows: &[(&str, &str, &str)]| {
+                egui::Grid::new(id)
+                    .num_columns(2)
+                    .spacing([18.0, 5.0])
+                    .striped(true)
+                    .show(ui, |ui| {
+                        for (key, lko, len) in rows {
+                            key_chip(ui, pal, key);
+                            ui.label(RichText::new(if ko { *lko } else { *len }).color(pal.text));
+                            ui.end_row();
+                        }
+                    });
+            };
+            section_label(ui, pal, if ko { "키보드" } else { "Keyboard" });
+            table(ui, "kbd_table", rows);
+            ui.add_space(8.0);
+            section_label(ui, pal, if ko { "마우스 · 터치" } else { "Mouse · Touch" });
+            table(ui, "mouse_table", mouse);
+        });
+    state.show_shortcuts = open;
+}
+
+/// Small rounded "keycap" chip for shortcut hints.
+fn key_chip(ui: &mut egui::Ui, pal: Palette, key: &str) {
+    Frame::NONE
+        .fill(pal.bg_elevated)
+        .stroke(Stroke::new(1.0, pal.border_strong))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(Margin::symmetric(6, 1))
+        .show(ui, |ui| {
+            ui.label(RichText::new(key).monospace().size(11.0).color(pal.text));
+        });
+}
+
+/// Uppercase-ish muted section caption used inside panels and windows.
+fn section_label(ui: &mut egui::Ui, pal: Palette, text: &str) {
+    ui.label(RichText::new(text).size(11.0).strong().color(pal.text_faint));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -274,20 +535,8 @@ pub fn draw_shell(
     let total_h = ui.max_rect().height();
     let is_mobile = cfg!(target_os = "android") || total_w < 820.0 || state.mobile_force;
 
-    // Global keyboard shortcuts (Ctrl+Z / Ctrl+Y)
-    if ui.input(|i| i.modifiers.command && !i.modifiers.shift && i.key_pressed(egui::Key::Z))
-        && state.can_undo
-    {
-        actions.push(UiAction::Undo);
-    }
-    if ui.input(|i| {
-        i.modifiers.command
-            && (i.key_pressed(egui::Key::Y)
-                || (i.modifiers.shift && i.key_pressed(egui::Key::Z)))
-    }) && state.can_redo
-    {
-        actions.push(UiAction::Redo);
-    }
+    // Global keyboard shortcuts (skipped while typing into a text field)
+    handle_shortcuts(ui, state, actions);
 
     let viewport_rect = if is_mobile {
         draw_mobile_shell(
@@ -346,6 +595,10 @@ pub fn draw_shell(
         }
     }
 
+    if state.show_shortcuts {
+        draw_shortcuts_window(ui.ctx(), pal, state, ko);
+    }
+
     // Optional Auto-Update Modal
     if state.update_modal_open {
         draw_update_modal(ui.ctx(), pal, state, actions, ko, total_w);
@@ -369,99 +622,125 @@ fn draw_desktop_shell(
     actions: &mut Vec<UiAction>,
     ko: bool,
 ) -> Rect {
+    let avail_w = ui.max_rect().width();
+    // Below ~1460 logical px the ribbon drops secondary text labels and keeps icons + tooltips
+    let compact = avail_w < 1460.0;
+
     // 1. Top Command Ribbon
     egui::Panel::top("kflow_top_bar")
         .frame(
             Frame::NONE
                 .fill(pal.bg_panel)
-                .inner_margin(Margin::symmetric(12, 8))
+                .inner_margin(Margin::symmetric(12, 7))
                 .stroke(Stroke::new(1.0, pal.border)),
         )
         .show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new("KFlow")
-                        .strong()
-                        .size(17.0)
-                        .color(pal.accent),
-                );
-                ui.label(
-                    RichText::new(if ko { "3D 유체 시뮬레이터" } else { "3D Fluid CFD" })
-                        .size(12.5)
-                        .color(pal.text_muted),
-                );
-                ui.separator();
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
 
-                // Play / Pause + Step + Reset + Undo / Redo
-                let run_btn = if state.running {
-                    egui::Button::new(
-                        RichText::new(if ko { "⏸ 일시정지" } else { "⏸ Pause" })
-                            .strong()
-                            .color(Color32::WHITE),
-                    )
-                    .fill(pal.caution)
+                // Sidebar toggle + brand
+                if toolbar_icon(
+                    ui,
+                    pal,
+                    "☰",
+                    state.show_sidebar,
+                    &tip(ko, "작업 단계 사이드바 표시/숨기기", "Toggle workflow sidebar", "Ctrl+B"),
+                )
+                .clicked()
+                {
+                    state.show_sidebar = !state.show_sidebar;
+                }
+                ui.label(RichText::new("KFlow").strong().size(17.0).color(pal.accent));
+                if !compact {
+                    ui.label(
+                        RichText::new(if ko { "3D 유체 시뮬레이터" } else { "3D Fluid CFD" })
+                            .size(12.0)
+                            .color(pal.text_muted),
+                    );
+                }
+                toolbar_divider(ui, pal);
+
+                // Primary run control
+                let (run_txt, run_fill) = if state.running {
+                    (if ko { "⏸ 일시정지" } else { "⏸ Pause" }, pal.caution)
                 } else {
-                    egui::Button::new(
-                        RichText::new(if ko { "▶ 해석 실행" } else { "▶ Run" })
-                            .strong()
-                            .color(Color32::WHITE),
-                    )
-                    .fill(pal.accent)
+                    (if ko { "▶ 해석 실행" } else { "▶ Run" }, pal.accent)
                 };
-                if ui.add(run_btn).clicked() {
+                let run_btn = egui::Button::new(
+                    RichText::new(run_txt).strong().color(pal.on_accent),
+                )
+                .fill(run_fill)
+                .min_size(Vec2::new(if compact { 74.0 } else { 96.0 }, 26.0));
+                if ui
+                    .add(run_btn)
+                    .on_hover_text(tip(ko, "실시간 3D 유동 해석 실행/일시정지", "Run / pause live solver", "Space"))
+                    .clicked()
+                {
                     state.running = !state.running;
                 }
-                if ui.button(if ko { "+50 스텝" } else { "+50 Steps" }).clicked() {
+                if toolbar_button(ui, pal, "⏭", "+50", compact,
+                    &tip(ko, "50 스텝 진행", "Advance 50 steps", "N")).clicked()
+                {
                     actions.push(UiAction::StepOnce(50));
                 }
-                if ui.button(if ko { "↺ 초기화" } else { "↺ Reset" }).clicked() {
+                if toolbar_button(ui, pal, "↺", if ko { "초기화" } else { "Reset" }, compact,
+                    &tip(ko, "유동장을 초기 상태로 재설정", "Reset flow field to initial state", "")).clicked()
+                {
                     actions.push(UiAction::ResetSolver);
                 }
+                toolbar_divider(ui, pal);
                 if ui
-                    .add_enabled(state.can_undo, egui::Button::new("↩"))
-                    .on_hover_text(if ko { "실행 취소 (Ctrl+Z)" } else { "Undo (Ctrl+Z)" })
+                    .add_enabled(state.can_undo, egui::Button::new("↩").min_size(Vec2::new(28.0, 26.0)))
+                    .on_hover_text(tip(ko, "실행 취소", "Undo", "Ctrl+Z"))
                     .clicked()
                 {
                     actions.push(UiAction::Undo);
                 }
                 if ui
-                    .add_enabled(state.can_redo, egui::Button::new("↪"))
-                    .on_hover_text(if ko { "다시 실행 (Ctrl+Y)" } else { "Redo (Ctrl+Y)" })
+                    .add_enabled(state.can_redo, egui::Button::new("↪").min_size(Vec2::new(28.0, 26.0)))
+                    .on_hover_text(tip(ko, "다시 실행", "Redo", "Ctrl+Y"))
                     .clicked()
                 {
                     actions.push(UiAction::Redo);
                 }
-
-                ui.separator();
+                toolbar_divider(ui, pal);
 
                 // Quick Preset Picker
                 egui::ComboBox::from_id_salt("top_preset")
-                    .selected_text(format!("📦 {}", project.name))
-                    .width(240.0)
+                    .selected_text(
+                        RichText::new(format!("📦 {}", project.name)).color(pal.text),
+                    )
+                    .width(if compact { 168.0 } else { 236.0 })
+                    .truncate()
                     .show_ui(ui, |ui| {
                         for p in list_presets() {
                             let title = if ko { p.title_ko } else { p.title_en };
+                            let sub = if ko { p.subtitle_ko } else { p.subtitle_en };
                             let selected = project.preset_id.as_deref() == Some(p.id);
-                            if ui.selectable_label(selected, title).clicked() {
+                            if ui
+                                .selectable_label(selected, title)
+                                .on_hover_text(sub)
+                                .clicked()
+                            {
                                 actions.push(UiAction::LoadPreset(p.id.to_string()));
                             }
                         }
-                    });
+                    })
+                    .response
+                    .on_hover_text(if ko { "원클릭 예제 프리셋" } else { "1-click starter presets" });
 
-                if ui.button(if ko { "📂 열기" } else { "📂 Open" }).clicked() {
+                if toolbar_button(ui, pal, "📂", if ko { "열기" } else { "Open" }, compact,
+                    &tip(ko, ".kflow · .kreate · CAD 파일 열기 (드래그&드롭 지원)", "Open .kflow / .kreate / CAD (drag & drop supported)", "Ctrl+O")).clicked()
+                {
                     actions.push(UiAction::OpenFileDialog);
                 }
-                if ui.button(if ko { "💾 저장" } else { "💾 Save" }).clicked() {
+                if toolbar_button(ui, pal, "💾", if ko { "저장" } else { "Save" }, compact,
+                    &tip(ko, "체크포인트(.kflow) 저장", "Save .kflow checkpoint", "Ctrl+S")).clicked()
+                {
                     actions.push(UiAction::SaveProjectDialog);
                 }
-                if ui
-                    .button(if ko { "🔗 Kreate 가져오기" } else { "🔗 Pull Kreate" })
-                    .on_hover_text(if ko {
-                        "실행 중인 Kreate의 3D 모델을 즉시 불러옵니다"
-                    } else {
-                        "Pull live 3D geometry from running Kreate"
-                    })
-                    .clicked()
+                if toolbar_button(ui, pal, "🔗", "Kreate", compact,
+                    &tip(ko, "실행 중인 Kreate의 3D 모델을 즉시 불러옵니다", "Pull live 3D geometry from running Kreate", "")).clicked()
                 {
                     actions.push(UiAction::KreateImportLive {
                         selected_only: false,
@@ -469,36 +748,43 @@ fn draw_desktop_shell(
                 }
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui
-                        .button(if state.dark { "☀" } else { "🌙" })
-                        .on_hover_text(if ko { "라이트 / 다크 테마 전환" } else { "Toggle Theme" })
-                        .clicked()
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if toolbar_icon(ui, pal, if state.dark { "☀" } else { "🌙" }, false,
+                        if ko { "라이트 / 다크 테마 전환" } else { "Toggle light / dark theme" }).clicked()
                     {
                         actions.push(UiAction::ToggleTheme);
                     }
-                    if ui
-                        .button("📱")
-                        .on_hover_text(if ko {
-                            "모바일 · 터치 UI 모드로 전환"
-                        } else {
-                            "Switch to Mobile / Touch UI"
-                        })
-                        .clicked()
+                    if toolbar_icon(ui, pal, "⌨", state.show_shortcuts,
+                        &tip(ko, "단축키 · 조작법", "Shortcuts & controls", "F1")).clicked()
+                    {
+                        state.show_shortcuts = !state.show_shortcuts;
+                    }
+                    if toolbar_icon(ui, pal, "📱", false,
+                        if ko { "모바일 · 터치 UI 모드로 전환" } else { "Switch to mobile / touch UI" }).clicked()
                     {
                         actions.push(UiAction::ToggleMobileLayout);
                     }
-                    if ui.button(if ko { "EN" } else { "한국어" }).clicked() {
+                    if ui
+                        .add(egui::Button::new(RichText::new(if ko { "EN" } else { "한" }).size(12.0))
+                            .min_size(Vec2::new(30.0, 26.0)))
+                        .on_hover_text(if ko { "Switch to English" } else { "한국어로 전환" })
+                        .clicked()
+                    {
                         state.lang = if ko { Language::En } else { Language::Ko };
                     }
                     // Manual Check-for-Updates Button
-                    if ui
-                        .button("🔄")
-                        .on_hover_text(if ko {
+                    if toolbar_icon(
+                        ui,
+                        pal,
+                        "🔄",
+                        false,
+                        &if ko {
                             format!("업데이트 확인 (현재 v{CURRENT_VERSION})")
                         } else {
-                            format!("Check for Updates (v{CURRENT_VERSION})")
-                        })
-                        .clicked()
+                            format!("Check for updates (v{CURRENT_VERSION})")
+                        },
+                    )
+                    .clicked()
                     {
                         state.update_modal_open = true;
                         if matches!(
@@ -515,132 +801,92 @@ fn draw_desktop_shell(
 
                     // Fluid Verdict Pill
                     let v_col = verdict_color(summary.overall_verdict, pal);
+                    let full_txt = format!(
+                        "● {} · {:.1} m/s",
+                        summary.overall_verdict.label(ko),
+                        summary.max_velocity_m_s
+                    );
+                    let font = egui::FontId::proportional(12.0);
+                    let full_w = ui.painter().layout_no_wrap(full_txt.clone(), font, v_col).size().x + 24.0;
+                    // Never let the pill draw over the left-hand ribbon buttons
+                    let pill_txt = if ui.available_width() >= full_w {
+                        full_txt
+                    } else if ui.available_width() >= 86.0 {
+                        format!("● {:.1} m/s", summary.max_velocity_m_s)
+                    } else {
+                        "●".to_string()
+                    };
                     Frame::NONE
-                        .fill(v_col.linear_multiply(0.18))
-                        .stroke(Stroke::new(1.0, v_col))
+                        .fill(pal.tint(v_col))
+                        .stroke(Stroke::new(1.0, v_col.linear_multiply(0.8)))
                         .corner_radius(CornerRadius::same(12))
                         .inner_margin(Margin::symmetric(10, 3))
                         .show(ui, |ui| {
                             ui.label(
-                                RichText::new(format!(
-                                    "{} · {:.1} m/s",
-                                    summary.overall_verdict.label(ko),
-                                    summary.max_velocity_m_s
-                                ))
+                                RichText::new(pill_txt)
                                 .size(12.0)
                                 .strong()
                                 .color(v_col),
                             );
-                        });
+                        })
+                        .response
+                        .on_hover_text(if ko { &summary.headline_ko } else { &summary.headline_en });
                 });
             });
         });
 
     // 2. Bottom Status Bar
-    egui::Panel::bottom("kflow_status_bar")
-        .frame(
-            Frame::NONE
-                .fill(pal.bg_panel)
-                .inner_margin(Margin::symmetric(12, 5))
-                .stroke(Stroke::new(1.0, pal.border)),
-        )
-        .show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new(format!(
-                        "Step {}  |  t = {:.2} s  |  {}×{}×{} ({:.2} mm)  |  {}",
-                        summary.steps,
-                        summary.sim_time_s,
-                        summary.grid_dims[0],
-                        summary.grid_dims[1],
-                        summary.grid_dims[2],
-                        summary.cell_size_mm,
-                        summary.backend_name
-                    ))
-                    .monospace()
-                    .size(11.5)
-                    .color(pal.text_muted),
-                );
-                if summary.converged {
-                    ui.separator();
-                    ui.label(
-                        RichText::new(if ko { "✅ 수렴 완료" } else { "✅ Converged" })
-                            .strong()
-                            .size(11.5)
-                            .color(pal.safe),
-                    );
-                }
-                if let Some(port) = state.bridge_port {
-                    ui.separator();
-                    ui.label(
-                        RichText::new(format!("MCP Bridge :{}", port))
-                            .monospace()
-                            .size(11.5)
-                            .color(pal.accent),
-                    );
-                }
-                if !state.status_banner.is_empty() {
-                    ui.separator();
-                    ui.label(RichText::new(&state.status_banner).size(11.5).color(pal.text));
-                }
+    draw_status_bar(ui, pal, state, summary, ko);
+
+    // 3. Left Guided 6-Step Sidebar (Ctrl+B toggles)
+    if state.show_sidebar {
+        egui::Panel::left("kflow_wizard_panel")
+            .resizable(true)
+            .default_size(360.0)
+            .min_size(290.0)
+            .max_size(520.0)
+            .frame(
+                Frame::NONE
+                    .fill(pal.bg_panel)
+                    .inner_margin(Margin::same(10))
+                    .stroke(Stroke::new(1.0, pal.border)),
+            )
+            .show(ui, |ui| {
+                draw_wizard_stepper(ui, pal, state, ko);
+                ui.add_space(6.0);
+
+                // Footer with previous / next navigation stays pinned to the bottom
+                egui::Panel::bottom("kflow_wizard_footer")
+                    .frame(Frame::NONE.inner_margin(Margin {
+                        left: 0,
+                        right: 0,
+                        top: 6,
+                        bottom: 0,
+                    }))
+                    .show_separator_line(true)
+                    .show(ui, |ui| {
+                        draw_wizard_footer(ui, pal, state, ko);
+                    });
+
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        draw_active_wizard_step(
+                            ui,
+                            pal,
+                            state,
+                            project,
+                            view,
+                            summary,
+                            history,
+                            probe_history,
+                            actions,
+                            ko,
+                        );
+                        ui.add_space(8.0);
+                    });
             });
-        });
-
-    // 3. Left Guided 6-Step Sidebar
-    egui::Panel::left("kflow_wizard_panel")
-        .resizable(true)
-        .default_size(355.0)
-        .min_size(280.0)
-        .max_size(470.0)
-        .frame(
-            Frame::NONE
-                .fill(pal.bg_panel)
-                .inner_margin(Margin::same(10))
-                .stroke(Stroke::new(1.0, pal.border)),
-        )
-        .show(ui, |ui| {
-            // 6-step navigation pills (2 rows of 3)
-            egui::Grid::new("wizard_nav_grid")
-                .num_columns(3)
-                .spacing([4.0, 4.0])
-                .show(ui, |ui| {
-                    for (i, step) in WizardStep::ALL.iter().enumerate() {
-                        let active = state.step == *step;
-                        let btn = egui::Button::new(
-                            RichText::new(step.label(ko))
-                                .size(12.0)
-                                .color(if active { Color32::WHITE } else { pal.text }),
-                        )
-                        .fill(if active { pal.accent } else { pal.bg_card })
-                        .min_size(Vec2::new(98.0, 26.0));
-                        if ui.add(btn).clicked() {
-                            state.step = *step;
-                        }
-                        if i % 3 == 2 {
-                            ui.end_row();
-                        }
-                    }
-                });
-            ui.add_space(6.0);
-            ui.separator();
-
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    draw_active_wizard_step(
-                        ui,
-                        pal,
-                        state,
-                        project,
-                        view,
-                        summary,
-                        history,
-                        probe_history,
-                        actions,
-                        ko,
-                    );
-                });
-        });
+    }
 
     // 4. Central 3D Interactive Viewport + Floating HUD + Colorbar + Probe Card
     let mut viewport_rect = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(640.0, 480.0));
@@ -651,12 +897,7 @@ fn draw_desktop_shell(
             let (rect, resp) = ui.allocate_exact_size(avail, Sense::click_and_drag());
             viewport_rect = rect;
 
-            ui.painter().image(
-                viewport_tex_id,
-                rect,
-                Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                Color32::WHITE,
-            );
+            paint_viewport_image(ui, rect, viewport_tex_id);
 
             draw_viewport_3d_labels(ui, pal, rect, state, view, camera, summary);
             handle_viewport_gestures(ui, rect, &resp, state, camera, actions, false);
@@ -1001,12 +1242,7 @@ fn draw_mobile_shell(
             let (rect, resp) = ui.allocate_exact_size(avail, Sense::click_and_drag());
             viewport_rect = rect;
 
-            ui.painter().image(
-                viewport_tex_id,
-                rect,
-                Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                Color32::WHITE,
-            );
+            paint_viewport_image(ui, rect, viewport_tex_id);
 
             draw_viewport_3d_labels(ui, pal, rect, state, view, camera, summary);
             handle_viewport_gestures(ui, rect, &resp, state, camera, actions, true);
@@ -1017,7 +1253,7 @@ fn draw_mobile_shell(
                 draw_mobile_action_rail(ui, pal, rect, state, actions, ko);
 
                 if state.mobile_viz_open {
-                    draw_mobile_viz_sheet(ui, pal, rect, view, actions, ko);
+                    draw_mobile_viz_sheet(ui, pal, rect, view, &mut state.animate_flow, actions, ko);
                 } else {
                     draw_mobile_telemetry_pill(ui, pal, rect, state, summary, ko);
                 }
@@ -1096,11 +1332,7 @@ fn draw_update_badge_pill(ui: &mut egui::Ui, pal: Palette, state: &mut UiState, 
         UpdateUiStatus::Available(rel)
             if state.skipped_update_tag.as_deref() != Some(rel.tag_name.as_str()) =>
         {
-            let pill_lbl = if ko {
-                format!("⬆ {}", rel.tag_name)
-            } else {
-                format!("⬆ {}", rel.tag_name)
-            };
+            let pill_lbl = format!("⬆ {}", rel.tag_name);
             let btn = egui::Button::new(
                 RichText::new(pill_lbl)
                     .size(11.5)
@@ -1118,7 +1350,7 @@ fn draw_update_badge_pill(ui: &mut egui::Ui, pal: Palette, state: &mut UiState, 
         } => {
             let pct = total
                 .filter(|&t| t > 0)
-                .map(|t| format!("{}%", (downloaded * 100) / t))
+                .map(|t| format!("{}%", (downloaded.saturating_mul(100) / t).min(100)))
                 .unwrap_or_else(|| "…".into());
             let btn = egui::Button::new(
                 RichText::new(format!("⬇ {pct}"))
@@ -1149,6 +1381,47 @@ fn draw_update_badge_pill(ui: &mut egui::Ui, pal: Palette, state: &mut UiState, 
     }
 }
 
+/// Small painted disclosure triangle (font-independent, so it never renders as a tofu box).
+fn chevron_toggle(ui: &mut egui::Ui, open: bool, color: Color32, hover: Color32) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(14.0, 18.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let c = rect.center();
+        let s = 4.0;
+        let pts = if open {
+            vec![
+                c + Vec2::new(-s, -s * 0.5),
+                c + Vec2::new(s, -s * 0.5),
+                c + Vec2::new(0.0, s * 0.75),
+            ]
+        } else {
+            vec![
+                c + Vec2::new(-s * 0.5, -s),
+                c + Vec2::new(s * 0.75, 0.0),
+                c + Vec2::new(-s * 0.5, s),
+            ]
+        };
+        let col = if resp.hovered() { hover } else { color };
+        ui.painter().add(egui::Shape::convex_polygon(pts, col, Stroke::NONE));
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Nudge a label rect upward until it no longer overlaps previously placed labels.
+fn place_label(mut pill: Rect, placed: &mut Vec<Rect>, bounds: Rect) -> Rect {
+    for _ in 0..8 {
+        let Some(hit) = placed.iter().find(|r| r.expand(2.0).intersects(pill)) else {
+            break;
+        };
+        let dy = pill.bottom() - hit.top() + 3.0;
+        pill = pill.translate(Vec2::new(0.0, -dy));
+    }
+    if pill.top() < bounds.top() + 2.0 {
+        pill = pill.translate(Vec2::new(0.0, bounds.top() + 2.0 - pill.top()));
+    }
+    placed.push(pill);
+    pill
+}
+
 fn draw_viewport_3d_labels(
     ui: &mut egui::Ui,
     pal: Palette,
@@ -1160,37 +1433,8 @@ fn draw_viewport_3d_labels(
 ) {
     let aspect = rect.width() / rect.height().max(1.0);
     let painter = ui.painter().with_clip_rect(rect);
-    if view.show_probes && !summary.probe_readings.is_empty() {
-        for pr in &summary.probe_readings {
-            if let Some(uv) = camera.project_to_uv(pr.probe.position, aspect) {
-                let px = rect.left() + uv[0] * rect.width();
-                let py = rect.top() + uv[1] * rect.height() - 18.0;
-                let text = format!(
-                    "{}: {:.2} m/s ({:.1} Pa)",
-                    pr.name, pr.probe.speed, pr.probe.pressure_pa
-                );
-                let galley = painter.layout_no_wrap(
-                    text,
-                    egui::FontId::monospace(11.0),
-                    Color32::WHITE,
-                );
-                let pad = Vec2::new(6.0, 3.0);
-                let pill = Rect::from_center_size(egui::pos2(px, py), galley.size() + pad * 2.0);
-                painter.rect_filled(
-                    pill,
-                    CornerRadius::same(4),
-                    Color32::from_rgba_unmultiplied(15, 22, 34, 220),
-                );
-                painter.rect_stroke(
-                    pill,
-                    CornerRadius::same(4),
-                    Stroke::new(1.0, pal.accent),
-                    egui::StrokeKind::Outside,
-                );
-                painter.galley(pill.min + pad, galley, Color32::WHITE);
-            }
-        }
-    }
+    let mut placed: Vec<Rect> = Vec::new();
+    // Peak label is placed first so probe pills move out of its way (it is the more transient one)
     if view.show_peak {
         if let Some(hp) = state.peak_pos {
             if let Some(uv) = camera.project_to_uv(hp, aspect) {
@@ -1204,6 +1448,7 @@ fn draw_viewport_3d_labels(
                 );
                 let pad = Vec2::new(6.0, 3.0);
                 let pill = Rect::from_center_size(egui::pos2(px, py), galley.size() + pad * 2.0);
+                let pill = place_label(pill, &mut placed, rect);
                 painter.rect_filled(
                     pill,
                     CornerRadius::same(4),
@@ -1216,6 +1461,42 @@ fn draw_viewport_3d_labels(
                     egui::StrokeKind::Outside,
                 );
                 painter.galley(pill.min + pad, galley, Color32::WHITE);
+            }
+        }
+    }
+    if view.show_probes && !summary.probe_readings.is_empty() {
+        for pr in &summary.probe_readings {
+            if let Some(uv) = camera.project_to_uv(pr.probe.position, aspect) {
+                let px = rect.left() + uv[0] * rect.width();
+                let py = rect.top() + uv[1] * rect.height() - 18.0;
+                let text = format!(
+                    "{}: {:.2} m/s ({:.1} Pa)",
+                    pr.name, pr.probe.speed, pr.probe.pressure_pa
+                );
+                let galley = painter.layout_no_wrap(
+                    text,
+                    egui::FontId::monospace(11.0),
+                    pal.text,
+                );
+                let pad = Vec2::new(7.0, 3.0);
+                let anchor = egui::pos2(px, py + 18.0);
+                let pill0 = Rect::from_center_size(egui::pos2(px, py), galley.size() + pad * 2.0);
+                let pill = place_label(pill0, &mut placed, rect);
+                if pill != pill0 {
+                    painter.line_segment(
+                        [anchor, egui::pos2(px, pill.bottom())],
+                        Stroke::new(1.0, pal.accent.linear_multiply(0.7)),
+                    );
+                }
+                painter.rect_filled(pill.translate(Vec2::new(0.0, 1.5)), CornerRadius::same(6), pal.shadow);
+                painter.rect_filled(pill, CornerRadius::same(6), pal.hud_fill);
+                painter.rect_stroke(
+                    pill,
+                    CornerRadius::same(6),
+                    Stroke::new(1.0, pal.accent),
+                    egui::StrokeKind::Outside,
+                );
+                painter.galley(pill.min + pad, galley, pal.text);
             }
         }
     }
@@ -1307,7 +1588,7 @@ fn draw_mobile_telemetry_pill(
         .fixed_pos(pos)
         .show(ui.ctx(), |ui| {
             Frame::NONE
-                .fill(pal.bg_card.linear_multiply(0.86))
+                .fill(pal.hud_fill)
                 .stroke(Stroke::new(1.0, v_col.linear_multiply(0.75)))
                 .corner_radius(CornerRadius::same(10))
                 .inner_margin(Margin::symmetric(9, 5))
@@ -1363,7 +1644,7 @@ fn draw_mobile_action_rail(
         .fixed_pos(pos)
         .show(ui.ctx(), |ui| {
             Frame::NONE
-                .fill(pal.bg_card.linear_multiply(0.86))
+                .fill(pal.hud_fill)
                 .stroke(Stroke::new(1.0, pal.border))
                 .corner_radius(CornerRadius::same(12))
                 .inner_margin(Margin::same(4))
@@ -1443,6 +1724,7 @@ fn draw_mobile_viz_sheet(
     pal: Palette,
     vp_rect: Rect,
     view: &mut ViewportSettings,
+    animate_flow: &mut bool,
     actions: &mut Vec<UiAction>,
     ko: bool,
 ) {
@@ -1452,7 +1734,7 @@ fn draw_mobile_viz_sheet(
         .fixed_pos(pos)
         .show(ui.ctx(), |ui| {
             Frame::NONE
-                .fill(pal.bg_card.linear_multiply(0.94))
+                .fill(pal.hud_fill)
                 .stroke(Stroke::new(1.2, pal.accent))
                 .corner_radius(CornerRadius::same(12))
                 .inner_margin(Margin::same(10))
@@ -1480,6 +1762,7 @@ fn draw_mobile_viz_sheet(
                             }
                         });
                     if view.field != prev_field {
+                        view.scale_lock = false;
                         viz_dirty = true;
                     }
 
@@ -1551,6 +1834,7 @@ fn draw_mobile_viz_sheet(
                         viz_dirty |= ui
                             .checkbox(&mut view.show_peak, if ko { "최댓값" } else { "Peak" })
                             .changed();
+                        ui.checkbox(animate_flow, if ko { "애니메이션" } else { "Animate" });
                     });
 
                     if view.show_streamlines || view.show_particles {
@@ -1599,7 +1883,7 @@ fn draw_mobile_overflow_menu(
 ) {
     let menu_w = 225.0f32;
     let pos = egui::pos2((total_w - menu_w - 10.0).max(8.0), top_inset + 48.0);
-    egui::Area::new(egui::Id::new("kflow_mobile_overflow_menu"))
+    let area = egui::Area::new(egui::Id::new("kflow_mobile_overflow_menu"))
         .order(egui::Order::Foreground)
         .fixed_pos(pos)
         .show(ctx, |ui| {
@@ -1706,6 +1990,17 @@ fn draw_mobile_overflow_menu(
                     }
                 });
         });
+    // Tap anywhere outside the menu closes it (except the ⋮ button itself, handled by its toggle)
+    let clicked_outside = ctx.input(|i| {
+        i.pointer.any_click()
+            && i
+                .pointer
+                .interact_pos()
+                .is_some_and(|p| !area.response.rect.expand(4.0).contains(p) && p.y > top_inset + 44.0)
+    });
+    if clicked_outside {
+        state.mobile_menu_open = false;
+    }
 }
 
 fn draw_update_modal(
@@ -3593,13 +3888,25 @@ fn draw_viewport_hud(
         .fixed_pos(pos)
         .show(ui.ctx(), |ui| {
             Frame::NONE
-                .fill(pal.bg_card.linear_multiply(0.88))
+                .fill(pal.hud_fill)
                 .stroke(Stroke::new(1.0, pal.border))
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(Margin::symmetric(10, 7))
                 .show(ui, |ui| {
                     let mut viz_dirty = false;
+                    let collapsed = state.hud_collapsed;
                     ui.horizontal_wrapped(|ui| {
+                        if chevron_toggle(ui, !collapsed, pal.text_muted, pal.text)
+                            .on_hover_text(tip(
+                                ko,
+                                "시각화 옵션 접기/펼치기",
+                                "Collapse / expand visualization options",
+                                "H",
+                            ))
+                            .clicked()
+                        {
+                            state.hud_collapsed = !state.hud_collapsed;
+                        }
                         let prev_field = view.field;
                         egui::ComboBox::from_id_salt("hud_field")
                             .selected_text(view.field.label(ko))
@@ -3610,7 +3917,24 @@ fn draw_viewport_hud(
                                 }
                             });
                         if view.field != prev_field {
+                            // A locked colour range belongs to the previous field's units
+                            view.scale_lock = false;
                             viz_dirty = true;
+                        }
+
+                        if collapsed {
+                            let anim_lbl = if state.animate_flow { "⏸" } else { "▶" };
+                            if ui
+                                .small_button(anim_lbl)
+                                .on_hover_text(tip(ko, "유동 애니메이션", "Flow animation", "A"))
+                                .clicked()
+                            {
+                                state.animate_flow = !state.animate_flow;
+                            }
+                            if ui.small_button("Fit").on_hover_text(tip(ko, "카메라 맞춤", "Fit camera", "F")).clicked() {
+                                actions.push(UiAction::FitCamera);
+                            }
+                            return;
                         }
 
                         if !narrow {
@@ -3690,6 +4014,13 @@ fn draw_viewport_hud(
                             }
                         }
                     });
+
+                    if collapsed {
+                        if viz_dirty {
+                            actions.push(UiAction::MarkGeomDirty);
+                        }
+                        return;
+                    }
 
                     ui.horizontal_wrapped(|ui| {
                         if ui
@@ -3811,9 +4142,27 @@ fn draw_viewport_hud(
                             viz_dirty = true;
                         }
 
+                        ui.separator();
+                        ui.checkbox(&mut state.animate_flow, if ko { "애니메이션" } else { "Animate" })
+                            .on_hover_text(tip(
+                                ko,
+                                "유선 펄스·입자 애니메이션 (끄면 일시정지 중 GPU 사용 0)",
+                                "Streamline pulses & tracer animation (off = zero GPU use while paused)",
+                                "A",
+                            ));
+                        ui.checkbox(&mut state.depth_fog, if ko { "깊이감" } else { "Depth" })
+                            .on_hover_text(if ko {
+                                "먼 거리의 형상을 배경으로 부드럽게 흐리는 깊이 안개"
+                            } else {
+                                "Subtle depth fog fading distant geometry into the backdrop"
+                            });
                         if !narrow {
                             ui.separator();
-                            if ui.small_button("Fit").clicked() {
+                            if ui
+                                .small_button("Fit")
+                                .on_hover_text(tip(ko, "카메라 맞춤", "Fit camera", "F"))
+                                .clicked()
+                            {
                                 actions.push(UiAction::FitCamera);
                             }
                         }
@@ -3840,7 +4189,7 @@ fn draw_orientation_gizmo(
         .fixed_pos(pos)
         .show(ui.ctx(), |ui| {
             Frame::NONE
-                .fill(pal.bg_card.linear_multiply(0.84))
+                .fill(pal.hud_fill)
                 .stroke(Stroke::new(1.0, pal.border))
                 .corner_radius(CornerRadius::same(10))
                 .inner_margin(Margin::symmetric(6, 6))
@@ -3979,14 +4328,14 @@ fn draw_probe_hud(
     let Some(pr) = state.last_click_probe.clone() else {
         return;
     };
-    let h = if compact { 76.0f32 } else { 84.0f32 };
     let pad = if compact { 8.0 } else { 12.0 };
-    let pos = egui::pos2(vp_rect.left() + pad, vp_rect.bottom() - h - pad);
+    let pos = egui::pos2(vp_rect.left() + pad, vp_rect.bottom() - pad);
     egui::Area::new(egui::Id::new("kflow_probe_hud"))
+        .pivot(egui::Align2::LEFT_BOTTOM)
         .fixed_pos(pos)
         .show(ui.ctx(), |ui| {
             Frame::NONE
-                .fill(pal.bg_card.linear_multiply(0.92))
+                .fill(pal.hud_fill)
                 .stroke(Stroke::new(1.2, pal.accent))
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(Margin::symmetric(if compact { 8 } else { 10 }, 6))
@@ -4056,21 +4405,16 @@ fn draw_colorbar_hud(
     ko: bool,
     compact: bool,
 ) {
-    let w = if compact { 158.0f32 } else { 228.0f32 };
-    let h = if view.scale_lock {
-        82.0f32
-    } else if compact {
-        54.0f32
-    } else {
-        60.0f32
-    };
+    let w = if compact { 168.0f32 } else { 248.0f32 };
     let margin = if compact { 8.0 } else { 12.0 };
-    let pos = egui::pos2(vp_rect.right() - w - margin, vp_rect.bottom() - h - margin);
+    // Anchor by the bottom-right corner so the card never overflows whatever its height
+    let pos = egui::pos2(vp_rect.right() - margin, vp_rect.bottom() - margin);
     egui::Area::new(egui::Id::new("kflow_colorbar"))
+        .pivot(egui::Align2::RIGHT_BOTTOM)
         .fixed_pos(pos)
         .show(ui.ctx(), |ui| {
             Frame::NONE
-                .fill(pal.bg_card.linear_multiply(0.88))
+                .fill(pal.hud_fill)
                 .stroke(Stroke::new(1.0, pal.border))
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(Margin::symmetric(if compact { 8 } else { 10 }, 6))
@@ -4107,23 +4451,23 @@ fn draw_colorbar_hud(
                             }
                         });
                     });
-                    let (bar_rect, _) =
-                        ui.allocate_exact_size(Vec2::new(w - 22.0, 12.0), Sense::hover());
-                    let segs = 32usize;
-                    let seg_w = bar_rect.width() / segs as f32;
-                    for s in 0..segs {
-                        let t = s as f32 / (segs - 1) as f32;
-                        let rgb = view.colormap.sample(t);
-                        let col = Color32::from_rgb(
-                            (rgb[0] * 255.0) as u8,
-                            (rgb[1] * 255.0) as u8,
-                            (rgb[2] * 255.0) as u8,
+                    let bar_w = w - if compact { 18.0 } else { 22.0 };
+                    let (bar_rect, bar_resp) =
+                        ui.allocate_exact_size(Vec2::new(bar_w, 12.0), Sense::hover());
+                    paint_colormap_bar(ui.painter(), bar_rect, view.colormap, pal);
+                    if let Some(hp) = bar_resp.hover_pos() {
+                        let t = ((hp.x - bar_rect.left()) / bar_rect.width()).clamp(0.0, 1.0);
+                        let (lo, hi) = if view.scale_lock {
+                            (view.scale_min, view.scale_max)
+                        } else {
+                            (v_min, v_max)
+                        };
+                        let val = lo + (hi - lo) * t;
+                        ui.painter().line_segment(
+                            [egui::pos2(hp.x, bar_rect.top() - 2.0), egui::pos2(hp.x, bar_rect.bottom() + 2.0)],
+                            Stroke::new(1.5, pal.text),
                         );
-                        let r = Rect::from_min_size(
-                            egui::pos2(bar_rect.left() + s as f32 * seg_w, bar_rect.top()),
-                            Vec2::new(seg_w + 0.6, bar_rect.height()),
-                        );
-                        ui.painter().rect_filled(r, 0.0, col);
+                        bar_resp.on_hover_text(format!("{} {}", fmt_value(val, hi - lo), view.field.unit()));
                     }
                     if view.scale_lock {
                         ui.horizontal(|ui| {
@@ -4144,32 +4488,71 @@ fn draw_colorbar_hud(
                             }
                         });
                     } else {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(format!("{:.1}", v_min)).monospace().size(11.0));
-                            ui.with_layout(
-                                Layout::centered_and_justified(egui::Direction::LeftToRight),
-                                |ui| {
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{:.1} {}",
-                                            0.5 * (v_min + v_max),
-                                            view.field.unit()
-                                        ))
-                                        .monospace()
-                                        .size(11.0)
-                                        .color(pal.text_muted),
-                                    );
-                                },
+                        // 5 evenly spaced tick labels under the gradient (3 when compact)
+                        let ticks = if compact { 3 } else { 5 };
+                        let span = v_max - v_min;
+                        let (row_rect, _) = ui.allocate_exact_size(Vec2::new(bar_w, 14.0), Sense::hover());
+                        let painter = ui.painter();
+                        for k in 0..ticks {
+                            let t = k as f32 / (ticks - 1) as f32;
+                            let x = row_rect.left() + t * row_rect.width();
+                            painter.line_segment(
+                                [egui::pos2(x, row_rect.top() - 3.0), egui::pos2(x, row_rect.top())],
+                                Stroke::new(1.0, pal.text_muted),
                             );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.label(
-                                    RichText::new(format!("{:.1}", v_max)).monospace().size(11.0),
-                                );
-                            });
-                        });
+                            let align = if k == 0 {
+                                egui::Align2::LEFT_TOP
+                            } else if k == ticks - 1 {
+                                egui::Align2::RIGHT_TOP
+                            } else {
+                                egui::Align2::CENTER_TOP
+                            };
+                            painter.text(
+                                egui::pos2(x, row_rect.top() + 1.0),
+                                align,
+                                fmt_value(v_min + span * t, span),
+                                egui::FontId::monospace(10.5),
+                                if k == 0 || k == ticks - 1 { pal.text } else { pal.text_muted },
+                            );
+                        }
+                        if compact {
+                            ui.label(RichText::new(view.field.label(ko)).size(10.0).color(pal.text_faint));
+                        } else {
+                            ui.label(RichText::new(view.field.unit()).size(10.5).color(pal.text_faint));
+                        }
                     }
                 });
         });
+}
+
+/// Smooth colormap gradient bar drawn as a single vertex-colored mesh (no banding seams).
+fn paint_colormap_bar(painter: &egui::Painter, rect: Rect, cmap: ColormapKind, pal: Palette) {
+    let segs = 48usize;
+    let mut mesh = egui::Mesh::default();
+    for s in 0..=segs {
+        let t = s as f32 / segs as f32;
+        let rgb = cmap.sample(t);
+        let col = Color32::from_rgb(
+            (rgb[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+            (rgb[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+            (rgb[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+        );
+        let x = rect.left() + t * rect.width();
+        mesh.colored_vertex(egui::pos2(x, rect.top()), col);
+        mesh.colored_vertex(egui::pos2(x, rect.bottom()), col);
+        if s > 0 {
+            let i = (s * 2) as u32;
+            mesh.add_triangle(i - 2, i - 1, i);
+            mesh.add_triangle(i - 1, i + 1, i);
+        }
+    }
+    painter.add(egui::Shape::mesh(mesh));
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(2),
+        Stroke::new(1.0, pal.border_strong),
+        egui::StrokeKind::Outside,
+    );
 }
 
 fn draw_multi_probe_chart(
@@ -4249,33 +4632,77 @@ fn draw_sparkline(
     title: &str,
     color: Color32,
 ) {
-    ui.label(RichText::new(title).size(11.5).color(pal.text_muted));
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 56.0), Sense::hover());
-    ui.painter().rect_filled(rect, CornerRadius::same(4), pal.bg_panel);
-    ui.painter().rect_stroke(
+    let values: Vec<f32> = values.into_iter().filter(|v| v.is_finite()).collect();
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(title).size(11.5).color(pal.text_muted));
+        if let Some(last) = values.last() {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(RichText::new(format!("{last:.3}")).monospace().size(11.0).color(color));
+            });
+        }
+    });
+    let (rect, resp) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 60.0), Sense::hover());
+    let painter = ui.painter_at(rect.expand(1.0));
+    painter.rect_filled(rect, CornerRadius::same(6), pal.bg_elevated);
+    // Faint horizontal guide lines
+    for k in 1..4 {
+        let y = rect.top() + rect.height() * k as f32 / 4.0;
+        painter.line_segment(
+            [egui::pos2(rect.left() + 4.0, y), egui::pos2(rect.right() - 4.0, y)],
+            Stroke::new(1.0, pal.border.linear_multiply(0.6)),
+        );
+    }
+    painter.rect_stroke(
         rect,
-        CornerRadius::same(4),
+        CornerRadius::same(6),
         Stroke::new(1.0, pal.border),
         egui::StrokeKind::Inside,
     );
     if values.len() < 2 {
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "—",
+            egui::FontId::proportional(12.0),
+            pal.text_faint,
+        );
         return;
     }
     let lo = values.iter().copied().fold(f32::INFINITY, f32::min);
     let hi = values.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let span = (hi - lo).abs().max(1e-4);
-    let pts: Vec<egui::Pos2> = values
-        .iter()
-        .enumerate()
-        .map(|(i, &v)| {
-            let x = rect.left() + 4.0 + (rect.width() - 8.0) * (i as f32 / (values.len() - 1) as f32);
-            let y = rect.bottom() - 4.0 - (rect.height() - 8.0) * ((v - lo) / span);
-            egui::pos2(x, y)
-        })
-        .collect();
-    ui.painter().add(egui::Shape::line(pts, Stroke::new(1.8, color)));
+    let n = values.len();
+    let to_pos = |i: usize, v: f32| {
+        let x = rect.left() + 4.0 + (rect.width() - 8.0) * (i as f32 / (n - 1) as f32);
+        let y = rect.bottom() - 5.0 - (rect.height() - 10.0) * ((v - lo) / span);
+        egui::pos2(x, y)
+    };
+    let pts: Vec<egui::Pos2> = values.iter().enumerate().map(|(i, &v)| to_pos(i, v)).collect();
+
+    // Soft area fill under the curve
+    let mut mesh = egui::Mesh::default();
+    let fill_top = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 70);
+    let fill_bot = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 0);
+    for (i, p) in pts.iter().enumerate() {
+        mesh.colored_vertex(*p, fill_top);
+        mesh.colored_vertex(egui::pos2(p.x, rect.bottom() - 2.0), fill_bot);
+        if i > 0 {
+            let k = (i * 2) as u32;
+            mesh.add_triangle(k - 2, k - 1, k);
+            mesh.add_triangle(k - 1, k + 1, k);
+        }
+    }
+    painter.add(egui::Shape::mesh(mesh));
+    if let Some(last) = pts.last() {
+        painter.circle_filled(*last, 2.8, color);
+    }
+    painter.add(egui::Shape::line(pts, Stroke::new(1.8, color)));
+    resp.on_hover_text(format!("min {lo:.4} · max {hi:.4} · n = {n}"));
 }
 
+/// Collapsible titled card used for every settings / results group. The open state is
+/// remembered per card, so users can fold away sections they do not need.
 fn card(
     ui: &mut egui::Ui,
     pal: Palette,
@@ -4284,26 +4711,54 @@ fn card(
     state: &mut UiState,
     body: impl FnOnce(&mut egui::Ui, &mut UiState),
 ) {
+    let id = ui.make_persistent_id(("kflow_card", title));
+    let mut collapse =
+        egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, true);
     Frame::NONE
         .fill(pal.bg_card)
         .stroke(Stroke::new(1.0, pal.border))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::same(10))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(11, 9))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.label(RichText::new(title).strong().size(13.0).color(pal.text));
+                let open = collapse.is_open();
+                let hover_txt = if open { "접기 · Collapse" } else { "펼치기 · Expand" };
+                let chev = chevron_toggle(ui, open, pal.text_muted, pal.text).on_hover_text(hover_txt);
+                let header = ui
+                    .add(
+                        egui::Button::new(RichText::new(title).strong().size(13.0).color(pal.text))
+                            .frame(false),
+                    )
+                    .on_hover_text(hover_txt);
+                if header.clicked() || chev.clicked() {
+                    collapse.toggle(ui);
+                }
                 if let Some(hk) = help_key {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.small_button("?").clicked() {
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("?").size(11.5).color(pal.text_muted))
+                                    .fill(pal.bg_elevated)
+                                    .corner_radius(CornerRadius::same(9))
+                                    .min_size(Vec2::new(20.0, 18.0)),
+                            )
+                            .on_hover_text("도움말 · Help")
+                            .clicked()
+                        {
                             state.active_help = Some(hk);
                         }
                     });
                 }
             });
-            ui.add_space(4.0);
-            body(ui, state);
+            collapse.show_body_unindented(ui, |ui| {
+                ui.add_space(2.0);
+                ui.separator();
+                ui.add_space(2.0);
+                body(ui, state);
+            });
         });
+    ui.add_space(2.0);
 }
 
 fn verdict_color(v: SafetyVerdict, pal: Palette) -> Color32 {
@@ -4312,4 +4767,227 @@ fn verdict_color(v: SafetyVerdict, pal: Palette) -> Color32 {
         SafetyVerdict::Caution => pal.caution,
         SafetyVerdict::Critical => pal.critical,
     }
+}
+
+/// Tooltip text with an optional keyboard shortcut hint suffix.
+fn tip(ko: bool, text_ko: &str, text_en: &str, shortcut: &str) -> String {
+    let t = if ko { text_ko } else { text_en };
+    if shortcut.is_empty() {
+        t.to_string()
+    } else {
+        format!("{t}  ({shortcut})")
+    }
+}
+
+/// Square, icon-only toolbar button with tooltip; `active` renders it as a toggled-on chip.
+fn toolbar_icon(
+    ui: &mut egui::Ui,
+    pal: Palette,
+    icon: &str,
+    active: bool,
+    tooltip: &str,
+) -> egui::Response {
+    let btn = egui::Button::new(
+        RichText::new(icon)
+            .size(14.0)
+            .color(if active { pal.on_accent } else { pal.text }),
+    )
+    .fill(if active { pal.accent } else { pal.bg_elevated })
+    .min_size(Vec2::new(28.0, 26.0));
+    ui.add(btn).on_hover_text(tooltip)
+}
+
+/// Toolbar button that shows `icon label` normally and just the icon in compact layouts.
+fn toolbar_button(
+    ui: &mut egui::Ui,
+    pal: Palette,
+    icon: &str,
+    label: &str,
+    compact: bool,
+    tooltip: &str,
+) -> egui::Response {
+    let text = if compact {
+        icon.to_string()
+    } else {
+        format!("{icon} {label}")
+    };
+    let btn = egui::Button::new(RichText::new(text).color(pal.text))
+        .fill(pal.bg_elevated)
+        .min_size(Vec2::new(28.0, 26.0));
+    ui.add(btn).on_hover_text(tooltip)
+}
+
+/// Thin vertical divider between toolbar groups.
+fn toolbar_divider(ui: &mut egui::Ui, pal: Palette) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(9.0, 20.0), Sense::hover());
+    ui.painter().line_segment(
+        [rect.center_top(), rect.center_bottom()],
+        Stroke::new(1.0, pal.border_strong),
+    );
+}
+
+/// Bottom status bar: run state, solver telemetry, performance, background jobs & messages.
+fn draw_status_bar(
+    ui: &mut egui::Ui,
+    pal: Palette,
+    state: &UiState,
+    summary: &SimulationSummary,
+    ko: bool,
+) {
+    egui::Panel::bottom("kflow_status_bar")
+        .frame(
+            Frame::NONE
+                .fill(pal.bg_panel)
+                .inner_margin(Margin::symmetric(12, 4))
+                .stroke(Stroke::new(1.0, pal.border)),
+        )
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                let (dot_col, run_lbl) = if state.running {
+                    (pal.safe, if ko { "실행 중" } else { "Running" })
+                } else if summary.converged {
+                    (pal.accent, if ko { "수렴 완료" } else { "Converged" })
+                } else {
+                    (pal.text_faint, if ko { "일시정지" } else { "Paused" })
+                };
+                ui.label(RichText::new("●").size(11.0).color(dot_col));
+                ui.label(RichText::new(run_lbl).size(11.5).strong().color(pal.text));
+                let mono = |t: String| RichText::new(t).monospace().size(11.0).color(pal.text_muted);
+                ui.label(mono(format!("Step {}", summary.steps)))
+                    .on_hover_text(if ko { "누적 LBM 스텝" } else { "Accumulated LBM steps" });
+                ui.label(mono(format!("t = {:.2} s", summary.sim_time_s)))
+                    .on_hover_text(if ko { "물리 시뮬레이션 시간" } else { "Physical simulated time" });
+                ui.label(mono(format!(
+                    "{}×{}×{} · Δx {:.2} mm",
+                    summary.grid_dims[0], summary.grid_dims[1], summary.grid_dims[2], summary.cell_size_mm
+                )))
+                .on_hover_text(if ko { "계산 격자 · 셀 크기" } else { "Grid dimensions · cell size" });
+                ui.label(mono(summary.backend_name.clone()));
+
+                if let (Some(kind), Some((done, total))) = (state.worker_busy, state.worker_progress) {
+                    let frac = if total > 0 { done as f32 / total as f32 } else { 0.0 };
+                    let lbl = match kind {
+                        "sweep" => if ko { "스윕" } else { "Sweep" },
+                        _ => if ko { "격자 검증" } else { "Grid study" },
+                    };
+                    ui.add(
+                        egui::ProgressBar::new(frac)
+                            .desired_width(110.0)
+                            .desired_height(12.0)
+                            .text(RichText::new(format!("{lbl} {done}/{total}")).size(10.0)),
+                    );
+                }
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    ui.label(RichText::new(if ko { "F1 단축키" } else { "F1 shortcuts" }).size(11.0).color(pal.text_faint));
+                    if let Some(port) = state.bridge_port {
+                        ui.label(
+                            RichText::new(format!("MCP :{port}"))
+                                .monospace()
+                                .size(11.0)
+                                .color(pal.accent),
+                        )
+                        .on_hover_text(if ko {
+                            "AI 에이전트(MCP) 브리지가 이 창의 시뮬레이션을 제어할 수 있습니다"
+                        } else {
+                            "AI agents (MCP) can drive this window's simulation via the bridge"
+                        });
+                    }
+                    if state.frame_ms > 0.0 {
+                        let fps = 1000.0 / state.frame_ms.max(0.1);
+                        let perf = if state.running && state.steps_per_sec > 0.0 {
+                            format!("{fps:.0} fps · {:.0} steps/s", state.steps_per_sec)
+                        } else {
+                            format!("{fps:.0} fps")
+                        };
+                        ui.label(mono(perf)).on_hover_text(format!(
+                            "{}: {:.1} ms\n{}: {:.1} ms",
+                            if ko { "프레임 시간" } else { "Frame time" },
+                            state.frame_ms,
+                            if ko { "3D 지오메트리 재생성" } else { "3D geometry rebuild" },
+                            state.geom_build_ms
+                        ));
+                    }
+                    if !state.status_banner.is_empty() {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&state.status_banner).size(11.5).color(pal.text),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(&state.status_banner);
+                    }
+                });
+            });
+        });
+}
+
+/// Numbered 6-step workflow stepper (2 rows × 3) with descriptive tooltips.
+fn draw_wizard_stepper(ui: &mut egui::Ui, pal: Palette, state: &mut UiState, ko: bool) {
+    let cols = 3usize;
+    let gap = 4.0;
+    let w = ((ui.available_width() - gap * (cols as f32 - 1.0)) / cols as f32).max(60.0);
+    let cur = state.step as usize;
+    egui::Grid::new("wizard_nav_grid")
+        .num_columns(cols)
+        .spacing([gap, gap])
+        .striped(false)
+        .show(ui, |ui| {
+            for (i, step) in WizardStep::ALL.iter().enumerate() {
+                let active = state.step == *step;
+                let done = i < cur;
+                let (fill, fg, stroke) = if active {
+                    (pal.accent, pal.on_accent, Stroke::new(1.0, pal.accent))
+                } else if done {
+                    (pal.accent_soft, pal.text, Stroke::new(1.0, pal.accent.linear_multiply(0.5)))
+                } else {
+                    (pal.bg_card, pal.text_muted, Stroke::new(1.0, pal.border))
+                };
+                let btn = egui::Button::new(RichText::new(step.label(ko)).size(12.0).color(fg))
+                    .fill(fill)
+                    .stroke(stroke)
+                    .min_size(Vec2::new(w, 28.0));
+                if ui
+                    .add(btn)
+                    .on_hover_text(format!("{}  (Ctrl+{})", step.description(ko), i + 1))
+                    .clicked()
+                {
+                    state.step = *step;
+                }
+                if i % cols == cols - 1 {
+                    ui.end_row();
+                }
+            }
+        });
+}
+
+/// Previous / next navigation and step position indicator at the bottom of the sidebar.
+fn draw_wizard_footer(ui: &mut egui::Ui, pal: Palette, state: &mut UiState, ko: bool) {
+    let idx = state.step as usize;
+    let n = WizardStep::ALL.len();
+    ui.horizontal(|ui| {
+        if ui
+            .add_enabled(idx > 0, egui::Button::new(if ko { "◀ 이전" } else { "◀ Back" }))
+            .clicked()
+        {
+            state.step = WizardStep::ALL[idx - 1];
+        }
+        ui.label(
+            RichText::new(format!("{} / {n}", idx + 1))
+                .monospace()
+                .size(11.0)
+                .color(pal.text_faint),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let next_btn = egui::Button::new(
+                RichText::new(if ko { "다음 ▶" } else { "Next ▶" }).color(pal.on_accent),
+            )
+            .fill(pal.accent);
+            if ui.add_enabled(idx + 1 < n, next_btn).clicked() {
+                state.step = WizardStep::ALL[idx + 1];
+            }
+        });
+    });
 }
