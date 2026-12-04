@@ -101,7 +101,7 @@ jobs:
           java-version: "17"
       - name: Build & Sign Android APK
         env:
-          KFLOW_VERSION_CODE: "8"
+          KFLOW_VERSION_CODE: "9"
         run: |
           chmod +x scripts/build-android.sh
           ./scripts/build-android.sh
@@ -130,6 +130,10 @@ jobs:
           echo "### KFlow ${TAG} — Pure 3D Fluid Dynamics (CFD) Simulator" > RELEASE_NOTES.md
           cat >> RELEASE_NOTES.md <<'EOF'
 
+          - **New in v0.9.0 — Slow-Motion Playback & Finer Flow Detail**:
+            - **Playback speed control**: `0.05× · 0.1× · 0.25× · 0.5× · 1× · 2×` presets + continuous slider (0.02–4×), slower **0.5×** default, remembered between sessions; tracers & slice streaks move proportionally to the *physical* velocity on a frame-rate-independent `dt × speed` clock (live "1/N real time" readout), optional solver sync slows flow development & VOF free surface too
+            - **Replay timeline**: memory-bounded recording of the whole run, scrubber, frame step back/forward (`,` / `.`), interpolated slow-motion replay, `End` / `LIVE` returns to the solver; shortcuts `[` / `]` slower / faster
+            - **Finer visualization**: up to 256 streamlines with density-adaptive filament width, adjustable tracer density & fading trail length (width/opacity by speed), LIC-style animated streaks on slice planes, streamlines & tracers coloured by the active field to match the colour bar (vorticity / Q-criterion highlight vortices), tracer LOD budget on mobile
           - **New in v0.8.0 — Studio UI, Performance & Stability**:
             - **Refreshed studio theme**: semantic color tokens (dark & light), elevated cards with collapsible sections, smooth gradient colorbar with tick labels & hover readout, overlap-free 3D probe/peak labels
             - **Viewport polish**: depth fog toward the backdrop, soft ground contact shadow, adaptive 1/2/5 floor grid with radial fade, dithered banding-free background, correct aspect ratio at every window size (no more stretched/offset picking)
