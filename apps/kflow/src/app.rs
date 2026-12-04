@@ -32,6 +32,7 @@ use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::window::{Window, WindowId};
 
+use crate::playback::{FrameRecorder, ViewPrefs};
 use crate::theme::{apply_theme, apply_theme_mode, install_fonts, Palette};
 use crate::ui::{
     draw_shell, viewport_bucket_size, viewport_pixel_size, UiAction, UiState, UpdateUiStatus,
@@ -172,8 +173,16 @@ pub struct KFlowApp {
     /// Solver rebuild deferred until the pointer is released (debounces slider / drag edits).
     pending_rebuild: bool,
     pending_undo_snapshot: Option<Project>,
-    /// Animation clock (seconds) that only advances while flow animation is enabled.
+    /// Visual animation clock [s]: advances by `real dt × playback speed` while animating.
     anim_clock: f32,
+    /// Fractional solver steps owed by the slowed-down (speed-synced) live stepping.
+    step_accum: f32,
+    /// Recorded field snapshots for slow-motion replay / frame stepping.
+    recorder: FrameRecorder,
+    /// Replay cursor (fractional recorded-frame index); `None` = live solver state.
+    replay_pos: Option<f32>,
+    /// Last persisted visualization / playback preferences.
+    saved_prefs: ViewPrefs,
     last_frame_at: Instant,
     /// Next time egui asked to be repainted (tooltips, animations, cursor blink).
     next_repaint_at: Option<Instant>,
@@ -191,6 +200,7 @@ impl KFlowApp {
     pub fn new(proxy: EventLoopProxy<UserWake>, initial_file: Option<PathBuf>) -> Self {
         cleanup_previous_update();
         let updater_prefs = UpdaterPrefs::load();
+        let saved_prefs = ViewPrefs::load();
 
         let project = Project::default();
         let engine = SimulationEngine::new_cpu(&project);
@@ -242,6 +252,14 @@ impl KFlowApp {
             pending_rebuild: false,
             pending_undo_snapshot: None,
             anim_clock: 0.0,
+            step_accum: 0.0,
+            recorder: FrameRecorder::new(if cfg!(target_os = "android") {
+                48 << 20
+            } else {
+                160 << 20
+            }),
+            replay_pos: None,
+            saved_prefs,
             last_frame_at: Instant::now(),
             next_repaint_at: None,
             bridge,
@@ -254,10 +272,79 @@ impl KFlowApp {
             pending_exit: false,
         };
 
+        app.saved_prefs.apply(&mut app.ui_state, &mut app.view);
+        app.reset_recorder();
         if updater_prefs.auto_check_on_startup {
             app.start_update_check(true);
         }
         app
+    }
+
+    /// Clears the replay timeline (new solver / reset) and records the initial state.
+    fn reset_recorder(&mut self) {
+        self.replay_pos = None;
+        self.step_accum = 0.0;
+        self.recorder
+            .clear(self.ui_state.steps_per_frame.max(1) as u64 * 2);
+        self.recorder
+            .maybe_capture(self.engine.step_count(), self.engine.fields());
+    }
+
+    /// Steps the live solver by `n` and refreshes summary, probes and the replay recording.
+    fn advance_solver(&mut self, n: usize) {
+        if n == 0 {
+            return;
+        }
+        self.engine.step_n(n);
+        self.engine.record_probes(&self.project);
+        self.summary = self.engine.summary(&self.project);
+        if let Some(ap) = self.view.active_probe {
+            self.ui_state.last_click_probe =
+                Some(probe_at_point(ap, self.engine.grid(), self.engine.fields()));
+        }
+        self.recorder
+            .maybe_capture(self.engine.step_count(), self.engine.fields());
+        self.fields_dirty = true;
+    }
+
+    /// One frame back / forward through the recording (forward from live advances the solver).
+    fn frame_step(&mut self, dir: i32) {
+        self.ui_state.running = false;
+        let len = self.recorder.len();
+        if dir < 0 {
+            if len == 0 {
+                return;
+            }
+            let target = match self.replay_pos {
+                Some(p) => (p.ceil() - 1.0).max(0.0),
+                None => {
+                    // The newest frame usually *is* the live state: step to the one before it
+                    let last_is_live = self.recorder.last_step() == Some(self.engine.step_count());
+                    if last_is_live {
+                        len.saturating_sub(2) as f32
+                    } else {
+                        (len - 1) as f32
+                    }
+                }
+            };
+            self.replay_pos = Some(target);
+            self.geom_dirty = true;
+        } else if let Some(p) = self.replay_pos {
+            let next = p.floor() + 1.0;
+            if next as usize >= len.saturating_sub(1)
+                && self.recorder.last_step() == Some(self.engine.step_count())
+            {
+                self.replay_pos = None;
+            } else {
+                self.replay_pos = Some(next.min(len.saturating_sub(1) as f32));
+            }
+            self.geom_dirty = true;
+        } else {
+            // Live: advance exactly one recording interval so the new state lands on the timeline
+            let n = self.recorder.interval().max(1) as usize;
+            self.advance_solver(n);
+            self.geom_dirty = true;
+        }
     }
 
     fn push_undo_snapshot(&mut self, snapshot: Project) {
@@ -297,6 +384,7 @@ impl KFlowApp {
             .active_probe
             .map(|ap| probe_at_point(ap, self.engine.grid(), self.engine.fields()));
         self.sync_undo_base();
+        self.reset_recorder();
     }
 
     fn open_path(&mut self, path: &std::path::Path) {
@@ -318,6 +406,7 @@ impl KFlowApp {
                         let step = c.step_count;
                         self.engine.restore_checkpoint(c);
                         self.summary = self.engine.summary(&self.project);
+                        self.reset_recorder();
                         self.geom_dirty = true;
                         self.ui_state.running = false;
                         self.ui_state.status_banner = format!(
@@ -623,14 +712,25 @@ impl KFlowApp {
                     }
                 }
                 UiAction::StepOnce(n) => {
-                    self.engine.step_n(n);
-                    self.engine.record_probes(&self.project);
-                    self.summary = self.engine.summary(&self.project);
-                    if let Some(ap) = self.view.active_probe {
-                        self.ui_state.last_click_probe =
-                            Some(probe_at_point(ap, self.engine.grid(), self.engine.fields()));
-                    }
+                    self.replay_pos = None;
+                    self.advance_solver(n);
                     self.geom_dirty = true;
+                }
+                UiAction::FrameStep(dir) => {
+                    self.frame_step(dir);
+                }
+                UiAction::ReplaySeek(pos) => {
+                    let max = self.recorder.len().saturating_sub(1) as f32;
+                    if max > 0.0 && pos.is_finite() {
+                        self.ui_state.running = false;
+                        self.replay_pos = Some(pos.clamp(0.0, max));
+                        self.geom_dirty = true;
+                    }
+                }
+                UiAction::ReplayLive => {
+                    if self.replay_pos.take().is_some() {
+                        self.geom_dirty = true;
+                    }
                 }
                 UiAction::FitCamera => {
                     self.camera
@@ -1217,10 +1317,9 @@ impl KFlowApp {
     fn wants_continuous_redraw(&self) -> bool {
         let animating = self.ui_state.animate_flow
             && (self.view.show_streamlines
-                || self
-                    .cached_geom
-                    .as_ref()
-                    .is_some_and(SceneGeometryBuffers::has_animated_particles));
+                || self.cached_geom.as_ref().is_some_and(|g| {
+                    g.has_animated_particles() || g.has_animated_slice()
+                }));
         self.ui_state.running
             || animating
             || self.pending_rebuild
@@ -1233,8 +1332,11 @@ impl KFlowApp {
         let now = Instant::now();
         let dt = now.duration_since(self.last_frame_at).as_secs_f32().min(0.25);
         self.last_frame_at = now;
+        self.ui_state.playback_speed = crate::playback::clamp_speed(self.ui_state.playback_speed);
+        let speed = self.ui_state.playback_speed;
         if self.ui_state.animate_flow {
-            self.anim_clock += dt;
+            // Visual time is decoupled from frame rate and solver rate: dt_visual = dt × speed
+            self.anim_clock += dt * speed;
         }
         // Exponential moving average of the frame time for the status bar readout
         let ms = dt * 1000.0;
@@ -1257,24 +1359,37 @@ impl KFlowApp {
             self.rebuild_solver();
         }
 
-        if self.ui_state.running && !self.pending_rebuild {
-            let t0 = Instant::now();
-            let steps = self.ui_state.steps_per_frame.max(1);
-            self.engine.step_n(steps);
-            self.engine.record_probes(&self.project);
-            self.summary = self.engine.summary(&self.project);
-            if let Some(ap) = self.view.active_probe {
-                self.ui_state.last_click_probe =
-                    Some(probe_at_point(ap, self.engine.grid(), self.engine.fields()));
-            }
-            let secs = t0.elapsed().as_secs_f32().max(1e-6);
-            let rate = steps as f32 / secs;
-            self.ui_state.steps_per_sec = if self.ui_state.steps_per_sec <= 0.0 {
-                rate
+        if self.ui_state.running && !self.pending_rebuild && self.replay_pos.is_some() {
+            // Replay playback: walk the recording at the same pace the live solver would run
+            let pos = self.replay_pos.unwrap_or(0.0);
+            let gap = self.recorder.step_gap_at(pos) as f32;
+            let adv = self.ui_state.steps_per_frame.max(1) as f32 * speed / gap;
+            let max = self.recorder.len().saturating_sub(1) as f32;
+            let next = pos + adv;
+            if next >= max {
+                // Reached the end of the recording: continue live
+                self.replay_pos = None;
+                self.geom_dirty = true;
             } else {
-                self.ui_state.steps_per_sec * 0.85 + rate * 0.15
-            };
-            self.fields_dirty = true;
+                self.replay_pos = Some(next);
+                self.fields_dirty = true;
+            }
+        } else if self.ui_state.running && !self.pending_rebuild {
+            let rate = if self.ui_state.sync_solver_speed { speed } else { 1.0 };
+            self.step_accum += self.ui_state.steps_per_frame.max(1) as f32 * rate;
+            let steps = self.step_accum.floor().clamp(0.0, 256.0) as usize;
+            self.step_accum = (self.step_accum - steps as f32).clamp(0.0, 1.0);
+            if steps > 0 {
+                let t0 = Instant::now();
+                self.advance_solver(steps);
+                let secs = t0.elapsed().as_secs_f32().max(1e-6);
+                let rate = steps as f32 / secs;
+                self.ui_state.steps_per_sec = if self.ui_state.steps_per_sec <= 0.0 {
+                    rate
+                } else {
+                    self.ui_state.steps_per_sec * 0.85 + rate * 0.15
+                };
+            }
             if self.project.domain.auto_stop_converged && self.summary.converged {
                 self.ui_state.running = false;
                 self.ui_state.status_banner = if self.ui_state.lang.is_ko() {
@@ -1312,6 +1427,16 @@ impl KFlowApp {
             self.ui_state.touch_theme_applied = want_touch;
             self.palette = apply_theme_mode(&self.egui_ctx, self.ui_state.dark, want_touch);
         }
+        // Level of detail: phones / tablets get a smaller tracer budget and streamline cap
+        let budget = if cfg!(target_os = "android") || want_touch { 900 } else { 2400 };
+        if self.view.particle_budget != budget {
+            self.view.particle_budget = budget;
+            self.geom_dirty = true;
+        }
+        if want_touch && self.view.streamline_count > 128 {
+            self.view.streamline_count = 128;
+            self.geom_dirty = true;
+        }
 
         let raw_input = gfx.egui_state.take_egui_input(&gfx.window);
         let mut actions = Vec::new();
@@ -1348,7 +1473,8 @@ impl KFlowApp {
         gfx.vp_target
             .ensure_size(&gfx.device, &mut gfx.egui_renderer, bucket.0, bucket.1);
 
-        let anim_time = self.anim_clock * 0.42;
+        // Streamline pulse phase (shader) and tracer clock both follow the playback-scaled clock
+        let pulse_phase = self.anim_clock * 0.42;
         let static_due = self.geom_dirty
             || self.cached_geom.is_none()
             || (self.fields_dirty
@@ -1356,13 +1482,22 @@ impl KFlowApp {
                     || self.last_static_build.elapsed() >= rebuild_interval));
         if static_due {
             let t0 = Instant::now();
-            let geom = build_scene_geometry(
+            let replay_fields = match self.replay_pos {
+                Some(p) => self.recorder.fields_at(p),
+                None => None,
+            };
+            let fields = replay_fields.unwrap_or_else(|| self.engine.fields());
+            let mut geom = build_scene_geometry(
                 &self.project,
                 self.engine.grid(),
-                self.engine.fields(),
+                fields,
                 &self.view,
-                anim_time,
+                self.anim_clock,
             );
+            if let Some(prev) = &self.cached_geom {
+                geom.inherit_animation_state(prev);
+                geom.update_particles(self.anim_clock);
+            }
             self.last_static_build_cost = t0.elapsed();
             self.last_static_build = Instant::now();
             self.ui_state.field_min = geom.field_min;
@@ -1376,11 +1511,23 @@ impl KFlowApp {
         } else if self.ui_state.animate_flow {
             // Cheap path: only re-sample the animated comet tracers along cached streamlines
             if let Some(geom) = self.cached_geom.as_mut() {
-                if geom.has_animated_particles() {
-                    geom.update_particles(anim_time);
-                }
+                geom.update_particles(self.anim_clock);
             }
         }
+        if let Some(geom) = &self.cached_geom {
+            self.ui_state.realtime_factor = geom.phys_seconds_per_visual * speed;
+            self.ui_state.particle_count = geom.particle_count;
+        }
+        self.ui_state.replay_len = self.recorder.len();
+        self.ui_state.replay_pos = self.replay_pos;
+        self.ui_state.replay_step = self
+            .replay_pos
+            .map(|p| self.recorder.step_at_pos(p))
+            .unwrap_or(self.summary.steps);
+        self.ui_state.replay_range = (
+            self.recorder.step_at(0).unwrap_or(0),
+            self.recorder.last_step().unwrap_or(0),
+        );
 
         if let Some(geom) = &self.cached_geom {
             gfx.vp_renderer.draw_region(
@@ -1394,7 +1541,7 @@ impl KFlowApp {
                 DrawOptions {
                     dark_bg: self.view.dark_background,
                     show_contours: self.view.show_contours,
-                    anim_phase: anim_time,
+                    anim_phase: pulse_phase,
                     depth_fog: self.ui_state.depth_fog,
                 },
             );
@@ -1465,9 +1612,18 @@ impl KFlowApp {
             .map(|v| v.repaint_delay)
             .unwrap_or(Duration::MAX);
 
+        let pointer_down = self.egui_ctx.input(|i| i.pointer.any_down());
         if !actions.is_empty() {
-            let pointer_down = self.egui_ctx.input(|i| i.pointer.any_down());
             self.process_actions(actions, pointer_down);
+        }
+
+        // Persist playback / visualization preferences once a drag has finished
+        if !pointer_down {
+            let prefs = ViewPrefs::capture(&self.ui_state, &self.view);
+            if prefs != self.saved_prefs {
+                prefs.save();
+                self.saved_prefs = prefs;
+            }
         }
 
         // Event-driven redraw: idle viewports no longer spin the GPU/CPU at full vsync.

@@ -132,6 +132,12 @@ pub enum UiAction {
     OpenUpdateReleasePage(Option<String>),
     RelaunchUpdatedApp(PathBuf),
     ToggleMobileLayout,
+    /// Step one recorded frame back (`-1`) or forward (`+1`); forward from live advances the solver.
+    FrameStep(i32),
+    /// Jump the replay cursor to a fractional recorded-frame index (pauses the solver).
+    ReplaySeek(f32),
+    /// Leave replay and return to the live solver state.
+    ReplayLive,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -236,6 +242,22 @@ pub struct UiState {
     pub show_shortcuts: bool,
     /// Collapse the floating viewport visualization HUD to a single compact row
     pub hud_collapsed: bool,
+    /// Playback speed (× of the standard viewing speed) for tracers, slice streaks and replay
+    pub playback_speed: f32,
+    /// Also scale the live solver stepping rate by the playback speed
+    pub sync_solver_speed: bool,
+    /// Physical seconds shown per real second at the current speed (slow-motion readout)
+    pub realtime_factor: f32,
+    /// Number of animated tracer particles currently drawn
+    pub particle_count: usize,
+    /// Recorded frames available for slow-motion replay
+    pub replay_len: usize,
+    /// Current replay cursor (fractional frame index); `None` = live
+    pub replay_pos: Option<f32>,
+    /// Solver step shown by the replay cursor
+    pub replay_step: u64,
+    /// First / last recorded solver step
+    pub replay_range: (u64, u64),
 }
 
 impl Default for UiState {
@@ -290,6 +312,14 @@ impl Default for UiState {
             geom_build_ms: 0.0,
             show_shortcuts: false,
             hud_collapsed: false,
+            playback_speed: crate::playback::DEFAULT_SPEED,
+            sync_solver_speed: true,
+            realtime_factor: 0.0,
+            particle_count: 0,
+            replay_len: 0,
+            replay_pos: None,
+            replay_step: 0,
+            replay_range: (0, 0),
         }
     }
 }
@@ -432,6 +462,22 @@ fn handle_shortcuts(ui: &egui::Ui, state: &mut UiState, actions: &mut Vec<UiActi
         if i.consume_key(Modifiers::NONE, Key::H) {
             state.hud_collapsed = !state.hud_collapsed;
         }
+        // Playback: [ / ] slower / faster, , / . frame back / forward, End = back to live
+        if i.consume_key(Modifiers::NONE, Key::OpenBracket) {
+            state.playback_speed = crate::playback::step_speed(state.playback_speed, false);
+        }
+        if i.consume_key(Modifiers::NONE, Key::CloseBracket) {
+            state.playback_speed = crate::playback::step_speed(state.playback_speed, true);
+        }
+        if i.consume_key(Modifiers::NONE, Key::Comma) {
+            actions.push(UiAction::FrameStep(-1));
+        }
+        if i.consume_key(Modifiers::NONE, Key::Period) {
+            actions.push(UiAction::FrameStep(1));
+        }
+        if i.consume_key(Modifiers::NONE, Key::End) && state.replay_pos.is_some() {
+            actions.push(UiAction::ReplayLive);
+        }
         for (k, v) in [
             (Key::Num0, "iso"),
             (Key::Num1, "front"),
@@ -449,7 +495,10 @@ fn handle_shortcuts(ui: &egui::Ui, state: &mut UiState, actions: &mut Vec<UiActi
 fn draw_shortcuts_window(ctx: &egui::Context, pal: Palette, state: &mut UiState, ko: bool) {
     let mut open = state.show_shortcuts;
     let rows: &[(&str, &str, &str)] = &[
-        ("Space", "해석 실행 / 일시정지", "Run / pause solver"),
+        ("Space", "해석 실행 / 일시정지 (재생 중이면 기록 재생)", "Run / pause (plays the recording while replaying)"),
+        ("[ · ]", "재생 속도 느리게 · 빠르게", "Slower · faster playback"),
+        (", · .", "한 프레임 뒤로 · 앞으로", "Frame back · forward"),
+        ("End", "기록 재생 종료 → 실시간", "Leave replay → live"),
         ("N", "+50 스텝 진행", "Advance +50 steps"),
         ("F · Home", "카메라 자동 맞춤", "Fit camera to domain"),
         ("0 · 1 · 3 · 7", "ISO · 정면 · 측면 · 상면 시점", "ISO / front / right / top view"),
@@ -893,6 +942,18 @@ fn draw_desktop_shell(
     egui::CentralPanel::default()
         .frame(Frame::NONE)
         .show(ui, |ui| {
+            // Docked playback / slow-motion timeline bar under the viewport
+            egui::Panel::bottom("kflow_playback_bar")
+                .frame(
+                    Frame::NONE
+                        .fill(pal.bg_panel)
+                        .inner_margin(Margin::symmetric(10, 5))
+                        .stroke(Stroke::new(1.0, pal.border)),
+                )
+                .show(ui, |ui| {
+                    draw_playback_bar(ui, pal, state, summary, actions, ko);
+                });
+
             let avail = ui.available_size();
             let (rect, resp) = ui.allocate_exact_size(avail, Sense::click_and_drag());
             viewport_rect = rect;
@@ -1253,7 +1314,7 @@ fn draw_mobile_shell(
                 draw_mobile_action_rail(ui, pal, rect, state, actions, ko);
 
                 if state.mobile_viz_open {
-                    draw_mobile_viz_sheet(ui, pal, rect, view, &mut state.animate_flow, actions, ko);
+                    draw_mobile_viz_sheet(ui, pal, rect, view, state, actions, ko);
                 } else {
                     draw_mobile_telemetry_pill(ui, pal, rect, state, summary, ko);
                 }
@@ -1379,6 +1440,218 @@ fn draw_update_badge_pill(ui: &mut egui::Ui, pal: Palette, state: &mut UiState, 
         }
         _ => {}
     }
+}
+
+/// Playback transport, slow-motion speed control and replay timeline.
+fn draw_playback_bar(
+    ui: &mut egui::Ui,
+    pal: Palette,
+    state: &mut UiState,
+    summary: &SimulationSummary,
+    actions: &mut Vec<UiAction>,
+    ko: bool,
+) {
+    use crate::playback::{fmt_realtime, fmt_speed, SPEED_MAX, SPEED_MIN, SPEED_PRESETS};
+    let w = ui.available_width();
+    // Preset chips need ~250 px; the physical slow-motion readout moves into a tooltip first
+    let compact = w < 860.0;
+    let show_realtime = w >= 1120.0;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        let replaying = state.replay_pos.is_some();
+        let can_back = state.replay_len >= 2 && state.replay_pos.is_none_or(|p| p > 0.01);
+        if ui
+            .add_enabled(can_back, egui::Button::new("⏮").min_size(Vec2::new(28.0, 24.0)))
+            .on_hover_text(tip(ko, "한 프레임 뒤로 (기록 재생)", "Step one recorded frame back", ","))
+            .clicked()
+        {
+            actions.push(UiAction::FrameStep(-1));
+        }
+        let (play_txt, play_fill) = if state.running {
+            ("⏸", pal.caution)
+        } else {
+            ("▶", pal.accent)
+        };
+        if ui
+            .add(
+                egui::Button::new(RichText::new(play_txt).strong().color(pal.on_accent))
+                    .fill(play_fill)
+                    .min_size(Vec2::new(34.0, 24.0)),
+            )
+            .on_hover_text(tip(
+                ko,
+                if replaying { "기록 재생 / 일시정지" } else { "해석 실행 / 일시정지" },
+                if replaying { "Play / pause recording" } else { "Run / pause solver" },
+                "Space",
+            ))
+            .clicked()
+        {
+            state.running = !state.running;
+        }
+        if ui
+            .add(egui::Button::new("⏭").min_size(Vec2::new(28.0, 24.0)))
+            .on_hover_text(tip(
+                ko,
+                "한 프레임 앞으로 (실시간이면 솔버를 한 프레임만큼 진행)",
+                "Step one frame forward (advances the solver when live)",
+                ".",
+            ))
+            .clicked()
+        {
+            actions.push(UiAction::FrameStep(1));
+        }
+        let anim_lbl = if state.animate_flow { "🌊" } else { "⏹" };
+        if ui
+            .add(
+                egui::Button::new(anim_lbl)
+                    .selected(state.animate_flow)
+                    .min_size(Vec2::new(28.0, 24.0)),
+            )
+            .on_hover_text(tip(
+                ko,
+                "입자·유선 애니메이션 켜기/끄기 (해석과 무관)",
+                "Tracer & streamline animation on/off (independent of the solver)",
+                "A",
+            ))
+            .clicked()
+        {
+            state.animate_flow = !state.animate_flow;
+        }
+        toolbar_divider(ui, pal);
+
+        // Speed
+        ui.label(RichText::new(if ko { "속도" } else { "Speed" }).size(11.5).color(pal.text_muted));
+        if !compact {
+            for p in SPEED_PRESETS {
+                let sel = (state.playback_speed - p).abs() < 1e-3;
+                if ui
+                    .add(egui::Button::new(RichText::new(fmt_speed(p)).size(11.0)).selected(sel))
+                    .clicked()
+                {
+                    state.playback_speed = p;
+                }
+            }
+        }
+        let prev_sw = ui.spacing().slider_width;
+        ui.spacing_mut().slider_width = if compact { 70.0 } else { 86.0 };
+        ui.add(
+            egui::Slider::new(&mut state.playback_speed, SPEED_MIN..=SPEED_MAX)
+                .logarithmic(true)
+                .show_value(false),
+        )
+        .on_hover_text(tip(ko, "재생 속도 (연속 조절)", "Playback speed (continuous)", "[ / ]"));
+        ui.spacing_mut().slider_width = prev_sw;
+        let realtime_tip = if ko {
+            format!(
+                "{} — 입자·흐름결은 실제 물리 속도에 비례해 움직입니다",
+                fmt_realtime(state.realtime_factor, ko)
+            )
+        } else {
+            format!(
+                "{} — tracers & slice streaks move proportionally to the physical velocity",
+                fmt_realtime(state.realtime_factor, ko)
+            )
+        };
+        ui.label(
+            RichText::new(fmt_speed(state.playback_speed))
+                .monospace()
+                .strong()
+                .size(11.5)
+                .color(pal.accent),
+        )
+        .on_hover_text(&realtime_tip);
+        if show_realtime {
+            ui.label(
+                RichText::new(fmt_realtime(state.realtime_factor, ko))
+                    .size(11.0)
+                    .color(pal.text_faint),
+            )
+            .on_hover_text(if ko {
+                "입자·흐름결은 실제 물리 속도에 비례해 움직이며, 이 값만큼 느리게 보여집니다"
+            } else {
+                "Tracers & slice streaks move proportionally to the physical velocity, slowed by this factor"
+            });
+        }
+        ui.checkbox(
+            &mut state.sync_solver_speed,
+            RichText::new(if ko { "솔버 연동" } else { "Sync solver" }).size(11.5),
+        )
+        .on_hover_text(if ko {
+            "켜면 해석(유동 발달·자유수면) 진행 속도도 재생 속도에 맞춰 느려집니다"
+        } else {
+            "Also slow down the live solver (flow development, free surface) with the playback speed"
+        });
+        toolbar_divider(ui, pal);
+
+        // Timeline / replay scrubber
+        let len = state.replay_len;
+        let live_btn = egui::Button::new(
+            RichText::new(if replaying { "LIVE" } else { "● LIVE" })
+                .size(11.0)
+                .strong()
+                .color(if replaying { pal.text_muted } else { pal.on_accent }),
+        )
+        .fill(if replaying { pal.bg_elevated } else { pal.critical });
+        let label_w = 128.0;
+        let live_w = 52.0;
+        let scrub_w = (ui.available_width() - label_w - live_w - 16.0).max(60.0);
+        if len >= 2 {
+            let max = (len - 1) as f32;
+            let mut pos = state.replay_pos.unwrap_or(max);
+            let prev_sw = ui.spacing().slider_width;
+            ui.spacing_mut().slider_width = scrub_w;
+            let r = ui
+                .add(egui::Slider::new(&mut pos, 0.0..=max).show_value(false))
+                .on_hover_text(if ko {
+                    "기록된 프레임 타임라인 — 드래그하면 일시정지 후 해당 시점을 보여줍니다"
+                } else {
+                    "Recorded-frame timeline — drag to pause and inspect any moment"
+                });
+            ui.spacing_mut().slider_width = prev_sw;
+            if r.changed() {
+                actions.push(UiAction::ReplaySeek(pos));
+            }
+        } else {
+            ui.add_sized(
+                [scrub_w, 18.0],
+                egui::Label::new(
+                    RichText::new(if ko { "타임라인 기록 중…" } else { "Recording timeline…" })
+                        .size(11.0)
+                        .color(pal.text_faint),
+                ),
+            );
+        }
+        if ui
+            .add(live_btn)
+            .on_hover_text(tip(ko, "실시간 해석 화면으로 복귀", "Back to the live solver", "End"))
+            .clicked()
+            && replaying
+        {
+            actions.push(UiAction::ReplayLive);
+        }
+        let step_txt = if replaying {
+            format!("{} / {}", state.replay_step, summary.steps)
+        } else {
+            format!("Step {}", summary.steps)
+        };
+        ui.label(
+            RichText::new(step_txt)
+                .monospace()
+                .size(11.0)
+                .color(if replaying { pal.caution } else { pal.text_muted }),
+        )
+        .on_hover_text(if ko {
+            format!(
+                "기록 범위: Step {} – {} ({}프레임)",
+                state.replay_range.0, state.replay_range.1, len
+            )
+        } else {
+            format!(
+                "Recorded range: step {} – {} ({len} frames)",
+                state.replay_range.0, state.replay_range.1
+            )
+        });
+    });
 }
 
 /// Small painted disclosure triangle (font-independent, so it never renders as a tofu box).
@@ -1724,7 +1997,7 @@ fn draw_mobile_viz_sheet(
     pal: Palette,
     vp_rect: Rect,
     view: &mut ViewportSettings,
-    animate_flow: &mut bool,
+    state: &mut UiState,
     actions: &mut Vec<UiAction>,
     ko: bool,
 ) {
@@ -1834,14 +2107,64 @@ fn draw_mobile_viz_sheet(
                         viz_dirty |= ui
                             .checkbox(&mut view.show_peak, if ko { "최댓값" } else { "Peak" })
                             .changed();
-                        ui.checkbox(animate_flow, if ko { "애니메이션" } else { "Animate" });
+                        ui.checkbox(&mut state.animate_flow, if ko { "애니메이션" } else { "Animate" });
                     });
+
+                    // Playback speed (slow motion) + frame stepping
+                    ui.add_space(2.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(if ko { "속도" } else { "Speed" }).size(12.0).color(pal.text_muted));
+                        for p in [0.1f32, 0.25, 0.5, 1.0] {
+                            let sel = (state.playback_speed - p).abs() < 1e-3;
+                            if ui
+                                .add(
+                                    egui::Button::new(crate::playback::fmt_speed(p))
+                                        .selected(sel)
+                                        .min_size(Vec2::new(40.0, 30.0)),
+                                )
+                                .clicked()
+                            {
+                                state.playback_speed = p;
+                            }
+                        }
+                        if ui.add(egui::Button::new("⏮").min_size(Vec2::new(36.0, 30.0))).clicked() {
+                            actions.push(UiAction::FrameStep(-1));
+                        }
+                        if ui.add(egui::Button::new("⏭").min_size(Vec2::new(36.0, 30.0))).clicked() {
+                            actions.push(UiAction::FrameStep(1));
+                        }
+                        if state.replay_pos.is_some() && ui.add(egui::Button::new("LIVE").min_size(Vec2::new(44.0, 30.0))).clicked() {
+                            actions.push(UiAction::ReplayLive);
+                        }
+                    });
+                    ui.add(
+                        egui::Slider::new(&mut state.playback_speed, crate::playback::SPEED_MIN..=crate::playback::SPEED_MAX)
+                            .logarithmic(true)
+                            .custom_formatter(|v, _| crate::playback::fmt_speed(v as f32))
+                            .text(if ko { "재생 속도" } else { "Playback" }),
+                    );
 
                     if view.show_streamlines || view.show_particles {
                         viz_dirty |= ui
                             .add(
-                                egui::Slider::new(&mut view.streamline_count, 16..=96)
+                                egui::Slider::new(&mut view.streamline_count, 16..=128)
                                     .text(if ko { "유선 밀도" } else { "Flow Density" }),
+                            )
+                            .changed();
+                    }
+                    if view.show_particles {
+                        viz_dirty |= ui
+                            .add(
+                                egui::Slider::new(&mut view.particle_density, 1.0..=24.0)
+                                    .max_decimals(0)
+                                    .text(if ko { "입자 밀도" } else { "Tracers" }),
+                            )
+                            .changed();
+                        viz_dirty |= ui
+                            .add(
+                                egui::Slider::new(&mut view.trail_length, 0.02..=0.6)
+                                    .show_value(false)
+                                    .text(if ko { "꼬리 길이" } else { "Trail" }),
                             )
                             .changed();
                     }
@@ -4086,27 +4409,6 @@ fn draw_viewport_hud(
                             state.probe_mode = !state.probe_mode;
                         }
 
-                        if view.show_streamlines || view.show_particles {
-                            ui.separator();
-                            let prev_sw = ui.spacing().slider_width;
-                            ui.spacing_mut().slider_width = 64.0;
-                            if ui
-                                .add(
-                                    egui::Slider::new(&mut view.streamline_count, 16..=96)
-                                        .text(if ko { "유선" } else { "Flow" }),
-                                )
-                                .on_hover_text(if ko {
-                                    "3D 유선 및 와류 스트리머 밀도 조절 (16~96)"
-                                } else {
-                                    "Adjust 3D streamline & wake ribbon density (16..96)"
-                                })
-                                .changed()
-                            {
-                                viz_dirty = true;
-                            }
-                            ui.spacing_mut().slider_width = prev_sw;
-                        }
-
                         ui.separator();
                         if ui
                             .selectable_label(
@@ -4167,6 +4469,98 @@ fn draw_viewport_hud(
                             }
                         }
                     });
+
+                    // Flow detail row: streamline density, tracer density / trail, slice streaks
+                    if view.show_streamlines || view.show_particles || view.show_slice {
+                        ui.horizontal_wrapped(|ui| {
+                            let prev_sw = ui.spacing().slider_width;
+                            ui.spacing_mut().slider_width = 64.0;
+                            if (view.show_streamlines || view.show_particles)
+                                && ui
+                                    .add(
+                                        egui::Slider::new(&mut view.streamline_count, 16..=256)
+                                            .text(if ko { "유선" } else { "Lines" }),
+                                    )
+                                    .on_hover_text(if ko {
+                                        "3D 유선 개수 (많을수록 세밀, 16~256)"
+                                    } else {
+                                        "Number of 3D streamlines (more = finer detail, 16..256)"
+                                    })
+                                    .changed()
+                            {
+                                viz_dirty = true;
+                            }
+                            if view.show_particles {
+                                if ui
+                                    .add(
+                                        egui::Slider::new(&mut view.particle_density, 1.0..=40.0)
+                                            .max_decimals(0)
+                                            .text(if ko { "입자" } else { "Tracers" }),
+                                    )
+                                    .on_hover_text(if ko {
+                                        format!(
+                                            "유선마다 방출되는 입자 밀도 (현재 {}개 표시)",
+                                            state.particle_count
+                                        )
+                                    } else {
+                                        format!(
+                                            "Tracer release density per streamline ({} drawn)",
+                                            state.particle_count
+                                        )
+                                    })
+                                    .changed()
+                                {
+                                    viz_dirty = true;
+                                }
+                                if ui
+                                    .add(
+                                        egui::Slider::new(&mut view.trail_length, 0.02..=0.6)
+                                            .show_value(false)
+                                            .text(if ko { "꼬리" } else { "Trail" }),
+                                    )
+                                    .on_hover_text(if ko {
+                                        "입자 꼬리 길이 (지난 이동 경로를 서서히 흐리게 표시)"
+                                    } else {
+                                        "Tracer tail length (fading history of recent motion)"
+                                    })
+                                    .changed()
+                                {
+                                    viz_dirty = true;
+                                }
+                            }
+                            ui.spacing_mut().slider_width = prev_sw;
+                            if view.show_slice
+                                && ui
+                                    .checkbox(
+                                        &mut view.slice_flow_texture,
+                                        if ko { "흐름결" } else { "Streaks" },
+                                    )
+                                    .on_hover_text(if ko {
+                                        "단면 위에 국소 유속 방향·속도로 흐르는 결(LIC 스타일) 표시"
+                                    } else {
+                                        "Animated LIC-style streaks on the slice following the local flow"
+                                    })
+                                    .changed()
+                            {
+                                viz_dirty = true;
+                            }
+                            if (view.show_streamlines || view.show_particles)
+                                && ui
+                                    .checkbox(
+                                        &mut view.trace_color_by_field,
+                                        if ko { "유선 = 필드색" } else { "Lines = field" },
+                                    )
+                                    .on_hover_text(if ko {
+                                        "유선·입자를 현재 필드(컬러바)로 색칠 — 와도·Q-기준 선택 시 와류 강조. 끄면 항상 |u| 색"
+                                    } else {
+                                        "Colour streamlines & tracers by the active field (colour bar) — pick vorticity / Q to highlight vortices. Off = always |u|"
+                                    })
+                                    .changed()
+                            {
+                                viz_dirty = true;
+                            }
+                        });
+                    }
 
                     if viz_dirty {
                         actions.push(UiAction::MarkGeomDirty);
@@ -4844,7 +5238,18 @@ fn draw_status_bar(
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
-                let (dot_col, run_lbl) = if state.running {
+                let (dot_col, run_lbl) = if state.replay_pos.is_some() {
+                    (
+                        pal.caution,
+                        if state.running {
+                            if ko { "기록 재생" } else { "Replaying" }
+                        } else if ko {
+                            "기록 보기"
+                        } else {
+                            "Replay paused"
+                        },
+                    )
+                } else if state.running {
                     (pal.safe, if ko { "실행 중" } else { "Running" })
                 } else if summary.converged {
                     (pal.accent, if ko { "수렴 완료" } else { "Converged" })
@@ -4854,8 +5259,24 @@ fn draw_status_bar(
                 ui.label(RichText::new("●").size(11.0).color(dot_col));
                 ui.label(RichText::new(run_lbl).size(11.5).strong().color(pal.text));
                 let mono = |t: String| RichText::new(t).monospace().size(11.0).color(pal.text_muted);
-                ui.label(mono(format!("Step {}", summary.steps)))
-                    .on_hover_text(if ko { "누적 LBM 스텝" } else { "Accumulated LBM steps" });
+                if state.replay_pos.is_some() {
+                    ui.label(
+                        RichText::new(format!("⏪ Step {} / {}", state.replay_step, summary.steps))
+                            .monospace()
+                            .size(11.0)
+                            .color(pal.caution),
+                    )
+                    .on_hover_text(if ko {
+                        "기록된 프레임을 보고 있습니다 (End: 실시간으로 복귀)"
+                    } else {
+                        "Viewing a recorded frame (End: back to live)"
+                    });
+                } else {
+                    ui.label(mono(format!("Step {}", summary.steps)))
+                        .on_hover_text(if ko { "누적 LBM 스텝" } else { "Accumulated LBM steps" });
+                }
+                ui.label(mono(format!("▷ {}", crate::playback::fmt_speed(state.playback_speed))))
+                    .on_hover_text(if ko { "재생 속도 ( [ / ] )" } else { "Playback speed ( [ / ] )" });
                 ui.label(mono(format!("t = {:.2} s", summary.sim_time_s)))
                     .on_hover_text(if ko { "물리 시뮬레이션 시간" } else { "Physical simulated time" });
                 ui.label(mono(format!(
@@ -4897,7 +5318,10 @@ fn draw_status_bar(
                     }
                     if state.frame_ms > 0.0 {
                         let fps = 1000.0 / state.frame_ms.max(0.1);
-                        let perf = if state.running && state.steps_per_sec > 0.0 {
+                        let perf = if state.running
+                            && state.replay_pos.is_none()
+                            && state.steps_per_sec > 0.0
+                        {
                             format!("{fps:.0} fps · {:.0} steps/s", state.steps_per_sec)
                         } else {
                             format!("{fps:.0} fps")
