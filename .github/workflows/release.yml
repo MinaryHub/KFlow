@@ -101,7 +101,7 @@ jobs:
           java-version: "17"
       - name: Build & Sign Android APK
         env:
-          KFLOW_VERSION_CODE: "7"
+          KFLOW_VERSION_CODE: "8"
         run: |
           chmod +x scripts/build-android.sh
           ./scripts/build-android.sh
@@ -130,6 +130,12 @@ jobs:
           echo "### KFlow ${TAG} — Pure 3D Fluid Dynamics (CFD) Simulator" > RELEASE_NOTES.md
           cat >> RELEASE_NOTES.md <<'EOF'
 
+          - **New in v0.8.0 — Studio UI, Performance & Stability**:
+            - **Refreshed studio theme**: semantic color tokens (dark & light), elevated cards with collapsible sections, smooth gradient colorbar with tick labels & hover readout, overlap-free 3D probe/peak labels
+            - **Viewport polish**: depth fog toward the backdrop, soft ground contact shadow, adaptive 1/2/5 floor grid with radial fade, dithered banding-free background, correct aspect ratio at every window size (no more stretched/offset picking)
+            - **Faster & lighter**: event-driven redraw (near-zero CPU/GPU when idle), animated comet particles re-sampled without rebuilding the static scene, persistent GPU particle buffers, throttled static rebuilds while solving, no per-frame project clones for undo, slider drags debounced into a single solver rebuild & undo step
+            - **Convenience**: keyboard shortcuts (`F1` help, `Space` run/pause, `N` +50 steps, `F` fit, `0/1/3/7` views, `Ctrl+1…6` steps, `Ctrl+O/S/B`, `Ctrl+Z/Y`), shortcut hints in tooltips, sidebar toggle, pinned Prev/Next step footer, responsive compact ribbon, live status bar (run state · fps · steps/s · worker progress), animation & depth-fog toggles
+            - **Fixes**: undo no longer fires while typing in text fields, scale lock & grid study reset on preset/field change, NaN-safe ranges & sweep values, unit-expression parser hardened against deep nesting / non-finite results, degenerate-domain guards, update progress capped at 100%, no rendering while minimized
           - **Pure 3D Fluid Dynamics (CFD) Focus**:
             - Dedicated, streamlined 3D fluid-only solver and UI (all thermal/CHT/radiation/temperature code removed — >60% leaner voxel RAM & 9-binding GPU compute kernel)
             - **6 Fluid Presets**: External Wind Tunnel (`wind_tunnel`), Rotating Axial Fan Duct (`axial_fan_duct`), 3D Dam-Break VOF Tank (`dam_break_tank`), Indoor Ventilation & CO₂ IAQ (`room_ventilation`), Water Pipe Manifold (`pipe_manifold`), Urban Wind Environment (`urban_wind`)
