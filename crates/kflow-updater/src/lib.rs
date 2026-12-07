@@ -25,7 +25,7 @@ pub use install::{
 pub use prefs::UpdaterPrefs;
 pub use verify::{lookup_sha256_in_manifest, sha256_bytes, sha256_file, verify_file_sha256};
 
-pub const DEFAULT_GITHUB_REPO: &str = "knoxxr/KFlow";
+pub const DEFAULT_GITHUB_REPO: &str = "MinaryHub/KFlow";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Semantic version (`major.minor.patch` + optional prerelease tag).

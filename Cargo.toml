@@ -18,7 +18,7 @@ version = "0.7.0"
 edition = "2021"
 rust-version = "1.94"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/knoxxr/KFlow"
+repository = "https://github.com/MinaryHub/KFlow"
 publish = false
 
 [workspace.dependencies]
