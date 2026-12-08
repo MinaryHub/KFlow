@@ -65,11 +65,18 @@ fn load_fallback_pem_dirs(roots: &mut RootCertStore) {
     if !roots.is_empty() {
         return;
     }
-    // Android system CA store (`/system/etc/security/cacerts`)
-    if let Ok(entries) = std::fs::read_dir("/system/etc/security/cacerts") {
-        for entry in entries.flatten() {
-            if let Ok(bytes) = std::fs::read(entry.path()) {
-                add_pem_bytes(roots, &bytes);
+    // Android system CA stores:
+    // - Android 14+ (API 34+): APEX Conscrypt module (`/apex/com.android.conscrypt/cacerts`)
+    // - Android <= 13: legacy system partition (`/system/etc/security/cacerts`)
+    for dir in [
+        "/apex/com.android.conscrypt/cacerts",
+        "/system/etc/security/cacerts",
+    ] {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                if let Ok(bytes) = std::fs::read(entry.path()) {
+                    add_pem_bytes(roots, &bytes);
+                }
             }
         }
     }

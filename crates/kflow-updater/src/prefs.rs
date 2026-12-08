@@ -8,10 +8,18 @@ fn default_true() -> bool {
     true
 }
 
+fn default_check_interval_hours() -> u32 {
+    4
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct UpdaterPrefs {
     #[serde(default = "default_true")]
     pub auto_check_on_startup: bool,
+    #[serde(default = "default_true")]
+    pub auto_install_updates: bool,
+    #[serde(default = "default_check_interval_hours")]
+    pub check_interval_hours: u32,
     #[serde(default)]
     pub skipped_version: Option<String>,
     #[serde(default)]
@@ -22,9 +30,18 @@ impl Default for UpdaterPrefs {
     fn default() -> Self {
         Self {
             auto_check_on_startup: true,
+            auto_install_updates: true,
+            check_interval_hours: default_check_interval_hours(),
             skipped_version: None,
             last_checked_unix: 0,
         }
+    }
+}
+
+impl UpdaterPrefs {
+    /// Clamped periodic background check interval in seconds (1h..=168h).
+    pub fn check_interval_secs(&self) -> u64 {
+        u64::from(self.check_interval_hours.clamp(1, 168)) * 3600
     }
 }
 

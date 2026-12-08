@@ -311,3 +311,29 @@ fn test_android_apk_install_trigger_is_atomic_and_validated() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn test_updater_prefs_backwards_compatible_auto_install_defaults() {
+    let legacy_json = r#"{"auto_check_on_startup":true,"skipped_version":null,"last_checked_unix":1700000000}"#;
+    let prefs: kflow_updater::UpdaterPrefs = serde_json::from_str(legacy_json).unwrap();
+    assert!(prefs.auto_check_on_startup);
+    assert!(prefs.auto_install_updates);
+    assert_eq!(prefs.check_interval_hours, 4);
+    assert_eq!(prefs.check_interval_secs(), 4 * 3600);
+}
+
+#[test]
+fn test_dev_build_path_detection() {
+    use std::path::Path;
+    assert!(kflow_updater::is_dev_build_path(Path::new(
+        "/home/dev/KFlow/target/debug/kflow"
+    )));
+    assert!(kflow_updater::is_dev_build_path(Path::new(
+        "C:/src/KFlow/target/release/kflow.exe"
+    )));
+    assert!(!kflow_updater::is_dev_build_path(Path::new(
+        "/opt/kflow/kflow"
+    )));
+    assert!(!kflow_updater::is_dev_build_path(Path::new(
+        "/Applications/KFlow.app/Contents/MacOS/kflow"
+    )));
+}

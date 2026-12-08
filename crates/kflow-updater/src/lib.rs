@@ -19,8 +19,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 pub use install::{
-    cleanup_previous_update, install_verified_archive, relaunch_binary,
-    trigger_android_apk_install, InstallOutcome,
+    cleanup_previous_update, install_verified_archive, install_verified_archive_with_options,
+    is_dev_build_path, relaunch_binary, trigger_android_apk_install, InstallOutcome,
 };
 pub use prefs::UpdaterPrefs;
 pub use verify::{lookup_sha256_in_manifest, sha256_bytes, sha256_file, verify_file_sha256};
@@ -293,15 +293,57 @@ pub fn check_for_update_from_url(
     }
 }
 
+/// Returns `true` when the running binary is eligible for silent background auto-installation
+/// (i.e. on Android, or on desktop outside a local Cargo `target/debug` / `target/release` directory).
+pub fn is_current_exe_auto_install_eligible() -> bool {
+    if std::env::var_os("KFLOW_FORCE_AUTO_UPDATE").is_some() {
+        return true;
+    }
+    #[cfg(target_os = "android")]
+    {
+        true
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        std::env::current_exe()
+            .map(|p| !install::is_dev_build_path(&p))
+            .unwrap_or(false)
+    }
+}
+
 /// Downloads the platform archive, verifies SHA-256 against `SHA256SUMS.txt`, and installs it in-place.
 pub fn download_and_install_update(
     release: &ReleaseInfo,
     cancel: &AtomicBool,
     on_progress: impl FnMut(u64, Option<u64>),
 ) -> Result<InstallOutcome, String> {
-    let exe = std::env::current_exe()
-        .map_err(|e| format!("현재 실행 파일 경로를 확인할 수 없습니다: {e}"))?;
-    download_and_install_to_exe(release, &exe, cancel, on_progress)
+    download_and_install_update_with_options(release, cancel, true, on_progress)
+}
+
+/// Same as [`download_and_install_update`], with control over `auto_launch_android` so silent
+/// background updates can stage a verified APK without unexpectedly opening Android's installer.
+pub fn download_and_install_update_with_options(
+    release: &ReleaseInfo,
+    cancel: &AtomicBool,
+    auto_launch_android: bool,
+    on_progress: impl FnMut(u64, Option<u64>),
+) -> Result<InstallOutcome, String> {
+    let is_apk = release
+        .asset
+        .as_ref()
+        .is_some_and(|a| a.name.to_ascii_lowercase().ends_with(".apk"));
+    let exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(_) if is_apk => std::path::PathBuf::from("kflow"),
+        Err(e) => return Err(format!("현재 실행 파일 경로를 확인할 수 없습니다: {e}")),
+    };
+    download_and_install_to_exe_with_options(
+        release,
+        &exe,
+        cancel,
+        auto_launch_android,
+        on_progress,
+    )
 }
 
 /// Same as [`download_and_install_update`], targeting an explicit executable path (great for tests!).
@@ -309,6 +351,17 @@ pub fn download_and_install_to_exe(
     release: &ReleaseInfo,
     target_exe: &Path,
     cancel: &AtomicBool,
+    on_progress: impl FnMut(u64, Option<u64>),
+) -> Result<InstallOutcome, String> {
+    download_and_install_to_exe_with_options(release, target_exe, cancel, true, on_progress)
+}
+
+/// Same as [`download_and_install_to_exe`], with explicit `auto_launch_android` control.
+pub fn download_and_install_to_exe_with_options(
+    release: &ReleaseInfo,
+    target_exe: &Path,
+    cancel: &AtomicBool,
+    auto_launch_android: bool,
     on_progress: impl FnMut(u64, Option<u64>),
 ) -> Result<InstallOutcome, String> {
     let asset = release.asset.as_ref().ok_or_else(|| {
@@ -349,7 +402,13 @@ pub fn download_and_install_to_exe(
         };
 
         // 3. Extract & atomically replace binaries (or save verified APK on Android)
-        install::install_verified_archive(&archive_path, &asset.name, target_exe, &verified_sha256)
+        install::install_verified_archive_with_options(
+            &archive_path,
+            &asset.name,
+            target_exe,
+            &verified_sha256,
+            auto_launch_android,
+        )
     })();
 
     let _ = std::fs::remove_dir_all(&tmp_dir);

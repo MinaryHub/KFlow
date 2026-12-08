@@ -131,12 +131,40 @@ pub fn trigger_android_apk_install(apk_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Returns `true` when `exe` appears to be a local Cargo development build (`.../target/debug/...`
+/// or `.../target/release/...`) so silent background auto-install does not overwrite developer builds.
+pub fn is_dev_build_path(exe: &Path) -> bool {
+    let comps: Vec<String> = exe
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(os) => os.to_str().map(|s| s.to_ascii_lowercase()),
+            _ => None,
+        })
+        .collect();
+    comps.windows(2).any(|w| {
+        w[0] == "target" && (w[1] == "debug" || w[1] == "release")
+            || w[0] == "deps" && w[1].starts_with("kflow")
+    })
+}
+
 /// Installs a verified release archive (`tar.gz`, `zip`, or `apk`) targeting `target_exe`.
 pub fn install_verified_archive(
     archive_path: &Path,
     asset_name: &str,
     target_exe: &Path,
     verified_sha256: &str,
+) -> Result<InstallOutcome, String> {
+    install_verified_archive_with_options(archive_path, asset_name, target_exe, verified_sha256, true)
+}
+
+/// Installs a verified release archive with control over whether Android's system PackageInstaller
+/// is immediately triggered (`auto_launch_android = false` stages the verified APK quietly for 1-tap install).
+pub fn install_verified_archive_with_options(
+    archive_path: &Path,
+    asset_name: &str,
+    target_exe: &Path,
+    verified_sha256: &str,
+    auto_launch_android: bool,
 ) -> Result<InstallOutcome, String> {
     let lower = asset_name.to_ascii_lowercase();
 
@@ -152,9 +180,11 @@ pub fn install_verified_archive(
         let dest = dest_dir.join(asset_name);
         fs::copy(archive_path, &dest).map_err(|e| format!("APK 복사 실패: {e}"))?;
         #[cfg(target_os = "android")]
-        {
+        if auto_launch_android {
             let _ = trigger_android_apk_install(&dest);
         }
+        #[cfg(not(target_os = "android"))]
+        let _ = auto_launch_android;
         return Ok(InstallOutcome::ApkDownloaded {
             apk_path: dest,
             sha256: verified_sha256.to_string(),

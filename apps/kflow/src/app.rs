@@ -23,9 +23,9 @@ use kflow_solver::{
     SimulationEngine, SimulationSummary, SweepRow,
 };
 use kflow_updater::{
-    check_for_update, cleanup_previous_update, download_and_install_update, open_release_page,
-    relaunch_binary, trigger_android_apk_install, InstallOutcome, ReleaseInfo, UpdateCheck,
-    UpdaterPrefs,
+    check_for_update, cleanup_previous_update, download_and_install_update_with_options,
+    is_current_exe_auto_install_eligible, open_release_page, relaunch_binary,
+    trigger_android_apk_install, InstallOutcome, ReleaseInfo, UpdateCheck, UpdaterPrefs,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -70,6 +70,7 @@ enum UpdateWorkerMessage {
     },
     InstallDone {
         release: ReleaseInfo,
+        silent: bool,
         result: Result<InstallOutcome, String>,
     },
 }
@@ -196,6 +197,8 @@ pub struct KFlowApp {
     worker_cancel: Arc<AtomicBool>,
     update_rx: Option<mpsc::Receiver<UpdateWorkerMessage>>,
     update_cancel: Arc<AtomicBool>,
+    last_update_check_at: Instant,
+    update_check_interval: Duration,
     pending_exit: bool,
 }
 
@@ -217,6 +220,8 @@ impl KFlowApp {
 
         let mut ui_state = UiState {
             auto_update_check: updater_prefs.auto_check_on_startup,
+            auto_install_updates: updater_prefs.auto_install_updates,
+            update_last_checked_unix: updater_prefs.last_checked_unix,
             skipped_update_tag: updater_prefs.skipped_version.clone(),
             ..UiState::default()
         };
@@ -233,6 +238,7 @@ impl KFlowApp {
         };
 
         let undo_base = project.clone();
+        let update_check_interval = Duration::from_secs(updater_prefs.check_interval_secs());
         let mut app = Self {
             proxy,
             egui_ctx,
@@ -273,6 +279,8 @@ impl KFlowApp {
             worker_cancel: Arc::new(AtomicBool::new(false)),
             update_rx: None,
             update_cancel: Arc::new(AtomicBool::new(false)),
+            last_update_check_at: Instant::now(),
+            update_check_interval,
             pending_exit: false,
         };
 
@@ -1120,7 +1128,7 @@ impl KFlowApp {
                 UiAction::StartUpdateInstall => {
                     if let UpdateUiStatus::Available(release) = self.ui_state.update_status.clone()
                     {
-                        self.start_update_install(release);
+                        self.start_update_install(release, false);
                     }
                 }
                 UiAction::CancelUpdate => {
@@ -1137,6 +1145,7 @@ impl KFlowApp {
                     prefs.skipped_version = Some(tag.clone());
                     prefs.save();
                     self.ui_state.update_modal_open = false;
+                    self.ui_state.update_toast_dismissed = true;
                     self.ui_state.status_banner = if self.ui_state.lang.is_ko() {
                         format!("⏭ {tag} 버전 업데이트 알림을 건너뜁니다.")
                     } else {
@@ -1148,6 +1157,27 @@ impl KFlowApp {
                     let mut prefs = UpdaterPrefs::load();
                     prefs.auto_check_on_startup = enabled;
                     prefs.save();
+                }
+                UiAction::ToggleAutoInstallUpdates(enabled) => {
+                    self.ui_state.auto_install_updates = enabled;
+                    let mut prefs = UpdaterPrefs::load();
+                    prefs.auto_install_updates = enabled;
+                    prefs.save();
+                    if enabled && self.update_rx.is_none() && is_current_exe_auto_install_eligible()
+                    {
+                        if let UpdateUiStatus::Available(release) =
+                            self.ui_state.update_status.clone()
+                        {
+                            let skipped = self.ui_state.skipped_update_tag.as_deref()
+                                == Some(release.tag_name.as_str());
+                            if !skipped && release.asset.is_some() {
+                                self.start_update_install(release, true);
+                            }
+                        }
+                    }
+                }
+                UiAction::DismissUpdateToast => {
+                    self.ui_state.update_toast_dismissed = true;
                 }
                 UiAction::OpenUpdateReleasePage(url) => {
                     if let Err(e) = open_release_page(url.as_deref()) {
@@ -1243,6 +1273,7 @@ impl KFlowApp {
         if self.update_rx.is_some() {
             return;
         }
+        self.last_update_check_at = Instant::now();
         if !silent {
             self.ui_state.update_status = UpdateUiStatus::Checking;
         }
@@ -1256,7 +1287,7 @@ impl KFlowApp {
         });
     }
 
-    fn start_update_install(&mut self, release: ReleaseInfo) {
+    fn start_update_install(&mut self, release: ReleaseInfo, silent: bool) {
         if self.update_rx.is_some() {
             return;
         }
@@ -1268,39 +1299,72 @@ impl KFlowApp {
             downloaded: 0,
             total: total_hint,
         };
+        if silent {
+            self.ui_state.status_banner = if self.ui_state.lang.is_ko() {
+                format!("⬇ 새 버전 {} 백그라운드 자동 업데이트 다운로드 중…", release.tag_name)
+            } else {
+                format!("⬇ Downloading KFlow {} update in background…", release.tag_name)
+            };
+        }
+        let auto_launch_android = !silent;
         let (tx, rx) = mpsc::channel();
         let proxy = self.proxy.clone();
         self.update_rx = Some(rx);
         std::thread::spawn(move || {
             let mut last_sent = 0u64;
-            let result = download_and_install_update(&release, &cancel, |dl, tot| {
-                // Throttle UI channel updates to every ~256 KB
-                if dl == 0 || dl.saturating_sub(last_sent) >= 256 * 1024 || tot == Some(dl) {
-                    last_sent = dl;
-                    let _ = tx.send(UpdateWorkerMessage::DownloadProgress {
-                        downloaded: dl,
-                        total: tot,
-                    });
-                    let _ = proxy.send_event(UserWake::WorkerUpdate);
-                }
+            let result = download_and_install_update_with_options(
+                &release,
+                &cancel,
+                auto_launch_android,
+                |dl, tot| {
+                    // Throttle UI channel updates to every ~256 KB
+                    if dl == 0 || dl.saturating_sub(last_sent) >= 256 * 1024 || tot == Some(dl) {
+                        last_sent = dl;
+                        let _ = tx.send(UpdateWorkerMessage::DownloadProgress {
+                            downloaded: dl,
+                            total: tot,
+                        });
+                        let _ = proxy.send_event(UserWake::WorkerUpdate);
+                    }
+                },
+            );
+            let _ = tx.send(UpdateWorkerMessage::InstallDone {
+                release,
+                silent,
+                result,
             });
-            let _ = tx.send(UpdateWorkerMessage::InstallDone { release, result });
             let _ = proxy.send_event(UserWake::WorkerUpdate);
         });
     }
 
     fn poll_updater(&mut self) {
         let mut finished = false;
+        let mut auto_install_release: Option<ReleaseInfo> = None;
         if let Some(rx) = &self.update_rx {
             while let Ok(msg) = rx.try_recv() {
                 match msg {
                     UpdateWorkerMessage::CheckDone { silent, result } => {
                         finished = true;
+                        self.last_update_check_at = Instant::now();
+                        let last_ts = UpdaterPrefs::load().last_checked_unix;
+                        if last_ts > 0 {
+                            self.ui_state.update_last_checked_unix = last_ts;
+                        }
                         match result {
                             Ok(UpdateCheck::UpdateAvailable { release, .. }) => {
                                 let skipped = self.ui_state.skipped_update_tag.as_deref()
                                     == Some(release.tag_name.as_str());
+                                let should_auto_install = silent
+                                    && !skipped
+                                    && self.ui_state.auto_install_updates
+                                    && release.asset.is_some()
+                                    && is_current_exe_auto_install_eligible();
                                 if !skipped || !silent {
+                                    self.ui_state.update_toast_dismissed = false;
+                                }
+                                if should_auto_install {
+                                    auto_install_release = Some(release.clone());
+                                } else if !skipped || !silent {
                                     self.ui_state.status_banner = if self.ui_state.lang.is_ko() {
                                         format!(
                                             "🎉 새 버전 {} 출시! 상단 업데이트 버튼으로 설치할 수 있습니다.",
@@ -1345,20 +1409,42 @@ impl KFlowApp {
                             }
                         }
                     }
-                    UpdateWorkerMessage::InstallDone { release, result } => {
+                    UpdateWorkerMessage::InstallDone {
+                        release,
+                        silent,
+                        result,
+                    } => {
                         finished = true;
                         match result {
                             Ok(outcome) => {
-                                self.ui_state.status_banner = if self.ui_state.lang.is_ko() {
-                                    format!(
-                                        "✅ KFlow {} 업데이트 설치 완료! 재시작하여 새 버전을 적용하세요.",
-                                        release.tag_name
-                                    )
-                                } else {
-                                    format!(
-                                        "✅ KFlow {} installed! Restart to apply the update.",
-                                        release.tag_name
-                                    )
+                                self.ui_state.update_toast_dismissed = false;
+                                self.ui_state.status_banner = match &outcome {
+                                    InstallOutcome::ApkDownloaded { .. } => {
+                                        if self.ui_state.lang.is_ko() {
+                                            format!(
+                                                "📲 KFlow {} 업데이트 다운로드 완료! '지금 설치'를 눌러 바로 업데이트하세요.",
+                                                release.tag_name
+                                            )
+                                        } else {
+                                            format!(
+                                                "📲 KFlow {} APK ready! Tap 'Install Now' to update.",
+                                                release.tag_name
+                                            )
+                                        }
+                                    }
+                                    _ => {
+                                        if self.ui_state.lang.is_ko() {
+                                            format!(
+                                                "✅ KFlow {} 자동 업데이트 설치 완료! 재시작하여 새 버전을 적용하세요.",
+                                                release.tag_name
+                                            )
+                                        } else {
+                                            format!(
+                                                "✅ KFlow {} installed! Restart to apply the update.",
+                                                release.tag_name
+                                            )
+                                        }
+                                    }
                                 };
                                 self.ui_state.update_status =
                                     UpdateUiStatus::Installed { release, outcome };
@@ -1372,6 +1458,10 @@ impl KFlowApp {
                                     } else {
                                         "⏹ Update download cancelled.".into()
                                     };
+                                } else if silent {
+                                    // Quietly fall back to Available on transient background failure
+                                    self.ui_state.update_status =
+                                        UpdateUiStatus::Available(release);
                                 } else {
                                     self.ui_state.update_status = UpdateUiStatus::Error(e.clone());
                                     self.ui_state.status_banner = format!("업데이트 실패: {e}");
@@ -1384,6 +1474,18 @@ impl KFlowApp {
         }
         if finished {
             self.update_rx = None;
+        }
+        if let Some(release) = auto_install_release {
+            self.start_update_install(release, true);
+        } else if self.ui_state.auto_update_check
+            && self.update_rx.is_none()
+            && matches!(
+                self.ui_state.update_status,
+                UpdateUiStatus::Idle | UpdateUiStatus::UpToDate { .. }
+            )
+            && self.last_update_check_at.elapsed() >= self.update_check_interval
+        {
+            self.start_update_check(true);
         }
     }
 
@@ -2044,16 +2146,42 @@ impl ApplicationHandler<UserWake> for KFlowApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        match self.next_repaint_at {
-            Some(at) if Instant::now() >= at => {
+        let now = Instant::now();
+        // Periodic background auto-update check (zero CPU while idle — wakes once per interval)
+        let update_due_at = if self.ui_state.auto_update_check
+            && self.update_rx.is_none()
+            && matches!(
+                self.ui_state.update_status,
+                UpdateUiStatus::Idle | UpdateUiStatus::UpToDate { .. }
+            ) {
+            let due = self.last_update_check_at + self.update_check_interval;
+            if now >= due {
+                self.start_update_check(true);
+                None
+            } else {
+                Some(due)
+            }
+        } else {
+            None
+        };
+
+        let repaint_wake = match self.next_repaint_at {
+            Some(at) if now >= at => {
                 self.next_repaint_at = None;
                 if let Some(g) = &self.gfx {
                     g.window.request_redraw();
                 }
-                event_loop.set_control_flow(ControlFlow::Wait);
+                None
             }
-            Some(at) => event_loop.set_control_flow(ControlFlow::WaitUntil(at)),
-            None => event_loop.set_control_flow(ControlFlow::Wait),
+            other => other,
+        };
+
+        match (repaint_wake, update_due_at) {
+            (Some(a), Some(b)) => event_loop.set_control_flow(ControlFlow::WaitUntil(a.min(b))),
+            (Some(a), None) | (None, Some(a)) => {
+                event_loop.set_control_flow(ControlFlow::WaitUntil(a))
+            }
+            (None, None) => event_loop.set_control_flow(ControlFlow::Wait),
         }
     }
 

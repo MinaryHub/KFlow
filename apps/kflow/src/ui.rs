@@ -256,6 +256,8 @@ pub enum UiAction {
     CancelUpdate,
     SkipUpdateVersion(String),
     ToggleAutoUpdateCheck(bool),
+    ToggleAutoInstallUpdates(bool),
+    DismissUpdateToast,
     OpenUpdateReleasePage(Option<String>),
     RelaunchUpdatedApp(PathBuf),
     InstallAndroidApk(PathBuf),
@@ -361,6 +363,9 @@ pub struct UiState {
     pub update_status: UpdateUiStatus,
     pub update_modal_open: bool,
     pub auto_update_check: bool,
+    pub auto_install_updates: bool,
+    pub update_toast_dismissed: bool,
+    pub update_last_checked_unix: u64,
     pub skipped_update_tag: Option<String>,
     pub mobile_force: bool,
     pub mobile_tab: MobileTab,
@@ -452,6 +457,9 @@ impl Default for UiState {
             update_status: UpdateUiStatus::Idle,
             update_modal_open: false,
             auto_update_check: true,
+            auto_install_updates: true,
+            update_toast_dismissed: false,
+            update_last_checked_unix: 0,
             skipped_update_tag: None,
             mobile_force: cfg!(target_os = "android"),
             mobile_tab: MobileTab::View,
@@ -804,9 +812,11 @@ pub fn draw_shell(
         draw_shortcuts_window(ui.ctx(), pal, state, ko);
     }
 
-    // Optional Auto-Update Modal
+    // Optional Auto-Update Modal & Non-Blocking Toast Banner
     if state.update_modal_open {
         draw_update_modal(ui.ctx(), pal, state, actions, ko, total_w);
+    } else if !state.update_toast_dismissed {
+        draw_update_toast(ui.ctx(), pal, state, actions, ko, total_w, is_mobile);
     }
 
     // Optional Goal-Based 3-Question CAD Auto-Setup Wizard Modal
@@ -1825,9 +1835,17 @@ fn draw_update_badge_pill(ui: &mut egui::Ui, pal: Palette, state: &mut UiState, 
                 state.update_modal_open = true;
             }
         }
-        UpdateUiStatus::Installed { .. } => {
+        UpdateUiStatus::Installed { outcome, .. } => {
+            let lbl = match outcome {
+                InstallOutcome::ApkDownloaded { .. } => {
+                    if ko { "📲 설치" } else { "📲 Install" }
+                }
+                _ => {
+                    if ko { "🔄 재시작" } else { "🔄 Restart" }
+                }
+            };
             let btn = egui::Button::new(
-                RichText::new(if ko { "🔄 재시작" } else { "🔄 Restart" })
+                RichText::new(lbl)
                     .size(11.5)
                     .strong()
                     .color(Color32::WHITE),
@@ -3307,25 +3325,293 @@ fn draw_update_modal(
 
             ui.add_space(8.0);
             ui.separator();
-            ui.horizontal(|ui| {
-                let mut auto = state.auto_update_check;
-                if ui
-                    .checkbox(
-                        &mut auto,
+            let mut auto_check = state.auto_update_check;
+            if ui
+                .checkbox(
+                    &mut auto_check,
+                    if ko {
+                        "앱 시작 시 및 주기적(4시간마다)으로 업데이트 자동 확인"
+                    } else {
+                        "Automatically check for updates on startup & every 4 hours"
+                    },
+                )
+                .changed()
+            {
+                state.auto_update_check = auto_check;
+                actions.push(UiAction::ToggleAutoUpdateCheck(auto_check));
+            }
+            let mut auto_install = state.auto_install_updates;
+            if ui
+                .add_enabled(
+                    state.auto_update_check,
+                    egui::Checkbox::new(
+                        &mut auto_install,
                         if ko {
-                            "앱 시작 시 자동으로 업데이트 확인"
+                            "새 버전 발견 시 백그라운드에서 자동 다운로드 · 설치"
                         } else {
-                            "Automatically check for updates on startup"
+                            "Automatically download & install updates in background"
                         },
-                    )
-                    .changed()
-                {
-                    state.auto_update_check = auto;
-                    actions.push(UiAction::ToggleAutoUpdateCheck(auto));
-                }
-            });
+                    ),
+                )
+                .changed()
+            {
+                state.auto_install_updates = auto_install;
+                actions.push(UiAction::ToggleAutoInstallUpdates(auto_install));
+            }
+            if state.update_last_checked_unix > 0 {
+                let now_unix = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let elapsed = now_unix.saturating_sub(state.update_last_checked_unix);
+                let ago = if elapsed < 60 {
+                    if ko { "방금 전".to_string() } else { "just now".to_string() }
+                } else if elapsed < 3600 {
+                    let m = elapsed / 60;
+                    if ko { format!("{m}분 전") } else { format!("{m}m ago") }
+                } else {
+                    let h = elapsed / 3600;
+                    if ko { format!("{h}시간 전") } else { format!("{h}h ago") }
+                };
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(if ko {
+                        format!(
+                            "업데이트 채널: {} · 마지막 확인: {ago}",
+                            kflow_updater::DEFAULT_GITHUB_REPO
+                        )
+                    } else {
+                        format!(
+                            "Channel: {} · Last checked: {ago}",
+                            kflow_updater::DEFAULT_GITHUB_REPO
+                        )
+                    })
+                    .size(10.5)
+                    .color(pal.text_faint),
+                );
+            }
         });
     state.update_modal_open = open && !close_clicked;
+}
+
+/// Non-blocking floating toast shown when an automatic update is ready to restart/install
+/// (or when a new release is available while background auto-install is turned off).
+fn draw_update_toast(
+    ctx: &egui::Context,
+    pal: Palette,
+    state: &mut UiState,
+    actions: &mut Vec<UiAction>,
+    ko: bool,
+    total_w: f32,
+    is_mobile: bool,
+) {
+    let status = state.update_status.clone();
+    let should_show = match &status {
+        UpdateUiStatus::Installed { .. } => true,
+        UpdateUiStatus::Available(rel) => {
+            !state.auto_install_updates
+                && state.skipped_update_tag.as_deref() != Some(rel.tag_name.as_str())
+        }
+        _ => false,
+    };
+    if !should_show {
+        return;
+    }
+
+    let (align, offset) = if is_mobile {
+        (egui::Align2::CENTER_TOP, Vec2::new(0.0, 52.0))
+    } else {
+        (egui::Align2::RIGHT_TOP, Vec2::new(-16.0, 56.0))
+    };
+    let max_w = (total_w - 24.0).clamp(240.0, 380.0);
+
+    egui::Area::new(egui::Id::new("kflow_auto_update_toast"))
+        .order(egui::Order::Foreground)
+        .anchor(align, offset)
+        .interactable(true)
+        .show(ctx, |ui| {
+            let accent = match &status {
+                UpdateUiStatus::Installed { .. } => pal.safe,
+                _ => pal.accent,
+            };
+            Frame::NONE
+                .fill(pal.bg_card)
+                .stroke(Stroke::new(1.2, accent))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::symmetric(12, 8))
+                .shadow(egui::Shadow {
+                    offset: [0, 4],
+                    blur: 14,
+                    spread: 0,
+                    color: Color32::from_black_alpha(110),
+                })
+                .show(ui, |ui| {
+                    ui.set_max_width(max_w);
+                    match status {
+                        UpdateUiStatus::Installed { release, outcome } => match outcome {
+                            InstallOutcome::RestartReady { launch_exe, .. } => {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(if ko {
+                                            format!("🔄 KFlow {} 자동 업데이트 완료", release.tag_name)
+                                        } else {
+                                            format!("🔄 KFlow {} ready to apply", release.tag_name)
+                                        })
+                                        .strong()
+                                        .size(12.0)
+                                        .color(pal.safe),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if ui.small_button("✕").clicked() {
+                                            actions.push(UiAction::DismissUpdateToast);
+                                        }
+                                    });
+                                });
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    let btn = egui::Button::new(
+                                        RichText::new(if ko {
+                                            "지금 재시작"
+                                        } else {
+                                            "Restart Now"
+                                        })
+                                        .strong()
+                                        .size(11.5)
+                                        .color(Color32::WHITE),
+                                    )
+                                    .fill(pal.safe);
+                                    if ui.add(btn).clicked() {
+                                        actions.push(UiAction::RelaunchUpdatedApp(launch_exe));
+                                    }
+                                    if ui
+                                        .button(
+                                            RichText::new(if ko { "자세히" } else { "Details" })
+                                                .size(11.5),
+                                        )
+                                        .clicked()
+                                    {
+                                        state.update_modal_open = true;
+                                    }
+                                });
+                            }
+                            InstallOutcome::ApkDownloaded { apk_path, .. } => {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(if ko {
+                                            format!("📲 KFlow {} 업데이트 준비됨", release.tag_name)
+                                        } else {
+                                            format!("📲 KFlow {} update ready", release.tag_name)
+                                        })
+                                        .strong()
+                                        .size(12.0)
+                                        .color(pal.safe),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if ui.small_button("✕").clicked() {
+                                            actions.push(UiAction::DismissUpdateToast);
+                                        }
+                                    });
+                                });
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    let btn = egui::Button::new(
+                                        RichText::new(if ko {
+                                            "📲 지금 설치"
+                                        } else {
+                                            "📲 Install Now"
+                                        })
+                                        .strong()
+                                        .size(11.5)
+                                        .color(Color32::WHITE),
+                                    )
+                                    .fill(pal.safe);
+                                    if ui.add(btn).clicked() {
+                                        actions.push(UiAction::InstallAndroidApk(apk_path));
+                                    }
+                                    if ui
+                                        .button(
+                                            RichText::new(if ko { "자세히" } else { "Details" })
+                                                .size(11.5),
+                                        )
+                                        .clicked()
+                                    {
+                                        state.update_modal_open = true;
+                                    }
+                                });
+                            }
+                            InstallOutcome::ManualInstallNeeded { .. } => {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(if ko {
+                                            format!("📦 KFlow {} 패키지 다운로드 완료", release.tag_name)
+                                        } else {
+                                            format!("📦 KFlow {} package downloaded", release.tag_name)
+                                        })
+                                        .strong()
+                                        .size(12.0)
+                                        .color(pal.caution),
+                                    );
+                                    if ui
+                                        .small_button(if ko { "열기" } else { "Open" })
+                                        .clicked()
+                                    {
+                                        state.update_modal_open = true;
+                                    }
+                                    if ui.small_button("✕").clicked() {
+                                        actions.push(UiAction::DismissUpdateToast);
+                                    }
+                                });
+                            }
+                        },
+                        UpdateUiStatus::Available(release) => {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(if ko {
+                                        format!("🎉 새 버전 {} 출시", release.tag_name)
+                                    } else {
+                                        format!("🎉 KFlow {} available", release.tag_name)
+                                    })
+                                    .strong()
+                                    .size(12.0)
+                                    .color(pal.accent),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui.small_button("✕").clicked() {
+                                        actions.push(UiAction::DismissUpdateToast);
+                                    }
+                                });
+                            });
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                let btn = egui::Button::new(
+                                    RichText::new(if ko {
+                                        "⬇ 지금 업데이트"
+                                    } else {
+                                        "⬇ Update Now"
+                                    })
+                                    .strong()
+                                    .size(11.5)
+                                    .color(Color32::WHITE),
+                                )
+                                .fill(pal.accent);
+                                if ui.add(btn).clicked() {
+                                    actions.push(UiAction::StartUpdateInstall);
+                                }
+                                if ui
+                                    .button(
+                                        RichText::new(if ko { "변경 사항" } else { "Notes" })
+                                            .size(11.5),
+                                    )
+                                    .clicked()
+                                {
+                                    state.update_modal_open = true;
+                                }
+                            });
+                        }
+                        _ => {}
+                    }
+                });
+        });
 }
 
 fn draw_step_model_kreate(

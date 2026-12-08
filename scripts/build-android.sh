@@ -134,7 +134,7 @@ else
   RES_ARGS=()
   if [ -d "$APP_MAIN/res" ]; then
     "$BT/aapt2" compile --dir "$APP_MAIN/res" -o "$STAGE/res.zip"
-    RES_ARGS+=(-R "$STAGE/res.zip")
+    RES_ARGS+=(--auto-add-overlay "$STAGE/res.zip")
   fi
 
   # 3. Compile all Java sources (KFlowActivity + KFlowApkProvider + inner classes) -> classes.dex
@@ -154,12 +154,12 @@ else
   "$BT/aapt2" link \
     --manifest "$STAGE/AndroidManifest.xml" \
     -I "$PLAT/android.jar" \
-    "${RES_ARGS[@]}" \
     --min-sdk-version 26 \
     --target-sdk-version 34 \
     --version-code "${VERSION_CODE}" \
     --version-name "${VER}" \
-    -o "$STAGE/unaligned.apk"
+    -o "$STAGE/unaligned.apk" \
+    "${RES_ARGS[@]}"
 
   # 5. Pack classes.dex (deflated) + native arm64-v8a .so libs (STORED uncompressed for extractNativeLibs=false)
   cp "$JNI_DIR/libkflow_android.so" "$STAGE/lib/arm64-v8a/"

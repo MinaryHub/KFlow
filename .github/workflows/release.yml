@@ -151,8 +151,8 @@ jobs:
             - **Shortcuts & fixes**: `F1` help, `Space` run/pause, `N` +50 steps, `F` fit, `0/1/3/7` views, `Ctrl+1…6` steps, `Ctrl+O/S/B`, `Ctrl+Z/Y`, hardened unit-expression parser, NaN-safe ranges, degenerate-domain guards
           - **Mobile & Seamless Android Updates**:
             - Thumb-reachable 5-tab bottom navigation (`View · Model · Flow · Run · Results`), unified scrollable mobile visualization sheet (including slow-motion & tracer controls), clickable version badges, 2-finger pinch-to-zoom & pan, and persistent release keystore signing + SemVer `versionCode` for seamless in-place APK upgrades
-          - **Auto-Updater, Kreate & MCP Server**:
-            - Zero-OpenSSL pure-Rust `rustls` + `ring` SHA-256 verified GitHub Releases auto-updater across Windows, macOS, Linux, and Android
+          - **Automatic Background Updates, Kreate & MCP Server**:
+            - **Hands-free Auto-Update**: silent startup & periodic 4-hour background checks (zero idle CPU), automatic SHA-256 verified background download & in-place staging (Windows, macOS, Linux, Android APK), non-blocking floating update toast (**Restart Now / Install Now**), Android 14+ APEX Conscrypt CA support, and user toggle in the Update modal
             - Live `bridge.json` sync, `kreate-collab` session follower, native `.kreate` / CAD reader, and `kflow-mcp` (stdio + Streamable HTTP)
           - **Included Builds**: Windows x86_64 (`.zip`), macOS Apple Silicon & Intel (`.dmg` / `.zip`), Linux x86_64 (`.tar.gz`), Android arm64-v8a Vulkan (`.apk`), and `SHA256SUMS.txt`.
           EOF
