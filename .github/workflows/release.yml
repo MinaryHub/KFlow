@@ -22,14 +22,6 @@ jobs:
             os: windows-latest
             target: x86_64-pc-windows-msvc
             ext: ".exe"
-          - name: macos-arm64
-            os: macos-14
-            target: aarch64-apple-darwin
-            ext: ""
-          - name: macos-x86_64
-            os: macos-14
-            target: x86_64-apple-darwin
-            ext: ""
           - name: linux-x86_64
             os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
@@ -63,13 +55,7 @@ jobs:
           cp "target/${{ matrix.target }}/release/kflow-mcp${{ matrix.ext }}" "stage/kflow-${VER}/"
           cp "target/${{ matrix.target }}/release/kflowc${{ matrix.ext }}" "stage/kflow-${VER}/"
           cp README.md LICENSE-MIT LICENSE-APACHE "stage/kflow-${VER}/"
-          if [ "$RUNNER_OS" = "macOS" ]; then
-            chmod +x scripts/macos-app.sh
-            ./scripts/macos-app.sh "${{ matrix.target }}" "$VER"
-            (cd dist && zip -qr "kflow-${VER}-${{ matrix.name }}.zip" KFlow.app)
-            hdiutil create -volname "KFlow ${VER}" -srcfolder dist/KFlow.app -ov -format UDZO \
-              "dist/kflow-${VER}-${{ matrix.name }}.dmg" || true
-          elif [ "$RUNNER_OS" = "Windows" ]; then
+          if [ "$RUNNER_OS" = "Windows" ]; then
             cp assets/icons/kflow.ico "stage/kflow-${VER}/kflow.ico"
             pwsh -Command "Compress-Archive -Path stage/kflow-${VER}/* -DestinationPath dist/kflow-${VER}-${{ matrix.name }}.zip"
           else
@@ -111,9 +97,44 @@ jobs:
           name: kflow-${{ matrix.name }}
           path: |
             dist/*.zip
-            dist/*.dmg
             dist/*.tar.gz
             dist/*.exe
+          if-no-files-found: error
+
+  macos:
+    name: macos (arm64 + x86_64)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-dual
+
+      - name: Build & Package macOS arm64 + x86_64
+        shell: bash
+        run: |
+          VER="$(awk '/^\[workspace.package\]/{p=1; next} /^\[/{p=0} p && /^version *=/{gsub(/[" ]/, "", $3); print $3; exit}' Cargo.toml)"
+          chmod +x scripts/macos-app.sh
+          mkdir -p dist
+          for pair in "aarch64-apple-darwin:macos-arm64" "x86_64-apple-darwin:macos-x86_64"; do
+            TARGET="${pair%%:*}"
+            NAME="${pair##*:}"
+            cargo build --release -p kflow -p kflow-mcp -p kflowc --target "$TARGET"
+            ./scripts/macos-app.sh "$TARGET" "$VER"
+            (cd dist && zip -qr "kflow-${VER}-${NAME}.zip" KFlow.app)
+            hdiutil create -volname "KFlow ${VER}" -srcfolder dist/KFlow.app -ov -format UDZO \
+              "dist/kflow-${VER}-${NAME}.dmg" || true
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kflow-macos
+          path: |
+            dist/*.zip
+            dist/*.dmg
           if-no-files-found: error
 
   android:
@@ -148,7 +169,7 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    needs: [desktop, android]
+    needs: [desktop, macos, android]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
