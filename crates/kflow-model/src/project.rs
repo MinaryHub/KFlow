@@ -233,6 +233,15 @@ fn default_species_diff() -> f32 {
 fn default_conv_vel_tol() -> f32 {
     0.003
 }
+fn default_ambient_temp_c() -> f32 {
+    22.0
+}
+fn default_heat_source_temp_c() -> f32 {
+    65.0
+}
+fn default_thermal_beta() -> f32 {
+    0.0034
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DomainConfig {
@@ -244,7 +253,7 @@ pub struct DomainConfig {
     /// Custom grid dimensions `[nx, ny, nz]` when `grid_preset == GridPreset::Custom`.
     pub custom_cells: [usize; 3],
     pub fluid_id: String,
-    /// Gravity vector `[gx, gy, gz]` [m/s²]; default `[0, 0, -9.81]` (used by VOF free-surface flow).
+    /// Gravity vector `[gx, gy, gz]` [m/s²]; default `[0, 0, -9.81]` (used by VOF free-surface & buoyancy).
     pub gravity: [f32; 3],
     pub turbulence: TurbulenceModel,
     /// Smagorinsky subgrid constant `C_s` (typical 0.12–0.17).
@@ -267,6 +276,18 @@ pub struct DomainConfig {
     /// Molecular diffusivity `D_m` [m²/s] (CO₂ in air ≈ 1.6e-5 m²/s).
     #[serde(default = "default_species_diff")]
     pub species_diffusivity: f32,
+    /// Enables optional 3D thermal transport & Boussinesq natural convection buoyancy (zero overhead when off).
+    #[serde(default)]
+    pub thermal_enabled: bool,
+    /// Ambient inlet / reference temperature [°C] (default 22 °C).
+    #[serde(default = "default_ambient_temp_c")]
+    pub ambient_temp_c: f32,
+    /// Heated solid obstacle surface temperature [°C] when thermal convection is enabled (default 65 °C).
+    #[serde(default = "default_heat_source_temp_c")]
+    pub heat_source_temp_c: f32,
+    /// Volumetric thermal expansion coefficient `β` [1/K] (air ≈ 0.0034 1/K).
+    #[serde(default = "default_thermal_beta")]
+    pub thermal_expansion_beta: f32,
     /// Automatically pause solver when velocity residual meets convergence tolerance.
     #[serde(default)]
     pub auto_stop_converged: bool,
@@ -297,6 +318,10 @@ impl Default for DomainConfig {
             species_enabled: false,
             species_ambient_ppm: 420.0,
             species_diffusivity: 1.6e-5,
+            thermal_enabled: false,
+            ambient_temp_c: 22.0,
+            heat_source_temp_c: 65.0,
+            thermal_expansion_beta: 0.0034,
             auto_stop_converged: false,
             convergence_vel_tol: 0.003,
             altitude_m: 0.0,
@@ -732,6 +757,111 @@ pub enum WarningSeverity {
     Warning,
 }
 
+/// High-level non-expert goal for 1-click CAD auto-configuration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SimulationGoal {
+    WindTunnel,
+    FanDuct,
+    IndoorVentilation,
+    WaterFlow,
+    ThermalCooling,
+}
+
+impl SimulationGoal {
+    pub const ALL: [Self; 5] = [
+        Self::WindTunnel,
+        Self::FanDuct,
+        Self::IndoorVentilation,
+        Self::WaterFlow,
+        Self::ThermalCooling,
+    ];
+
+    pub fn icon(self) -> &'static str {
+        match self {
+            Self::WindTunnel => "🚗",
+            Self::FanDuct => "🌀",
+            Self::IndoorVentilation => "🏢",
+            Self::WaterFlow => "💧",
+            Self::ThermalCooling => "🔥",
+        }
+    }
+
+    pub fn label(self, ko: bool) -> &'static str {
+        match (self, ko) {
+            (Self::WindTunnel, true) => "바람 · 공력 테스트",
+            (Self::WindTunnel, false) => "Wind / Aerodynamics",
+            (Self::FanDuct, true) => "팬 · 덕트 · 배관",
+            (Self::FanDuct, false) => "Fan / Duct / Pipe",
+            (Self::IndoorVentilation, true) => "실내 환기 · 공기질",
+            (Self::IndoorVentilation, false) => "Indoor Ventilation",
+            (Self::WaterFlow, true) => "물 · 액체 유동",
+            (Self::WaterFlow, false) => "Water / Liquid Flow",
+            (Self::ThermalCooling, true) => "발열 · 자연대류 냉각",
+            (Self::ThermalCooling, false) => "Thermal / Buoyancy",
+        }
+    }
+
+    pub fn default_speed(self) -> f32 {
+        match self {
+            Self::WindTunnel => 15.0,
+            Self::FanDuct => 4.0,
+            Self::IndoorVentilation => 1.5,
+            Self::WaterFlow => 1.2,
+            Self::ThermalCooling => 0.8,
+        }
+    }
+
+    pub fn description(self, ko: bool) -> &'static str {
+        match (self, ko) {
+            (Self::WindTunnel, true) => "차량·드론·건물 주변의 바람 흐름, 공기저항(Cd), 후류 와류를 분석합니다.",
+            (Self::WindTunnel, false) => "External airflow, drag (Cd), and wake vortices around vehicles or buildings.",
+            (Self::FanDuct, true) => "덕트·배관·냉각기 내부의 풍속 분포와 압력 손실(ΔP)을 확인합니다.",
+            (Self::FanDuct, false) => "Internal duct, pipe, and cooling channel velocity and pressure drop (ΔP).",
+            (Self::IndoorVentilation, true) => "실내 환기 횟수(ACH), 공기 정체 구역, CO₂ 농도 분포를 점검합니다.",
+            (Self::IndoorVentilation, false) => "Room ventilation (ACH), stagnant dead-zones, and CO₂ air quality.",
+            (Self::WaterFlow, true) => "물·액체의 자유표면(VOF) 낙하·충돌·유동 거동을 시뮬레이션합니다.",
+            (Self::WaterFlow, false) => "Free-surface water/liquid flow (VOF) with gravity and splashing.",
+            (Self::ThermalCooling, true) => "발열체 주변의 3D 온도 분포와 뜨거운 공기 상승(자연대류 부력)을 분석합니다.",
+            (Self::ThermalCooling, false) => "3D temperature field and rising thermal plume from heated components.",
+        }
+    }
+}
+
+/// Intuitive flow inflow direction for non-expert goal wizard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FlowDirection {
+    PlusX,
+    MinusX,
+    PlusY,
+    MinusY,
+    MinusZ,
+}
+
+impl FlowDirection {
+    pub const ALL: [Self; 5] = [
+        Self::PlusX,
+        Self::MinusX,
+        Self::PlusY,
+        Self::MinusY,
+        Self::MinusZ,
+    ];
+
+    pub fn label(self, ko: bool) -> &'static str {
+        match (self, ko) {
+            (Self::PlusX, true) => "→ +X (왼쪽→오른쪽)",
+            (Self::PlusX, false) => "→ +X (Left to Right)",
+            (Self::MinusX, true) => "← -X (오른쪽→왼쪽)",
+            (Self::MinusX, false) => "← -X (Right to Left)",
+            (Self::PlusY, true) => "↗ +Y (앞→뒤)",
+            (Self::PlusY, false) => "↗ +Y (Front to Back)",
+            (Self::MinusY, true) => "↙ -Y (뒤→앞)",
+            (Self::MinusY, false) => "↙ -Y (Back to Front)",
+            (Self::MinusZ, true) => "↓ -Z (위→아래)",
+            (Self::MinusZ, false) => "↓ -Z (Top Down)",
+        }
+    }
+}
+
 /// Pre-flight CAD/grid/boundary diagnostic warning for real-world CFD reliability.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SetupWarning {
@@ -739,6 +869,8 @@ pub struct SetupWarning {
     pub message_ko: String,
     pub message_en: String,
     pub suggest_mm_to_m: bool,
+    #[serde(default)]
+    pub suggest_expand_domain: bool,
 }
 
 fn default_next_probe_id() -> u64 {
@@ -821,7 +953,7 @@ impl Project {
         }
     }
 
-    /// Pre-flight CAD scale, thin-feature grid resolution, and flow mass-balance diagnostics.
+    /// Pre-flight CAD scale, thin-feature grid resolution, blockage ratio, and mass-balance diagnostics.
     pub fn diagnose_setup(&self) -> Vec<SetupWarning> {
         let mut out = Vec::new();
         let d_size = self.domain.size();
@@ -838,16 +970,27 @@ impl Project {
                     "Domain spans {max_dim:.1} m — imported CAD/STL may be in millimetres instead of metres."
                 ),
                 suggest_mm_to_m: true,
+                suggest_expand_domain: false,
             });
         }
 
         // Check for thin solid parts thinner than 0.65 * dx
         let mut thin_names = Vec::new();
+        let mut solid_lo = [f32::INFINITY; 3];
+        let mut solid_hi = [f32::NEG_INFINITY; 3];
+        let mut any_solid = false;
         for p in self.parts.iter().filter(|p| p.visible) {
             let (lo, hi) = p.shape.bounds();
             let min_t = (hi[0] - lo[0]).min(hi[1] - lo[1]).min(hi[2] - lo[2]);
             if min_t > 1e-6 && min_t < dx * 0.65 {
                 thin_names.push(p.name.clone());
+            }
+            if matches!(p.role, PartRole::SolidObstacle { .. }) {
+                for k in 0..3 {
+                    solid_lo[k] = solid_lo[k].min(lo[k]);
+                    solid_hi[k] = solid_hi[k].max(hi[k]);
+                }
+                any_solid = true;
             }
         }
         if !thin_names.is_empty() {
@@ -865,7 +1008,29 @@ impl Project {
                     dx * 1000.0
                 ),
                 suggest_mm_to_m: false,
+                suggest_expand_domain: false,
             });
+        }
+
+        // Check wind-tunnel blockage ratio (> 24% inflates drag Cd via wall confinement)
+        if any_solid && self.category == ScenarioCategory::ExternalWindTunnel {
+            let cross_area = (d_size[1] * d_size[2]).max(1e-6);
+            let solid_area =
+                (solid_hi[1] - solid_lo[1]).max(0.0) * (solid_hi[2] - solid_lo[2]).max(0.0);
+            let blockage_pct = (solid_area / cross_area) * 100.0;
+            if blockage_pct > 24.0 && blockage_pct < 98.0 {
+                out.push(SetupWarning {
+                    severity: WarningSeverity::Warning,
+                    message_ko: format!(
+                        "외부 풍동 막힘률(Blockage)이 {blockage_pct:.0}%로 높습니다(권장 15% 이하). 풍동 여백을 넓히면 항력(Cd)이 더 정확해집니다."
+                    ),
+                    message_en: format!(
+                        "Wind-tunnel blockage ratio is {blockage_pct:.0}% (recommended < 15%). Expanding the domain improves drag accuracy."
+                    ),
+                    suggest_mm_to_m: false,
+                    suggest_expand_domain: true,
+                });
+            }
         }
 
         // Check if an inflow exists without any pressure outlet / exhaust vent
@@ -893,10 +1058,114 @@ impl Project {
                 message_ko: "유입(급기) 경계는 있으나 압력 출구 또는 배기구가 없습니다. 질량 보존을 위해 최소 1개 출구를 설정하세요.".into(),
                 message_en: "Inflow boundary present with no Pressure Outlet or Exhaust Vent — add at least one outlet for mass conservation.".into(),
                 suggest_mm_to_m: false,
+                suggest_expand_domain: false,
             });
         }
 
         out
+    }
+
+    /// Configures fluid, boundaries, turbulence, physics, and safe domain padding from a 3-question non-expert goal wizard.
+    pub fn apply_goal_wizard(
+        &mut self,
+        goal: SimulationGoal,
+        dir: FlowDirection,
+        speed_m_s: f32,
+        quality: GridPreset,
+    ) {
+        let spd = speed_m_s.clamp(0.1, 80.0);
+        self.domain.grid_preset = quality;
+        self.domain.turbulence = TurbulenceModel::WaleLes;
+        self.domain.multiphase_vof = false;
+        self.domain.species_enabled = false;
+        self.domain.thermal_enabled = false;
+
+        match goal {
+            SimulationGoal::WindTunnel => {
+                self.category = ScenarioCategory::ExternalWindTunnel;
+                self.domain.fluid_id = "air_20c".into();
+                self.fit_domain_around_parts(1.2, 2.4, 1.3);
+            }
+            SimulationGoal::FanDuct => {
+                self.category = ScenarioCategory::InternalDuct;
+                self.domain.fluid_id = "air_20c".into();
+                self.fit_domain_around_parts(0.6, 1.2, 0.35);
+            }
+            SimulationGoal::IndoorVentilation => {
+                self.category = ScenarioCategory::IndoorVentilation;
+                self.domain.fluid_id = "air_20c".into();
+                self.domain.species_enabled = true;
+                self.domain.species_ambient_ppm = 420.0;
+                self.fit_domain_around_parts(0.4, 0.4, 0.4);
+            }
+            SimulationGoal::WaterFlow => {
+                self.category = ScenarioCategory::InternalDuct;
+                self.domain.fluid_id = "water_25c".into();
+                self.fit_domain_around_parts(0.7, 1.4, 0.5);
+            }
+            SimulationGoal::ThermalCooling => {
+                self.category = ScenarioCategory::InternalDuct;
+                self.domain.fluid_id = "air_20c".into();
+                self.domain.thermal_enabled = true;
+                self.domain.ambient_temp_c = 22.0;
+                self.domain.heat_source_temp_c = 68.0;
+                self.fit_domain_around_parts(0.8, 1.4, 0.8);
+            }
+        }
+
+        let side_bc = match goal {
+            SimulationGoal::WindTunnel => FaceBoundary::FreeSlipSymmetry,
+            _ => FaceBoundary::NoSlipWall,
+        };
+        let mut b = DomainBoundaries {
+            min_x: side_bc.clone(),
+            max_x: side_bc.clone(),
+            min_y: side_bc.clone(),
+            max_y: side_bc.clone(),
+            min_z: FaceBoundary::NoSlipWall,
+            max_z: if matches!(goal, SimulationGoal::ThermalCooling | SimulationGoal::WindTunnel) {
+                FaceBoundary::FreeSlipSymmetry
+            } else {
+                side_bc
+            },
+        };
+
+        match dir {
+            FlowDirection::PlusX => {
+                b.min_x = FaceBoundary::VelocityInlet {
+                    velocity: [spd, 0.0, 0.0],
+                };
+                b.max_x = FaceBoundary::PressureOutlet { gauge_pa: 0.0 };
+            }
+            FlowDirection::MinusX => {
+                b.max_x = FaceBoundary::VelocityInlet {
+                    velocity: [-spd, 0.0, 0.0],
+                };
+                b.min_x = FaceBoundary::PressureOutlet { gauge_pa: 0.0 };
+            }
+            FlowDirection::PlusY => {
+                b.min_y = FaceBoundary::VelocityInlet {
+                    velocity: [0.0, spd, 0.0],
+                };
+                b.max_y = FaceBoundary::PressureOutlet { gauge_pa: 0.0 };
+            }
+            FlowDirection::MinusY => {
+                b.max_y = FaceBoundary::VelocityInlet {
+                    velocity: [0.0, -spd, 0.0],
+                };
+                b.min_y = FaceBoundary::PressureOutlet { gauge_pa: 0.0 };
+            }
+            FlowDirection::MinusZ => {
+                b.max_z = FaceBoundary::VelocityInlet {
+                    velocity: [0.0, 0.0, -spd],
+                };
+                b.max_x = FaceBoundary::PressureOutlet { gauge_pa: 0.0 };
+            }
+        }
+        if goal == SimulationGoal::ThermalCooling {
+            b.max_z = FaceBoundary::OpenVent;
+        }
+        self.domain.boundaries = b;
     }
 
     /// Auto-fits a padded wind-tunnel or flow-channel domain around all visible parts.

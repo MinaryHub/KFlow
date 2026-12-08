@@ -336,3 +336,144 @@ fn test_vti_xml_line_rake_and_welford_averages() {
     assert_eq!(sim.fields().avg_samples, 0);
 }
 
+#[test]
+fn test_multigrid_warm_start_prolongation() {
+    let mut proj = preset_by_id("wind_tunnel");
+    proj.domain.grid_preset = GridPreset::Custom;
+    proj.domain.custom_cells = [24, 14, 12];
+    proj.domain.backend_pref = kflow_model::SolverBackendPref::Cpu;
+
+    let mut sim = SimulationEngine::new(&proj, None);
+    sim.step_n(45);
+    let coarse_dims = sim.grid().dims;
+    let coarse_max = sim.summary(&proj).max_velocity_m_s;
+    assert!(coarse_max > 2.0, "Coarse wind tunnel should develop flow: {coarse_max}");
+
+    // Upgrade to a finer grid using Multi-Grid Warm-Start
+    proj.domain.custom_cells = [36, 20, 18];
+    sim.refine_with_warm_start(&proj, None);
+    assert_ne!(sim.grid().dims, coarse_dims);
+    assert_eq!(sim.grid().dims[0], 36);
+    assert!(sim.grid().dx < 0.9 * (proj.domain.size()[0] / coarse_dims[0] as f32));
+
+    // Immediately after prolongation (before stepping), flow field must already be populated
+    let fine_init_sum = sim.summary(&proj);
+    assert!(
+        fine_init_sum.max_velocity_m_s > 1.5,
+        "Warm-start prolongation should preserve developed flow velocity, got {}",
+        fine_init_sum.max_velocity_m_s
+    );
+    assert!(sim.step_count() >= 45);
+
+    // Stepping further on the refined grid stays finite and stable
+    sim.step_n(20);
+    let fine_sum = sim.summary(&proj);
+    assert!(fine_sum.max_velocity_m_s.is_finite() && fine_sum.max_velocity_m_s > 1.5);
+    assert!(fine_sum.confidence_pct > 40.0);
+}
+
+#[test]
+fn test_thermal_buoyancy_rising_plume() {
+    let mut proj = kflow_model::Project::default();
+    proj.parts.clear();
+    // Place a heated solid block near the lower center of a quiescent box
+    proj.add_part(
+        "HeatedBlock",
+        kflow_model::PartShape::Box {
+            min: [0.22, 0.22, 0.08],
+            max: [0.38, 0.38, 0.18],
+        },
+        kflow_model::PartRole::SolidObstacle {
+            color_rgb: [0.9, 0.3, 0.2],
+        },
+    );
+    proj.domain.min = [0.0, 0.0, 0.0];
+    proj.domain.max = [0.6, 0.6, 0.6];
+    proj.domain.boundaries = kflow_model::DomainBoundaries {
+        min_x: kflow_model::FaceBoundary::NoSlipWall,
+        max_x: kflow_model::FaceBoundary::NoSlipWall,
+        min_y: kflow_model::FaceBoundary::NoSlipWall,
+        max_y: kflow_model::FaceBoundary::NoSlipWall,
+        min_z: kflow_model::FaceBoundary::NoSlipWall,
+        max_z: kflow_model::FaceBoundary::PressureOutlet { gauge_pa: 0.0 },
+    };
+    proj.domain.grid_preset = GridPreset::Custom;
+    proj.domain.custom_cells = [20, 20, 20];
+    proj.domain.thermal_enabled = true;
+    proj.domain.ambient_temp_c = 20.0;
+    proj.domain.heat_source_temp_c = 85.0;
+    proj.domain.thermal_expansion_beta = 0.0034;
+
+    let mut sim = SimulationEngine::new(&proj, None);
+    sim.step_n(150);
+
+    let sum = sim.summary(&proj);
+    assert!(
+        sum.max_temp_c > 30.0,
+        "Heat from obstacle should warm surrounding air: max_temp_c = {}",
+        sum.max_temp_c
+    );
+
+    // Verify Boussinesq buoyancy induces a genuine upward (+Z) plume above & beside the heated block
+    let mut max_uz_plume = f32::NEG_INFINITY;
+    for iz in 4..sim.grid().dims[2].saturating_sub(1) {
+        for iy in 5..15 {
+            for ix in 5..15 {
+                let idx = sim.grid().idx(ix, iy, iz);
+                if sim.grid().cell_type[idx] != kflow_solver::CELL_SOLID {
+                    max_uz_plume = max_uz_plume.max(sim.fields().velocity[idx][2]);
+                }
+            }
+        }
+    }
+    assert!(
+        max_uz_plume > 0.02,
+        "Expected upward buoyant plume (+uz > 0.02 m/s) around/above heated block, got max_uz = {max_uz_plume}, max_speed = {}, max_temp = {}",
+        sum.max_velocity_m_s,
+        sum.max_temp_c
+    );
+}
+
+#[test]
+fn test_goal_wizard_blockage_and_wall_model() {
+    // 1. Soft inlet ramp monotonicity & bounds
+    let r0 = kflow_solver::inlet_ramp_factor(0);
+    let r16 = kflow_solver::inlet_ramp_factor(16);
+    let r32 = kflow_solver::inlet_ramp_factor(32);
+    assert!((r0 - 0.25).abs() < 1e-5);
+    assert!(r16 > r0 && r16 < r32);
+    assert!((r32 - 1.0).abs() < 1e-5);
+
+    // 2. Werner-Wengle continuity at y+ = 11.81 (u_c = 139.476 * nu / y)
+    let nu = 1.5e-5_f32;
+    let y = 0.005_f32;
+    let u_c = 139.476 * nu / y;
+    let tau_lo = kflow_solver::werner_wengle_tau_over_rho(u_c * 0.999, y, nu);
+    let tau_hi = kflow_solver::werner_wengle_tau_over_rho(u_c * 1.001, y, nu);
+    let rel_jump = (tau_hi - tau_lo).abs() / tau_lo.max(1e-12);
+    assert!(
+        rel_jump < 0.01,
+        "Werner-Wengle must be continuous across y+=11.81, rel_jump={rel_jump}"
+    );
+
+    // 3. Blockage diagnostic + 1-click Goal Wizard
+    let mut proj = preset_by_id("wind_tunnel");
+    // Shrink domain tightly around parts to trigger blockage > 24%
+    proj.fit_domain_around_parts(0.15, 0.15, 0.08);
+    let diags = proj.diagnose_setup();
+    assert!(
+        diags.iter().any(|w| w.suggest_expand_domain),
+        "Tight wind-tunnel domain should warn about high blockage and suggest_expand_domain"
+    );
+
+    proj.apply_goal_wizard(
+        kflow_model::SimulationGoal::ThermalCooling,
+        kflow_model::FlowDirection::PlusX,
+        2.0,
+        GridPreset::Fast,
+    );
+    assert!(proj.domain.thermal_enabled);
+    assert_eq!(proj.domain.grid_preset, GridPreset::Fast);
+}
+
+

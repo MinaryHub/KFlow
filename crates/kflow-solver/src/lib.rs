@@ -22,14 +22,18 @@ pub use checkpoint::{
     load_checkpoint_bytes, load_checkpoint_file, save_checkpoint_bytes, save_checkpoint_file,
     LoadedCheckpoint, ProbeHistoryPoint,
 };
-pub use lbm_cpu::{CpuSolver, LatticeScaling, MacroFields};
+pub use lbm_cpu::{
+    inlet_ramp_factor, step_temperature_field, werner_wengle_tau_over_rho, CpuSolver,
+    LatticeScaling, MacroFields,
+};
 pub use lbm_gpu::GpuSolver;
 pub use post::{
-    compute_scalar_field, compute_scalar_field_full, export_colored_mesh_obj,
+    cd_realworld_hint, compute_scalar_field, compute_scalar_field_full, export_colored_mesh_obj,
     export_line_rake_csv, export_markdown_report, export_slice_csv, export_vti_xml, export_vtk,
-    extract_isosurface_mesh, probe_at_point, sample_line_rake, streamlines_to_tube_mesh,
-    summarize_simulation, trace_streamlines, ColormapKind, ColoredMesh, FieldKind, LineRakePoint,
-    PartFlowSummary, PointProbe, ProbeReading, SafetyVerdict, SimulationSummary, StreamlinePoint,
+    extract_isosurface_mesh, probe_at_point, sample_line_rake, speed_realworld_hint,
+    streamlines_to_tube_mesh, summarize_simulation, trace_streamlines, ColormapKind, ColoredMesh,
+    FieldKind, LineRakePoint, PartFlowSummary, PointProbe, ProbeReading, SafetyVerdict,
+    SimulationSummary, StreamlinePoint,
 };
 pub use sweep::{
     export_grid_study_csv, export_probe_history_csv, export_sweep_csv,
@@ -62,11 +66,22 @@ pub struct SimulationEngine {
 
 impl SimulationEngine {
     /// Creates a solver using a shared `wgpu` device when available and requested, or falls back cleanly to CPU `rayon`.
+    /// When 3D thermal natural-convection buoyancy (`thermal_enabled`) is active, routes cleanly to CPU Rayon
+    /// for exact 2-way per-substep Boussinesq coupling.
     pub fn new(
         project: &Project,
         shared_gpu: Option<(Arc<wgpu::Device>, Arc<wgpu::Queue>, String)>,
     ) -> Self {
         let grid = VoxelGrid::build(project);
+        if project.domain.thermal_enabled {
+            let threads = rayon::current_num_threads();
+            return Self {
+                backend_label: format!("CPU · Rayon ({threads}T · Thermal Buoyancy)"),
+                backend: ActiveBackend::Cpu(Box::new(CpuSolver::new(project, grid))),
+                history: Vec::new(),
+                probe_history: Vec::new(),
+            };
+        }
         if project.domain.backend_pref == SolverBackendPref::AutoGpu {
             if let Some((dev, queue, name)) = shared_gpu {
                 if let Ok(gpu) =
@@ -108,6 +123,30 @@ impl SimulationEngine {
             history: Vec::new(),
             probe_history: Vec::new(),
         }
+    }
+
+    /// Multi-Grid Warm-Start: trilinearly prolongates current solved 3D fields onto the new grid
+    /// defined by `project` (e.g. `Fast -> Standard -> Fine -> Ultra`), rebuilding the solver
+    /// without throwing away the developed flow!
+    pub fn refine_with_warm_start(
+        &mut self,
+        project: &Project,
+        shared_gpu: Option<(Arc<wgpu::Device>, Arc<wgpu::Queue>, String)>,
+    ) {
+        let prev_steps = self.step_count().max(32);
+        let old_fields = self.fields().clone();
+        let old_history = std::mem::take(&mut self.history);
+        let old_probes = std::mem::take(&mut self.probe_history);
+
+        let mut next = Self::new(project, shared_gpu);
+        let prolonged = old_fields.prolong_to_grid(next.grid(), project.domain.ambient_temp_c);
+        match &mut next.backend {
+            ActiveBackend::Gpu(g) => g.restore_state(prolonged, prev_steps),
+            ActiveBackend::Cpu(c) => c.restore_state(prolonged, prev_steps),
+        }
+        next.history = old_history;
+        next.probe_history = old_probes;
+        *self = next;
     }
 
     pub fn backend_label(&self) -> &str {
@@ -206,10 +245,12 @@ impl SimulationEngine {
         }
     }
 
-    pub fn step_n(&mut self, n_steps: usize) -> ResidualPoint {
+    /// Advances `n_steps` with optional GPU readback throttling (`sync_visuals = false` keeps
+    /// compute GPU-resident with zero CPU `map_async` stall for smooth interactive frame rates).
+    pub fn step_n_fast(&mut self, n_steps: usize, sync_visuals: bool) -> Option<ResidualPoint> {
         let vel_res = match &mut self.backend {
             ActiveBackend::Gpu(g) => {
-                let r = g.step_n(n_steps);
+                let r = g.step_n_throttled(n_steps, sync_visuals)?;
                 g.fields.update_time_averages(&g.grid);
                 r
             }
@@ -219,7 +260,15 @@ impl SimulationEngine {
                 r
             }
         };
+        Some(self.push_residual(vel_res))
+    }
 
+    pub fn step_n(&mut self, n_steps: usize) -> ResidualPoint {
+        self.step_n_fast(n_steps, true)
+            .expect("sync_visuals = true always produces a ResidualPoint")
+    }
+
+    fn push_residual(&mut self, vel_res: f32) -> ResidualPoint {
         let fields = self.fields();
         let grid = self.grid();
         let mut max_sp = 0.0f32;
@@ -240,8 +289,16 @@ impl SimulationEngine {
                 cnt_out += 1;
             }
         }
-        let p_in = if cnt_in > 0 { (sum_in_p / cnt_in as f64) as f32 } else { 0.0 };
-        let p_out = if cnt_out > 0 { (sum_out_p / cnt_out as f64) as f32 } else { 0.0 };
+        let p_in = if cnt_in > 0 {
+            (sum_in_p / cnt_in as f64) as f32
+        } else {
+            0.0
+        };
+        let p_out = if cnt_out > 0 {
+            (sum_out_p / cnt_out as f64) as f32
+        } else {
+            0.0
+        };
 
         let pt = ResidualPoint {
             step: self.step_count(),
@@ -265,6 +322,9 @@ impl SimulationEngine {
             &self.backend_label,
         );
         sum.converged = self.is_converged(project);
+        if sum.converged {
+            sum.confidence_pct = (sum.confidence_pct + 8.0).min(99.0);
+        }
         sum
     }
 }

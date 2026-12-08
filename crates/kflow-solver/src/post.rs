@@ -8,7 +8,7 @@ use glam::Vec3;
 use kflow_model::{Language, PartRole, Project, ScenarioCategory};
 use serde::{Deserialize, Serialize};
 
-use crate::lbm_cpu::MacroFields;
+use crate::lbm_cpu::{werner_wengle_tau_over_rho, MacroFields};
 use crate::voxel::{VoxelGrid, CELL_FAN_DISK, CELL_INLET, CELL_OUTLET, CELL_SOLID};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -26,10 +26,11 @@ pub enum FieldKind {
     AirAge,
     LiquidFraction,
     SpeciesConc,
+    TemperatureC,
 }
 
 impl FieldKind {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::VelocityMag,
         Self::MeanVelocityMag,
         Self::Pressure,
@@ -42,6 +43,7 @@ impl FieldKind {
         Self::AirAge,
         Self::LiquidFraction,
         Self::SpeciesConc,
+        Self::TemperatureC,
     ];
 
     pub fn label(self, ko: bool) -> &'static str {
@@ -70,6 +72,8 @@ impl FieldKind {
             (Self::LiquidFraction, false) => "Liquid Fraction α (VOF)",
             (Self::SpeciesConc, true) => "CO₂ / 가스 농도 (ppm)",
             (Self::SpeciesConc, false) => "CO₂ / Species (ppm)",
+            (Self::TemperatureC, true) => "온도 T (°C)",
+            (Self::TemperatureC, false) => "Temperature T (°C)",
         }
     }
 
@@ -84,6 +88,7 @@ impl FieldKind {
             Self::AirAge => "s",
             Self::LiquidFraction => "α",
             Self::SpeciesConc => "ppm",
+            Self::TemperatureC => "°C",
         }
     }
 }
@@ -229,8 +234,11 @@ pub fn compute_scalar_field_full(
                                 let spd = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
                                 let y_wall =
                                     (grid.solid_sdf_dx[idx].clamp(0.10, 1.0) * grid.dx).max(1e-6);
-                                let nu_eff = nu_phys.max(1e-12) + fields.eddy_viscosity[idx].max(0.0);
-                                let tau_over_rho = nu_eff * spd / y_wall;
+                                let tau_over_rho = if fields.eddy_viscosity[idx] > 0.0 {
+                                    werner_wengle_tau_over_rho(spd, y_wall, nu_phys)
+                                } else {
+                                    nu_phys.max(1e-12) * spd / y_wall
+                                };
                                 if kind == FieldKind::WallShearStress {
                                     rho_phys.max(0.1) * tau_over_rho
                                 } else {
@@ -243,6 +251,9 @@ pub fn compute_scalar_field_full(
                     FieldKind::AirAge => fields.air_age_s[idx],
                     FieldKind::LiquidFraction => fields.liquid_alpha[idx],
                     FieldKind::SpeciesConc => fields.species_ppm[idx],
+                    FieldKind::TemperatureC => {
+                        fields.temperature_c.get(idx).copied().unwrap_or(22.0)
+                    }
                     FieldKind::Vorticity | FieldKind::QCriterion => {
                         if grid.cell_type[idx] == CELL_SOLID {
                             0.0
@@ -1344,6 +1355,14 @@ pub struct SimulationSummary {
     pub max_wss_pa: f32,
     /// Number of time-averaging samples accumulated in `mean_velocity` / `vel_rms`
     pub avg_samples: u32,
+    /// Overall numerical reliability score `[0, 100]`% combining convergence, mass balance & grid quality
+    pub confidence_pct: f32,
+    /// Plain-language grid & wall-resolution rating (Korean / English)
+    pub grid_quality_ko: String,
+    pub grid_quality_en: String,
+    /// Fluid peak & mean temperature [°C] (active when `thermal_enabled`)
+    pub max_temp_c: f32,
+    pub mean_temp_c: f32,
     pub overall_verdict: SafetyVerdict,
     pub headline_ko: String,
     pub headline_en: String,
@@ -1351,6 +1370,69 @@ pub struct SimulationSummary {
     pub advice_en: Vec<String>,
     pub part_summaries: Vec<PartFlowSummary>,
     pub probe_readings: Vec<ProbeReading>,
+}
+
+/// Translates physical flow speed `[m/s]` into intuitive real-world units (`km/h` + analogy).
+pub fn speed_realworld_hint(m_s: f32, ko: bool) -> String {
+    let kmh = m_s * 3.6;
+    if ko {
+        let ref_txt = if m_s < 0.25 {
+            "거의 정지 (실내 미풍 미만)"
+        } else if m_s < 1.5 {
+            "산들바람 수준"
+        } else if m_s < 4.5 {
+            "선풍기 약~강풍"
+        } else if m_s < 10.0 {
+            "강풍 / 자전거 주행"
+        } else if m_s < 22.0 {
+            "시내~국도 주행풍"
+        } else {
+            "고속도로 / 강풍 터널"
+        };
+        format!("{kmh:.1} km/h · {ref_txt}")
+    } else {
+        let ref_txt = if m_s < 0.25 {
+            "Near-still air"
+        } else if m_s < 1.5 {
+            "Gentle breeze"
+        } else if m_s < 4.5 {
+            "Desk fan breeze"
+        } else if m_s < 10.0 {
+            "Cycling headwind"
+        } else if m_s < 22.0 {
+            "City / suburban drive"
+        } else {
+            "Highway / wind-tunnel"
+        };
+        format!("{kmh:.1} km/h · {ref_txt}")
+    }
+}
+
+/// Translates aerodynamic drag coefficient `Cd` into everyday vehicle/shape benchmarks.
+pub fn cd_realworld_hint(cd: f32, ko: bool) -> &'static str {
+    if ko {
+        if cd < 0.25 {
+            "초유선형 (전기차·스포츠카 수준)"
+        } else if cd < 0.38 {
+            "우수 유선형 (승용 세단 수준)"
+        } else if cd < 0.55 {
+            "보통 (SUV·구형 차량 수준)"
+        } else if cd < 0.90 {
+            "항력 높음 (원기둥·박스형 수준)"
+        } else {
+            "매우 높은 항력 (평판·트럭 전면 수준)"
+        }
+    } else if cd < 0.25 {
+        "Ultra-streamlined (EV / sports car)"
+    } else if cd < 0.38 {
+        "Streamlined (modern sedan)"
+    } else if cd < 0.55 {
+        "Moderate drag (SUV / crossover)"
+    } else if cd < 0.90 {
+        "High drag (bluff / boxy body)"
+    } else {
+        "Very high drag (flat plate / truck front)"
+    }
 }
 
 pub fn summarize_simulation(
@@ -1374,6 +1456,9 @@ pub fn summarize_simulation(
     let mut sum_alpha = 0.0f64;
     let mut sum_species = 0.0f64;
     let mut peak_species = project.domain.species_ambient_ppm;
+    let mut sum_temp = 0.0f64;
+    let mut max_temp = project.domain.ambient_temp_c;
+    let has_temp = fields.temperature_c.len() == grid.cell_type.len();
     let mut fl_count = 0usize;
 
     let mut sum_inlet_p = 0.0f64;
@@ -1398,6 +1483,11 @@ pub fn summarize_simulation(
             let sp_ppm = fields.species_ppm[i];
             sum_species += sp_ppm as f64;
             peak_species = peak_species.max(sp_ppm);
+            if has_temp {
+                let tc = fields.temperature_c[i];
+                sum_temp += tc as f64;
+                max_temp = max_temp.max(tc);
+            }
             fl_count += 1;
         }
         if ct == CELL_INLET {
@@ -1461,6 +1551,11 @@ pub fn summarize_simulation(
     if !project.domain.species_enabled {
         peak_species = project.domain.species_ambient_ppm;
     }
+    let (mean_temp_c, max_temp_c) = if fl_count > 0 && has_temp && project.domain.thermal_enabled {
+        ((sum_temp / fl_count as f64) as f32, max_temp)
+    } else {
+        (project.domain.ambient_temp_c, project.domain.ambient_temp_c)
+    };
 
     let mut stagnant_cnt = 0usize;
     let stag_thresh = (mean_vel * 0.12).max(0.015);
@@ -1712,6 +1807,44 @@ pub fn summarize_simulation(
         0.0
     };
 
+    let min_dim = nx.min(ny).min(nz);
+    let (grid_quality_ko, grid_quality_en) = if min_dim >= 40 && mean_y_plus <= 120.0 {
+        (
+            "매우 우수 (정밀 경계층·벽함수 적합)".to_string(),
+            "Excellent (fine boundary-layer & wall-model fit)".to_string(),
+        )
+    } else if min_dim >= 24 && mean_y_plus <= 250.0 {
+        (
+            "양호 (표준 공학 설계 검증 적합)".to_string(),
+            "Good (standard engineering design accuracy)".to_string(),
+        )
+    } else {
+        (
+            "빠른 탐색용 (정밀 격자로 업그레이드 권장)".to_string(),
+            "Quick preview (upgrade to Fine grid recommended)".to_string(),
+        )
+    };
+
+    let step_score = ((steps as f32) / 140.0).clamp(0.0, 1.0) * 45.0;
+    let avg_bonus = ((fields.avg_samples as f32) / 10.0).clamp(0.0, 1.0) * 15.0;
+    let mass_score = if max_mflow > 1e-7 {
+        (1.0 - (mass_balance_err_pct / 25.0).clamp(0.0, 1.0)) * 25.0
+    } else {
+        22.0
+    };
+    let grid_score = if min_dim >= 40 {
+        15.0
+    } else if min_dim >= 24 {
+        11.0
+    } else {
+        7.0
+    };
+    let confidence_pct = if steps == 0 {
+        0.0
+    } else {
+        (step_score + avg_bonus + mass_score + grid_score).clamp(5.0, 99.0)
+    };
+
     SimulationSummary {
         steps,
         sim_time_s: fields.sim_time_s,
@@ -1741,6 +1874,11 @@ pub fn summarize_simulation(
         mean_y_plus,
         max_wss_pa,
         avg_samples: fields.avg_samples,
+        confidence_pct,
+        grid_quality_ko,
+        grid_quality_en,
+        max_temp_c,
+        mean_temp_c,
         overall_verdict,
         headline_ko,
         headline_en,
@@ -2055,6 +2193,9 @@ pub fn export_vti_xml(
     write_arr("AirAge_s", "Float32", 1, &pack_f32(&fields.air_age_s));
     write_arr("LiquidAlpha", "Float32", 1, &pack_f32(&fields.liquid_alpha));
     write_arr("Species_ppm", "Float32", 1, &pack_f32(&fields.species_ppm));
+    if fields.temperature_c.len() == total {
+        write_arr("Temperature_C", "Float32", 1, &pack_f32(&fields.temperature_c));
+    }
     write_arr("CellType", "UInt8", 1, &grid.cell_type);
 
     let _ = writeln!(xml, "      </PointData>");

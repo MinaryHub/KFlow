@@ -22,6 +22,11 @@ struct Params {
     gy: f32,
     gz: f32,
     flags: u32, // bit 0: multiphase_vof, bit 1: wale_les
+
+    inlet_ramp: f32,
+    nu_phys: f32,
+    wall_func_on: f32,
+    _pad: f32,
 }
 
 @group(0) @binding(0) var<uniform> params: Params;
@@ -181,6 +186,18 @@ fn wale_prepass(@builtin(global_invocation_id) gid: vec3<u32>) {
     nut_buf[idx] = nu_t_lb;
 }
 
+fn werner_wengle_tau_over_rho(speed: f32, y_wall: f32, nu_phys: f32) -> f32 {
+    let u = abs(speed);
+    let y = max(y_wall, 1e-6);
+    let nu = max(nu_phys, 1e-12);
+    let u_c = 139.476 * nu / y;
+    if u <= u_c {
+        return nu * u / y;
+    }
+    let u_tau = pow(u / 8.3, 0.875) * pow(nu / y, 0.125);
+    return u_tau * u_tau;
+}
+
 @compute @workgroup_size(4, 4, 4)
 fn lbm_step(@builtin(global_invocation_id) gid: vec3<u32>) {
     if gid.x >= params.nx || gid.y >= params.ny || gid.z >= params.nz {
@@ -204,6 +221,7 @@ fn lbm_step(@builtin(global_invocation_id) gid: vec3<u32>) {
     let p_scale = (1.0 / 3.0) * params.rho_phys * params.vel_scale * params.vel_scale;
 
     var f_in: array<f32, 19>;
+    var touched_solid = false;
     for (var k: u32 = 0u; k < Q; k = k + 1u) {
         let c = dir_c(k);
         let sx = i32(gid.x) - c.x;
@@ -228,10 +246,12 @@ fn lbm_step(@builtin(global_invocation_id) gid: vec3<u32>) {
                 f_in[k] = f_src[cell_idx(sxc, syc, szc) * Q + rk];
             } else {
                 f_in[k] = f_src[idx * Q + dir_opp(k)];
+                touched_solid = true;
             }
         } else {
             let nb = cell_idx(u32(sx), u32(sy), u32(sz));
             if (cell_info[nb] & 0xffu) == 1u {
+                touched_solid = true;
                 let opp = dir_opp(k);
                 let f_out_wall = f_src[idx * Q + opp];
                 let phi_f = max(cell_props[idx].z, 0.02);
@@ -263,9 +283,9 @@ fn lbm_step(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
-    // CELL_INLET == 2
+    // CELL_INLET == 2 (soft startup velocity ramp)
     if ct == 2u {
-        let vp = presc_vel[idx].xyz;
+        let vp = presc_vel[idx].xyz * params.inlet_ramp;
         let u_lb = clamp(vp * inv_vs, vec3<f32>(-0.18), vec3<f32>(0.18));
         var rho = 1.0;
         for (var k: u32 = 1u; k < 7u; k = k + 1u) {
@@ -435,6 +455,17 @@ fn lbm_step(@builtin(global_invocation_id) gid: vec3<u32>) {
         let pi_norm = sqrt(p_xx * p_xx + p_yy * p_yy + p_zz * p_zz + 2.0 * (p_xy * p_xy + p_xz * p_xz + p_yz * p_yz));
         let c2 = params.cs_les * params.cs_les;
         tau_eff = 0.5 * (params.tau0 + sqrt(params.tau0 * params.tau0 + 25.455845 * c2 * pi_norm * inv_rho));
+    }
+    if touched_solid && params.wall_func_on > 0.5 {
+        let spd_phys = length(u) * params.vel_scale;
+        if spd_phys > 1e-4 {
+            let y_wall = max(clamp(cell_props[idx].z, 0.10, 1.0) * params.dx, 1e-6);
+            let tau_w_rho = werner_wengle_tau_over_rho(spd_phys, y_wall, params.nu_phys);
+            let nu_wall_phys = max(tau_w_rho * y_wall / spd_phys - params.nu_phys, 0.0);
+            let nu_scale = params.dx * params.vel_scale;
+            let nu_wall_lb = clamp(nu_wall_phys / nu_scale, 0.0, 0.18);
+            tau_eff = max(tau_eff, params.tau0 + 3.0 * nu_wall_lb);
+        }
     }
     nut_buf[idx] = max((tau_eff - params.tau0) / 3.0, 0.0) * params.dx * params.vel_scale;
 

@@ -10,7 +10,8 @@ use kflow_model::{FaceBoundary, Project};
 use wgpu::util::DeviceExt;
 
 use crate::lbm_cpu::{
-    feq, step_species_field, step_vof_field, LatticeScaling, MacroFields, Q,
+    feq, inlet_ramp_factor, step_species_field, step_vof_field, LatticeScaling, MacroFields,
+    INLET_RAMP_STEPS, Q,
 };
 use crate::voxel::{VoxelGrid, CELL_FAN_DISK, CELL_INLET, CELL_SOLID};
 
@@ -36,6 +37,11 @@ struct GpuParams {
     gy: f32,
     gz: f32,
     flags: u32,
+
+    inlet_ramp: f32,
+    nu_phys: f32,
+    wall_func_on: f32,
+    _pad: f32,
 }
 
 pub struct GpuSolver {
@@ -48,6 +54,8 @@ pub struct GpuSolver {
     lbm_pipeline: wgpu::ComputePipeline,
     bind_group_ab: wgpu::BindGroup,
     bind_group_ba: wgpu::BindGroup,
+    params_buf: wgpu::Buffer,
+    gpu_params: GpuParams,
     f_a_buf: wgpu::Buffer,
     f_b_buf: wgpu::Buffer,
     macro_vel_p_buf: wgpu::Buffer,
@@ -55,6 +63,7 @@ pub struct GpuSolver {
     fan_swirl_alpha_buf: wgpu::Buffer,
     fan_swirl_alpha_host: Vec<[f32; 4]>,
     f_parity: bool,
+    pending_gpu_steps: usize,
     pub fields: MacroFields,
     pub step_count: u64,
 }
@@ -123,6 +132,12 @@ impl GpuSolver {
         }
 
         let flags = u32::from(scaling.multiphase_vof) | (u32::from(scaling.wale_les) << 1);
+        let ramp0 = inlet_ramp_factor(0);
+        let wall_func_on = if scaling.wale_les || scaling.cs_les > 0.0 {
+            1.0
+        } else {
+            0.0
+        };
 
         let gpu_params = GpuParams {
             nx: nx as u32,
@@ -141,6 +156,10 @@ impl GpuSolver {
             gy: scaling.gravity_phys[1],
             gz: scaling.gravity_phys[2],
             flags,
+            inlet_ramp: ramp0,
+            nu_phys: scaling.nu_phys,
+            wall_func_on,
+            _pad: 0.0,
         };
 
         let mut cell_info = vec![0u32; total];
@@ -170,7 +189,8 @@ impl GpuSolver {
             fan_swirl_alpha_host[i] = [sw[0], sw[1], sw[2], grid.initial_alpha[i]];
 
             let vp = if ct == CELL_INLET {
-                grid.prescribed_vel[i]
+                let raw = grid.prescribed_vel[i];
+                [raw[0] * ramp0, raw[1] * ramp0, raw[2] * ramp0]
             } else {
                 [0.0; 3]
             };
@@ -360,6 +380,7 @@ impl GpuSolver {
         let mean_velocity = velocity.clone();
         let liquid_alpha = grid.initial_alpha.clone();
         let species_ppm = vec![scaling.species_ambient_ppm; total];
+        let temperature_c = vec![scaling.ambient_temp_c; total];
         Ok(Self {
             device,
             queue,
@@ -374,6 +395,7 @@ impl GpuSolver {
                 air_age_s: vec![0.0; total],
                 liquid_alpha,
                 species_ppm,
+                temperature_c,
                 mean_velocity,
                 mean_pressure_pa: vec![0.0; total],
                 vel_rms: vec![0.0; total],
@@ -388,6 +410,8 @@ impl GpuSolver {
             lbm_pipeline,
             bind_group_ab,
             bind_group_ba,
+            params_buf,
+            gpu_params,
             f_a_buf,
             f_b_buf,
             macro_vel_p_buf,
@@ -395,6 +419,7 @@ impl GpuSolver {
             fan_swirl_alpha_buf,
             fan_swirl_alpha_host,
             f_parity: false,
+            pending_gpu_steps: 0,
             step_count: 0,
         })
     }
@@ -404,10 +429,13 @@ impl GpuSolver {
     }
 
     /// Uploads full 3D checkpoint fields and equilibrium LBM populations back to GPU buffers.
-    pub fn restore_state(&mut self, fields: MacroFields, step_count: u64) {
+    pub fn restore_state(&mut self, mut fields: MacroFields, step_count: u64) {
         let total = self.grid.dims[0] * self.grid.dims[1] * self.grid.dims[2];
         if fields.dims != self.grid.dims || fields.velocity.len() != total {
             return;
+        }
+        if fields.temperature_c.len() != total {
+            fields.temperature_c = vec![self.scaling.ambient_temp_c; total];
         }
         let inv_vs = 1.0 / self.scaling.vel_scale;
         let inv_rho_cs2 =
@@ -441,29 +469,55 @@ impl GpuSolver {
             0,
             bytemuck::cast_slice(&self.fan_swirl_alpha_host),
         );
+        self.gpu_params.inlet_ramp = inlet_ramp_factor(step_count);
+        self.queue
+            .write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&self.gpu_params));
         self.f_parity = false;
+        self.pending_gpu_steps = 0;
         self.fields = fields;
         self.step_count = step_count;
     }
 
     pub fn step_n(&mut self, n_steps: usize) -> f32 {
+        self.step_n_throttled(n_steps, true).unwrap_or(0.0)
+    }
+
+    /// Executes `n_steps` on GPU; when `readback == false` (and VOF is off), skips CPU `map_async`
+    /// stall so interactive rendering stays smooth while the solver runs GPU-resident.
+    pub fn step_n_throttled(&mut self, n_steps: usize, readback: bool) -> Option<f32> {
         let total_steps = n_steps.max(1);
-        let chunk = if self.scaling.multiphase_vof {
-            2
-        } else {
-            total_steps
-        };
+        let force_sync = self.scaling.multiphase_vof;
+        let chunk = if force_sync { 2 } else { total_steps };
         let mut remaining = total_steps;
-        let mut last_res = 0.0f32;
+        let mut last_res = None;
+
         while remaining > 0 {
-            let batch = remaining.min(chunk);
-            last_res = self.dispatch_batch(batch);
+            let batch = if self.step_count < INLET_RAMP_STEPS {
+                1
+            } else {
+                remaining.min(chunk)
+            };
+            let target_ramp = inlet_ramp_factor(self.step_count);
+            if (self.gpu_params.inlet_ramp - target_ramp).abs() > 1e-6 {
+                self.gpu_params.inlet_ramp = target_ramp;
+                self.queue
+                    .write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&self.gpu_params));
+            }
+            self.dispatch_compute_only(batch);
+            self.pending_gpu_steps += batch;
             remaining -= batch;
+
+            let should_sync = force_sync || (readback && remaining == 0);
+            if should_sync {
+                let steps_since_sync = self.pending_gpu_steps.max(1);
+                self.pending_gpu_steps = 0;
+                last_res = Some(self.sync_fields_from_gpu(steps_since_sync));
+            }
         }
         last_res
     }
 
-    fn dispatch_batch(&mut self, n_steps: usize) -> f32 {
+    fn dispatch_compute_only(&mut self, n_steps: usize) {
         let [nx, ny, nz] = self.grid.dims;
         let wx = (nx as u32).div_ceil(4);
         let wy = (ny as u32).div_ceil(4);
@@ -505,7 +559,6 @@ impl GpuSolver {
         }
 
         self.queue.submit(Some(encoder.finish()));
-        self.sync_fields_from_gpu(n_steps)
     }
 
     fn sync_fields_from_gpu(&mut self, batch_steps: usize) -> f32 {

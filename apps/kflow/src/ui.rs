@@ -5,13 +5,14 @@ use std::path::PathBuf;
 use egui::{Align, Color32, CornerRadius, Frame, Layout, Margin, Rect, RichText, Sense, Stroke, Vec2};
 use kflow_model::{
     altitude_density_factor, builtin_fluids, help_topic, list_presets, parse_quantity,
-    FaceBoundary, FaceId, GridPreset, Language, PartRole, PartShape, Project, QuantityKind,
-    SolverBackendPref, TurbulenceModel, WarningSeverity,
+    FaceBoundary, FaceId, FlowDirection, GridPreset, Language, PartRole, PartShape, Project,
+    QuantityKind, SimulationGoal, SolverBackendPref, TurbulenceModel, WarningSeverity,
 };
 use kflow_render::{OrbitCamera, PartShadeMode, SliceAxis, ViewportSettings};
 use kflow_solver::{
-    ColormapKind, FieldKind, GridStudyRow, LineRakePoint, PointProbe, ProbeHistoryPoint,
-    ResidualPoint, SafetyVerdict, SimulationSummary, SweepParam, SweepRow,
+    cd_realworld_hint, speed_realworld_hint, ColormapKind, FieldKind, GridStudyRow, LineRakePoint,
+    PointProbe, ProbeHistoryPoint, ResidualPoint, SafetyVerdict, SimulationSummary, SweepParam,
+    SweepRow,
 };
 use kflow_updater::{InstallOutcome, ReleaseInfo, TargetPlatform, CURRENT_VERSION};
 
@@ -37,6 +38,122 @@ pub enum UpdateUiStatus {
         outcome: InstallOutcome,
     },
     Error(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum EasyStep {
+    #[default]
+    ModelGoal = 0,
+    FlowQuality = 1,
+    ResultsCompare = 2,
+}
+
+impl EasyStep {
+    pub const ALL: [Self; 3] = [Self::ModelGoal, Self::FlowQuality, Self::ResultsCompare];
+
+    pub fn label(self, ko: bool) -> &'static str {
+        match (self, ko) {
+            (Self::ModelGoal, true) => "1. 모델·목적",
+            (Self::ModelGoal, false) => "1. Model",
+            (Self::FlowQuality, true) => "2. 유동·품질",
+            (Self::FlowQuality, false) => "2. Flow",
+            (Self::ResultsCompare, true) => "3. 결과·비교",
+            (Self::ResultsCompare, false) => "3. Results",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AutoSolvePhase {
+    Warmup,
+    Stabilizing,
+    TimeAveraging,
+    Completed,
+}
+
+impl AutoSolvePhase {
+    pub fn label(self, ko: bool) -> &'static str {
+        match (self, ko) {
+            (Self::Warmup, true) => "1/3 유동 워밍업 (소프트 스타트)…",
+            (Self::Warmup, false) => "1/3 Flow Warmup (Soft Ramp)…",
+            (Self::Stabilizing, true) => "2/3 유동 안정화·수렴 확인 중…",
+            (Self::Stabilizing, false) => "2/3 Stabilizing Flow…",
+            (Self::TimeAveraging, true) => "3/3 정밀 시간 평균화 수집 중…",
+            (Self::TimeAveraging, false) => "3/3 Collecting Time-Averaged Stats…",
+            (Self::Completed, true) => "✅ 자동 해석 완료!",
+            (Self::Completed, false) => "✅ Auto-Solve Complete!",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct AutoSolveState {
+    pub phase: AutoSolvePhase,
+    pub start_step: u64,
+    pub warmup_target: u64,
+    pub stabilize_target: u64,
+    pub avg_target: u64,
+    pub washout_reset_done: bool,
+}
+
+impl AutoSolveState {
+    pub fn new(current_step: u64, grid: GridPreset) -> Self {
+        let (w, s, a) = match grid {
+            GridPreset::Fast => (36, 90, 140),
+            GridPreset::Standard | GridPreset::Custom => (40, 110, 170),
+            GridPreset::Fine => (44, 130, 200),
+            GridPreset::Ultra => (48, 150, 220),
+        };
+        Self {
+            phase: AutoSolvePhase::Warmup,
+            start_step: current_step,
+            warmup_target: current_step + w,
+            stabilize_target: current_step + s,
+            avg_target: current_step + a,
+            washout_reset_done: false,
+        }
+    }
+
+    pub fn progress(&self, current_step: u64) -> f32 {
+        let span = self.avg_target.saturating_sub(self.start_step).max(1) as f32;
+        let done = current_step.saturating_sub(self.start_step) as f32;
+        (done / span).clamp(0.0, 1.0)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct BaselineSnapshot {
+    pub label: String,
+    pub grid_label: String,
+    pub max_speed_m_s: f32,
+    pub pressure_drop_pa: f32,
+    pub drag_coeff_cd: f32,
+    pub dead_zone_pct: f32,
+    pub mean_species_ppm: f32,
+    pub max_temp_c: f32,
+    pub fan_flow_cfm: f32,
+}
+
+impl BaselineSnapshot {
+    pub fn capture(project: &Project, summary: &SimulationSummary, ko: bool) -> Self {
+        Self {
+            label: project.name.clone(),
+            grid_label: format!(
+                "{} ({}×{}×{})",
+                project.domain.grid_preset.label(ko),
+                summary.grid_dims[0],
+                summary.grid_dims[1],
+                summary.grid_dims[2]
+            ),
+            max_speed_m_s: summary.max_velocity_m_s,
+            pressure_drop_pa: summary.pressure_drop_pa,
+            drag_coeff_cd: summary.drag_coeff_cd,
+            dead_zone_pct: summary.dead_zone_pct,
+            mean_species_ppm: summary.mean_species_ppm,
+            max_temp_c: summary.max_temp_c,
+            fan_flow_cfm: summary.fan_flow_cfm,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,7 +184,7 @@ impl WizardStep {
             (Self::FluidDomain, false) => "2. Fluid",
             (Self::BoundaryFlow, true) => "3. 경계·유동원",
             (Self::BoundaryFlow, false) => "3. Flow BCs",
-            (Self::PhysicsSolver, true) => "4. 난류·다상",
+            (Self::PhysicsSolver, true) => "4. 난류·열·다상",
             (Self::PhysicsSolver, false) => "4. Physics",
             (Self::RunMonitor, true) => "5. 실행·센서",
             (Self::RunMonitor, false) => "5. Run",
@@ -108,6 +225,13 @@ pub enum UiAction {
     ExportProbeHistoryCsv,
     CancelWorker,
     FixMmToMeters,
+    FixExpandDomain,
+    ApplyGoalWizard,
+    StartAutoSolve,
+    CancelAutoSolve,
+    WarmStartRefine(GridPreset),
+    SaveBaselineA,
+    ClearBaselineA,
     MarkGeomDirty,
     CheckForUpdates { silent: bool },
     StartUpdateInstall,
@@ -166,12 +290,21 @@ impl MobileTab {
 }
 
 pub struct UiState {
+    pub easy_mode: bool,
+    pub easy_step: EasyStep,
     pub step: WizardStep,
     pub lang: Language,
     pub dark: bool,
     pub running: bool,
     pub steps_per_frame: usize,
     pub show_sidebar: bool,
+    pub goal_wizard_open: bool,
+    pub wizard_goal: SimulationGoal,
+    pub wizard_dir: FlowDirection,
+    pub wizard_speed: f32,
+    pub wizard_quality: GridPreset,
+    pub auto_solve: Option<AutoSolveState>,
+    pub baseline_a: Option<BaselineSnapshot>,
     pub kreate_session_addr: String,
     pub kreate_session_key: String,
     pub kreate_session_active: bool,
@@ -218,17 +351,26 @@ pub struct UiState {
 impl Default for UiState {
     fn default() -> Self {
         Self {
+            easy_mode: true,
+            easy_step: EasyStep::ModelGoal,
             step: WizardStep::ModelKreate,
             lang: Language::Ko,
             dark: true,
             running: true,
             steps_per_frame: 3,
             show_sidebar: true,
+            goal_wizard_open: false,
+            wizard_goal: SimulationGoal::WindTunnel,
+            wizard_dir: FlowDirection::PlusX,
+            wizard_speed: SimulationGoal::WindTunnel.default_speed(),
+            wizard_quality: GridPreset::Standard,
+            auto_solve: None,
+            baseline_a: None,
             kreate_session_addr: "127.0.0.1:7878".into(),
             kreate_session_key: String::new(),
             kreate_session_active: false,
             kreate_status: String::new(),
-            status_banner: "프리셋이 준비되었습니다 — '실행' 중 실시간 3D 유동이 계산됩니다.".into(),
+            status_banner: "프리셋이 준비되었습니다 — '원클릭 자동 해석' 또는 실시간 3D 유동을 확인하세요.".into(),
             active_help: None,
             expr_buf: String::new(),
             bridge_port: None,
@@ -365,6 +507,11 @@ pub fn draw_shell(
         draw_update_modal(ui.ctx(), pal, state, actions, ko, total_w);
     }
 
+    // Optional Goal-Based 3-Question CAD Auto-Setup Wizard Modal
+    if state.goal_wizard_open {
+        draw_goal_wizard_modal(ui.ctx(), pal, state, actions, ko, total_w);
+    }
+
     viewport_rect
 }
 
@@ -427,14 +574,50 @@ fn draw_desktop_shell(
                         actions.push(UiAction::CheckForUpdates { silent: false });
                     }
                 }
-                ui.label(
-                    RichText::new(if ko { "3D 유체 시뮬레이터" } else { "3D Fluid CFD" })
-                        .size(12.5)
-                        .color(pal.text_muted),
-                );
                 ui.separator();
 
-                // Play / Pause + Step + Reset + Undo / Redo
+                // Easy Mode ↔ Pro Mode Segmented Pill
+                let easy_btn = egui::Button::new(
+                    RichText::new(if ko { "✨ 간편" } else { "✨ Easy" })
+                        .size(11.5)
+                        .strong()
+                        .color(if state.easy_mode { Color32::WHITE } else { pal.text_muted }),
+                )
+                .fill(if state.easy_mode { pal.accent } else { pal.bg_card })
+                .corner_radius(CornerRadius::same(10));
+                if ui
+                    .add(easy_btn)
+                    .on_hover_text(if ko {
+                        "비전문가용 3단계 간편 모드 (자동 설정 · 원클릭 해석 · 생활 단위 번역)"
+                    } else {
+                        "3-Step Easy Mode (Goal Wizard · 1-Click Auto-Solve · Plain-Language Metrics)"
+                    })
+                    .clicked()
+                {
+                    state.easy_mode = true;
+                }
+                let pro_btn = egui::Button::new(
+                    RichText::new(if ko { "⚙ 전문가" } else { "⚙ Pro" })
+                        .size(11.5)
+                        .strong()
+                        .color(if !state.easy_mode { Color32::WHITE } else { pal.text_muted }),
+                )
+                .fill(if !state.easy_mode { pal.accent } else { pal.bg_card })
+                .corner_radius(CornerRadius::same(10));
+                if ui
+                    .add(pro_btn)
+                    .on_hover_text(if ko {
+                        "전문가용 6단계 CFD 워크벤치 (WALE LES · 경계조건 · 라인 레이크 · 파라메트릭 스윕)"
+                    } else {
+                        "6-Step Pro CFD Workbench (WALE LES · Full BCs · Line Rake · Parametric Sweep)"
+                    })
+                    .clicked()
+                {
+                    state.easy_mode = false;
+                }
+                ui.separator();
+
+                // Play / Pause + Auto-Solve + Step + Reset + Undo / Redo
                 let run_btn = if state.running {
                     egui::Button::new(
                         RichText::new(if ko { "⏸ 일시정지" } else { "⏸ Pause" })
@@ -452,8 +635,29 @@ fn draw_desktop_shell(
                 };
                 if ui.add(run_btn).clicked() {
                     state.running = !state.running;
+                    if !state.running {
+                        state.auto_solve = None;
+                    }
                 }
-                if ui.button(if ko { "+50 스텝" } else { "+50 Steps" }).clicked() {
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(if ko { "🪄 자동 설정" } else { "🪄 Auto-Setup" })
+                                .size(11.5)
+                                .color(pal.text),
+                        )
+                        .fill(pal.bg_card),
+                    )
+                    .on_hover_text(if ko {
+                        "3가지 질문으로 유동 방향·속도·물성·격자를 자동 설정합니다"
+                    } else {
+                        "3-question Goal-Based CAD Auto-Setup Wizard"
+                    })
+                    .clicked()
+                {
+                    state.goal_wizard_open = true;
+                }
+                if !state.easy_mode && ui.button(if ko { "+50 스텝" } else { "+50 Steps" }).clicked() {
                     actions.push(UiAction::StepOnce(50));
                 }
                 if ui.button(if ko { "↺ 초기화" } else { "↺ Reset" }).clicked() {
@@ -479,7 +683,7 @@ fn draw_desktop_shell(
                 // Quick Preset Picker
                 egui::ComboBox::from_id_salt("top_preset")
                     .selected_text(format!("📦 {}", project.name))
-                    .width(240.0)
+                    .width(210.0)
                     .show_ui(ui, |ui| {
                         for p in list_presets() {
                             let title = if ko { p.title_ko } else { p.title_en };
@@ -497,7 +701,7 @@ fn draw_desktop_shell(
                     actions.push(UiAction::SaveProjectDialog);
                 }
                 if ui
-                    .button(if ko { "🔗 Kreate 가져오기" } else { "🔗 Pull Kreate" })
+                    .button(if ko { "🔗 Kreate" } else { "🔗 Kreate" })
                     .on_hover_text(if ko {
                         "실행 중인 Kreate의 3D 모델을 즉시 불러옵니다"
                     } else {
@@ -603,6 +807,26 @@ fn draw_desktop_shell(
                     .size(11.5)
                     .color(pal.text_muted),
                 );
+                if summary.steps > 0 {
+                    ui.separator();
+                    let conf_col = if summary.confidence_pct >= 80.0 {
+                        pal.safe
+                    } else if summary.confidence_pct >= 55.0 {
+                        pal.caution
+                    } else {
+                        pal.text_muted
+                    };
+                    ui.label(
+                        RichText::new(if ko {
+                            format!("신뢰도 {:.0}%", summary.confidence_pct)
+                        } else {
+                            format!("Confidence {:.0}%", summary.confidence_pct)
+                        })
+                        .strong()
+                        .size(11.5)
+                        .color(conf_col),
+                    );
+                }
                 if summary.converged {
                     ui.separator();
                     ui.label(
@@ -628,7 +852,7 @@ fn draw_desktop_shell(
             });
         });
 
-    // 3. Left Guided 6-Step Sidebar
+    // 3. Left Guided Sidebar (3-Step Easy Mode OR 6-Step Pro Mode)
     egui::Panel::left("kflow_wizard_panel")
         .resizable(true)
         .default_size(355.0)
@@ -641,47 +865,78 @@ fn draw_desktop_shell(
                 .stroke(Stroke::new(1.0, pal.border)),
         )
         .show(ui, |ui| {
-            // 6-step navigation pills (2 rows of 3)
-            egui::Grid::new("wizard_nav_grid")
-                .num_columns(3)
-                .spacing([4.0, 4.0])
-                .show(ui, |ui| {
-                    for (i, step) in WizardStep::ALL.iter().enumerate() {
-                        let active = state.step == *step;
-                        let btn = egui::Button::new(
-                            RichText::new(step.label(ko))
-                                .size(12.0)
-                                .color(if active { Color32::WHITE } else { pal.text }),
-                        )
-                        .fill(if active { pal.accent } else { pal.bg_card })
-                        .min_size(Vec2::new(98.0, 26.0));
-                        if ui.add(btn).clicked() {
-                            state.step = *step;
+            if state.easy_mode {
+                // 3-step clean Easy Mode navigation pills
+                egui::Grid::new("easy_nav_grid")
+                    .num_columns(3)
+                    .spacing([4.0, 4.0])
+                    .show(ui, |ui| {
+                        for step in EasyStep::ALL {
+                            let active = state.easy_step == step;
+                            let btn = egui::Button::new(
+                                RichText::new(step.label(ko))
+                                    .size(12.5)
+                                    .strong()
+                                    .color(if active { Color32::WHITE } else { pal.text }),
+                            )
+                            .fill(if active { pal.accent } else { pal.bg_card })
+                            .min_size(Vec2::new(102.0, 30.0));
+                            if ui.add(btn).clicked() {
+                                state.easy_step = step;
+                            }
                         }
-                        if i % 3 == 2 {
-                            ui.end_row();
+                        ui.end_row();
+                    });
+                ui.add_space(6.0);
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        draw_easy_sidebar(ui, pal, state, project, view, summary, actions, ko);
+                    });
+            } else {
+                // 6-step Pro navigation pills (2 rows of 3)
+                egui::Grid::new("wizard_nav_grid")
+                    .num_columns(3)
+                    .spacing([4.0, 4.0])
+                    .show(ui, |ui| {
+                        for (i, step) in WizardStep::ALL.iter().enumerate() {
+                            let active = state.step == *step;
+                            let btn = egui::Button::new(
+                                RichText::new(step.label(ko))
+                                    .size(12.0)
+                                    .color(if active { Color32::WHITE } else { pal.text }),
+                            )
+                            .fill(if active { pal.accent } else { pal.bg_card })
+                            .min_size(Vec2::new(98.0, 26.0));
+                            if ui.add(btn).clicked() {
+                                state.step = *step;
+                            }
+                            if i % 3 == 2 {
+                                ui.end_row();
+                            }
                         }
-                    }
-                });
-            ui.add_space(6.0);
-            ui.separator();
+                    });
+                ui.add_space(6.0);
+                ui.separator();
 
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    draw_active_wizard_step(
-                        ui,
-                        pal,
-                        state,
-                        project,
-                        view,
-                        summary,
-                        history,
-                        probe_history,
-                        actions,
-                        ko,
-                    );
-                });
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        draw_active_wizard_step(
+                            ui,
+                            pal,
+                            state,
+                            project,
+                            view,
+                            summary,
+                            history,
+                            probe_history,
+                            actions,
+                            ko,
+                        );
+                    });
+            }
         });
 
     // 4. Central 3D Interactive Viewport + Floating HUD + Colorbar + Probe Card
@@ -1909,6 +2164,36 @@ fn draw_mobile_overflow_menu(
                         .clicked()
                     };
 
+                    if item(
+                        ui,
+                        if ko {
+                            "🪄 목적별 자동 설정 마법사"
+                        } else {
+                            "🪄 Goal Auto-Setup Wizard"
+                        },
+                    ) {
+                        state.goal_wizard_open = true;
+                        state.mobile_menu_open = false;
+                    }
+                    if item(
+                        ui,
+                        if state.easy_mode {
+                            if ko {
+                                "⚙ 전문가 모드 (6단계)로 전환"
+                            } else {
+                                "⚙ Switch to Pro Mode"
+                            }
+                        } else if ko {
+                            "✨ 간편 모드 (3단계)로 전환"
+                        } else {
+                            "✨ Switch to Easy Mode"
+                        },
+                    ) {
+                        state.easy_mode = !state.easy_mode;
+                        state.mobile_menu_open = false;
+                    }
+                    ui.add_space(2.0);
+
                     ui.horizontal(|ui| {
                         if ui
                             .add_enabled(
@@ -2483,10 +2768,41 @@ fn draw_step_model_kreate(
                     {
                         actions.push(UiAction::FixMmToMeters);
                     }
+                    if w.suggest_expand_domain
+                        && ui
+                            .small_button(if ko {
+                                "📐 원클릭 풍동 영역 자동 확장"
+                            } else {
+                                "📐 1-Click Expand Wind-Tunnel Domain"
+                            })
+                            .clicked()
+                    {
+                        actions.push(UiAction::FixExpandDomain);
+                    }
                 }
             });
         ui.add_space(6.0);
     }
+
+    if ui
+        .add_sized(
+            [ui.available_width(), 30.0],
+            egui::Button::new(
+                RichText::new(if ko {
+                    "🪄 목적별 CAD 자동 설정 마법사 (3질문)"
+                } else {
+                    "🪄 Goal-Based CAD Auto-Setup Wizard"
+                })
+                .strong()
+                .color(Color32::WHITE),
+            )
+            .fill(pal.accent),
+        )
+        .clicked()
+    {
+        state.goal_wizard_open = true;
+    }
+    ui.add_space(6.0);
 
     card(ui, pal, if ko { "🔗 Kreate 실시간 양방향 연동" } else { "🔗 Kreate Live Integration" }, Some("kreate_link"), state, |ui, state| {
         ui.horizontal_wrapped(|ui| {
@@ -3368,6 +3684,55 @@ fn draw_step_physics(
     });
 
     ui.add_space(6.0);
+    card(ui, pal, if ko { "🔥 열전달 · 자연대류 부력 (Boussinesq)" } else { "🔥 Thermal Transport & Buoyancy" }, None, state, |ui, _| {
+        dirty |= ui
+            .checkbox(
+                &mut project.domain.thermal_enabled,
+                if ko {
+                    "3D 온도장 + 열부력 상승기류 해석 켜기"
+                } else {
+                    "Enable 3D Thermal & Natural Convection Buoyancy"
+                },
+            )
+            .changed();
+        if project.domain.thermal_enabled {
+            ui.horizontal(|ui| {
+                ui.label(if ko { "주위 공기 온도" } else { "Ambient Temp" });
+                dirty |= ui
+                    .add(
+                        egui::DragValue::new(&mut project.domain.ambient_temp_c)
+                            .speed(0.5)
+                            .range(-40.0..=120.0)
+                            .suffix(" °C"),
+                    )
+                    .changed();
+            });
+            ui.horizontal(|ui| {
+                ui.label(if ko { "발열 부품 표면 온도" } else { "Heat Source Temp" });
+                dirty |= ui
+                    .add(
+                        egui::DragValue::new(&mut project.domain.heat_source_temp_c)
+                            .speed(1.0)
+                            .range(-20.0..=300.0)
+                            .suffix(" °C"),
+                    )
+                    .changed();
+            });
+            ui.horizontal(|ui| {
+                ui.label(if ko { "열팽창 계수 β" } else { "Thermal β" });
+                dirty |= ui
+                    .add(
+                        egui::DragValue::new(&mut project.domain.thermal_expansion_beta)
+                            .speed(0.0002)
+                            .range(0.0..=0.02)
+                            .suffix(" 1/K"),
+                    )
+                    .changed();
+            });
+        }
+    });
+
+    ui.add_space(6.0);
     card(ui, pal, if ko { "🎯 자동 수렴 정지 (Auto-Stop)" } else { "🎯 Auto-Convergence Stopping" }, Some("convergence"), state, |ui, _| {
         ui.checkbox(
             &mut project.domain.auto_stop_converged,
@@ -3402,6 +3767,11 @@ fn draw_step_run_monitor(
     actions: &mut Vec<UiAction>,
     ko: bool,
 ) {
+    draw_auto_solve_widget(ui, pal, state, project, summary, actions, ko);
+    ui.add_space(6.0);
+    draw_warm_start_widget(ui, pal, project, summary, actions, ko);
+    ui.add_space(6.0);
+
     card(ui, pal, if ko { "▶ 실시간 솔버 제어" } else { "▶ Live Solver Control" }, None, state, |ui, state| {
         ui.horizontal(|ui| {
             let lbl = if state.running {
@@ -3413,6 +3783,9 @@ fn draw_step_run_monitor(
             };
             if ui.button(lbl).clicked() {
                 state.running = !state.running;
+                if !state.running {
+                    state.auto_solve = None;
+                }
             }
             if ui.button("+100").clicked() {
                 actions.push(UiAction::StepOnce(100));
@@ -3572,27 +3945,12 @@ fn draw_step_results(
     actions: &mut Vec<UiAction>,
     ko: bool,
 ) {
-    // 1. Plain-Language Fluid Verdict Card
-    let v_col = verdict_color(summary.overall_verdict, pal);
-    Frame::NONE
-        .fill(v_col.linear_multiply(0.14))
-        .stroke(Stroke::new(1.5, v_col))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::same(10))
-        .show(ui, |ui| {
-            ui.label(
-                RichText::new(format!("●  {}", summary.overall_verdict.label(ko)))
-                    .strong()
-                    .size(15.0)
-                    .color(v_col),
-            );
-            ui.add_space(3.0);
-            ui.label(if ko {
-                &summary.headline_ko
-            } else {
-                &summary.headline_en
-            });
-        });
+    // 1. Plain-Language Fluid Verdict + Confidence Score Card
+    draw_confidence_verdict_card(ui, pal, summary, ko);
+
+    ui.add_space(6.0);
+    // 1b. 1-Click A/B Baseline Design Comparison
+    draw_ab_compare_card(ui, pal, state, project, summary, actions, ko);
 
     ui.add_space(6.0);
     card(ui, pal, if ko { "📊 핵심 유체 공학 지표" } else { "📊 Fluid Engineering KPIs" }, Some("pressure_drop"), state, |ui, _| {
@@ -3607,10 +3965,14 @@ fn draw_step_results(
                     ui.end_row();
                 };
                 row(if ko { "최대 유속 |u|_max" } else { "Max Speed" }, format!("{:.2} m/s", summary.max_velocity_m_s));
+                row(if ko { "체감 유속 환산" } else { "Real-World Speed" }, speed_realworld_hint(summary.max_velocity_m_s, ko));
                 row(if ko { "평균 유속 |u|_mean" } else { "Mean Speed" }, format!("{:.2} m/s", summary.mean_velocity_m_s));
                 row(if ko { "정압 강하 ΔP" } else { "Pressure Drop" }, format!("{:.2} Pa", summary.pressure_drop_pa));
                 row(if ko { "정압 범위 (min/max)" } else { "Pressure (min/max)" }, format!("{:.1} / {:.1} Pa", summary.min_pressure_pa, summary.max_pressure_pa));
                 row("Cd / Cl", format!("{:.3} / {:.3}", summary.drag_coeff_cd, summary.lift_coeff_cl));
+                if summary.drag_coeff_cd > 0.01 {
+                    row(if ko { "공력 수준 비교" } else { "Aero Benchmark" }, cd_realworld_hint(summary.drag_coeff_cd, ko).to_string());
+                }
                 row(if ko { "공력 힘 (Fx / Fz)" } else { "Aero Force (Fx/Fz)" }, format!("{:.3} / {:.3} N", summary.aero_force_n[0], summary.aero_force_n[2]));
                 row("Reynolds (Re)", format!("{:.0}", summary.reynolds_number));
                 if summary.fan_flow_cfm > 0.05 {
@@ -3625,9 +3987,16 @@ fn draw_step_results(
                         format!("{:.0} / {:.0} ppm", summary.mean_species_ppm, summary.peak_species_ppm),
                     );
                 }
+                if project.domain.thermal_enabled {
+                    row(
+                        if ko { "온도 평균 / 최고" } else { "Temp Mean / Peak" },
+                        format!("{:.1} / {:.1} °C", summary.mean_temp_c, summary.max_temp_c),
+                    );
+                }
                 row(if ko { "환기 ACH / 공기연령" } else { "ACH / Air Age" }, format!("{:.1} / {:.1} s", summary.air_changes_per_hour, summary.mean_air_age_s));
                 row(if ko { "정체 구역 (Dead-zone)" } else { "Dead-zone %" }, format!("{:.1} %", summary.dead_zone_pct));
                 row(if ko { "벽면 y+ / 최대 τ_w" } else { "Wall y+ / Max WSS" }, format!("{:.1} / {:.3} Pa", summary.mean_y_plus, summary.max_wss_pa));
+                row(if ko { "격자 품질 평가" } else { "Grid Quality" }, if ko { summary.grid_quality_ko.clone() } else { summary.grid_quality_en.clone() });
                 row(if ko { "질량 보존 오차" } else { "Mass Bal. Err" }, format!("{:.1} %", summary.mass_balance_err_pct));
             });
         ui.add_space(4.0);
@@ -4910,4 +5279,1071 @@ fn draw_line_rake_chart(
         pal.text_muted,
     );
 }
+
+/// Non-expert 3-step guided sidebar (`1. 모델·목적` → `2. 유동·품질` → `3. 결과·비교`)
+/// hiding raw CFD jargon while powering the exact same commercial WALE LES / Bouzidi / Thermal solver.
+#[allow(clippy::too_many_arguments)]
+fn draw_easy_sidebar(
+    ui: &mut egui::Ui,
+    pal: Palette,
+    state: &mut UiState,
+    project: &mut Project,
+    view: &mut ViewportSettings,
+    summary: &SimulationSummary,
+    actions: &mut Vec<UiAction>,
+    ko: bool,
+) {
+    match state.easy_step {
+        EasyStep::ModelGoal => {
+            // Pre-flight diagnostics with 1-click fixes
+            let diags = project.diagnose_setup();
+            if !diags.is_empty() {
+                Frame::NONE
+                    .fill(pal.caution.linear_multiply(0.14))
+                    .stroke(Stroke::new(1.2, pal.caution))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same(9))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            RichText::new(if ko {
+                                "⚠ 자동 모델 점검 안내"
+                            } else {
+                                "⚠ Pre-Flight Check"
+                            })
+                            .strong()
+                            .size(12.5)
+                            .color(pal.caution),
+                        );
+                        for w in &diags {
+                            let col = match w.severity {
+                                WarningSeverity::Warning => pal.caution,
+                                WarningSeverity::Info => pal.accent,
+                            };
+                            let msg = if ko { &w.message_ko } else { &w.message_en };
+                            ui.label(RichText::new(format!("• {msg}")).size(11.5).color(col));
+                            if w.suggest_mm_to_m
+                                && ui
+                                    .small_button(if ko {
+                                        "🔧 원클릭 mm → m 보정"
+                                    } else {
+                                        "🔧 1-Click mm → m Fix"
+                                    })
+                                    .clicked()
+                            {
+                                actions.push(UiAction::FixMmToMeters);
+                            }
+                            if w.suggest_expand_domain
+                                && ui
+                                    .small_button(if ko {
+                                        "📐 원클릭 풍동 영역 자동 확장"
+                                    } else {
+                                        "📐 1-Click Expand Domain"
+                                    })
+                                    .clicked()
+                            {
+                                actions.push(UiAction::FixExpandDomain);
+                            }
+                        }
+                    });
+                ui.add_space(6.0);
+            }
+
+            // Hero Goal-Based Auto-Setup Card
+            card(
+                ui,
+                pal,
+                if ko { "🪄 무엇을 분석하고 싶으신가요?" } else { "🪄 What Do You Want to Simulate?" },
+                None,
+                state,
+                |ui, state| {
+                    ui.label(
+                        RichText::new(if ko {
+                            "3D 모델을 열거나 프리셋을 고른 뒤, 목적만 선택하면 유동·경계·격자가 자동 설정됩니다."
+                        } else {
+                            "Open any 3D model or pick a preset — choose your goal and KFlow configures boundaries, fluid, and mesh automatically."
+                        })
+                        .size(11.5)
+                        .color(pal.text_muted),
+                    );
+                    ui.add_space(6.0);
+                    if ui
+                        .add_sized(
+                            [ui.available_width(), 34.0],
+                            egui::Button::new(
+                                RichText::new(if ko {
+                                    "🪄 3질문 목적별 자동 설정 열기"
+                                } else {
+                                    "🪄 Open 3-Question Auto-Setup"
+                                })
+                                .strong()
+                                .size(13.0)
+                                .color(Color32::WHITE),
+                            )
+                            .fill(pal.accent),
+                        )
+                        .clicked()
+                    {
+                        state.goal_wizard_open = true;
+                    }
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button(if ko { "📂 3D CAD 열기…" } else { "📂 Open CAD…" })
+                            .clicked()
+                        {
+                            actions.push(UiAction::OpenFileDialog);
+                        }
+                        if ui
+                            .button(if ko { "🔗 Kreate 불러오기" } else { "🔗 Pull Kreate" })
+                            .clicked()
+                        {
+                            actions.push(UiAction::KreateImportLive {
+                                selected_only: false,
+                            });
+                        }
+                    });
+                },
+            );
+
+            ui.add_space(6.0);
+            card(
+                ui,
+                pal,
+                if ko { "⚡ 원클릭 예제 바로 체험" } else { "⚡ 1-Click Starter Scenarios" },
+                None,
+                state,
+                |ui, _| {
+                    for p in list_presets() {
+                        let selected = project.preset_id.as_deref() == Some(p.id);
+                        let title = if ko { p.title_ko } else { p.title_en };
+                        let sub = if ko { p.subtitle_ko } else { p.subtitle_en };
+                        Frame::NONE
+                            .fill(if selected {
+                                pal.accent.linear_multiply(0.18)
+                            } else {
+                                pal.bg_panel
+                            })
+                            .stroke(Stroke::new(
+                                1.0,
+                                if selected { pal.accent } else { pal.border },
+                            ))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::same(7))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                if ui
+                                    .add(
+                                        egui::Button::new(RichText::new(title).strong().size(12.5))
+                                            .frame(false),
+                                    )
+                                    .clicked()
+                                {
+                                    actions.push(UiAction::LoadPreset(p.id.to_string()));
+                                }
+                                ui.label(RichText::new(sub).size(11.0).color(pal.text_muted));
+                            });
+                        ui.add_space(3.0);
+                    }
+                },
+            );
+
+            ui.add_space(6.0);
+            if ui
+                .add_sized(
+                    [ui.available_width(), 32.0],
+                    egui::Button::new(
+                        RichText::new(if ko {
+                            "다음 단계: 2. 유동·품질 설정 →"
+                        } else {
+                            "Next: 2. Flow & Quality →"
+                        })
+                        .strong(),
+                    ),
+                )
+                .clicked()
+            {
+                state.easy_step = EasyStep::FlowQuality;
+            }
+        }
+
+        EasyStep::FlowQuality => {
+            // 1-Click Auto-Solve Hero Widget
+            draw_auto_solve_widget(ui, pal, state, project, summary, actions, ko);
+            ui.add_space(6.0);
+
+            // Plain-Language Flow Speed & Thermal Controls
+            let mut dirty = false;
+            card(
+                ui,
+                pal,
+                if ko { "💨 바람 · 유체 속도 & 발열" } else { "💨 Flow Speed & Heat Source" },
+                None,
+                state,
+                |ui, _| {
+                    // Find first VelocityInlet face for intuitive single-slider speed adjustment
+                    let mut current_inlet: Option<(FaceId, [f32; 3], f32)> = None;
+                    for f in FaceId::ALL {
+                        if let FaceBoundary::VelocityInlet { velocity } =
+                            *project.domain.boundaries.get(f)
+                        {
+                            let mag = (velocity[0] * velocity[0]
+                                + velocity[1] * velocity[1]
+                                + velocity[2] * velocity[2])
+                            .sqrt();
+                            current_inlet = Some((f, velocity, mag));
+                            break;
+                        }
+                    }
+                    if let Some((inlet_face, orig_v, mut spd)) = current_inlet {
+                        ui.horizontal(|ui| {
+                            ui.label(if ko { "유입 속도" } else { "Flow Speed" });
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut spd, 0.2..=40.0)
+                                        .suffix(" m/s")
+                                        .logarithmic(true),
+                                )
+                                .changed()
+                            {
+                                let dir = if orig_v[0].abs() + orig_v[1].abs() + orig_v[2].abs()
+                                    > 1e-4
+                                {
+                                    let inv = 1.0
+                                        / (orig_v[0] * orig_v[0]
+                                            + orig_v[1] * orig_v[1]
+                                            + orig_v[2] * orig_v[2])
+                                        .sqrt()
+                                        .max(1e-6);
+                                    [orig_v[0] * inv, orig_v[1] * inv, orig_v[2] * inv]
+                                } else {
+                                    [1.0, 0.0, 0.0]
+                                };
+                                *project.domain.boundaries.get_mut(inlet_face) =
+                                    FaceBoundary::VelocityInlet {
+                                        velocity: [dir[0] * spd, dir[1] * spd, dir[2] * spd],
+                                    };
+                                dirty = true;
+                            }
+                        });
+                        ui.label(
+                            RichText::new(format!("↳ {}", speed_realworld_hint(spd, ko)))
+                                .size(11.5)
+                                .color(pal.accent),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new(if ko {
+                                "현재 시나리오는 팬·중력·자연대류 구동 방식입니다."
+                            } else {
+                                "This scenario is driven by fan, gravity, or thermal buoyancy."
+                            })
+                            .size(11.5)
+                            .color(pal.text_muted),
+                        );
+                    }
+
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+                    let prev_th = project.domain.thermal_enabled;
+                    dirty |= ui
+                        .checkbox(
+                            &mut project.domain.thermal_enabled,
+                            if ko {
+                                "🔥 발열·자연대류(열상승) 시뮬레이션 켜기"
+                            } else {
+                                "🔥 Enable Heat-Source Natural Convection"
+                            },
+                        )
+                        .changed();
+                    if project.domain.thermal_enabled {
+                        if !prev_th {
+                            view.field = FieldKind::TemperatureC;
+                            view.colormap = ColormapKind::Inferno;
+                        }
+                        ui.horizontal(|ui| {
+                            ui.label(if ko { "발열체 온도" } else { "Heater Temp" });
+                            dirty |= ui
+                                .add(
+                                    egui::Slider::new(&mut project.domain.heat_source_temp_c, 25.0..=150.0)
+                                        .suffix(" °C"),
+                                )
+                                .changed();
+                        });
+                    }
+                },
+            );
+
+            ui.add_space(6.0);
+            // Plain-Language Grid Quality Selector + Multi-Grid Warm-Start
+            card(
+                ui,
+                pal,
+                if ko { "🎯 해석 정밀도 (격자 해상도)" } else { "🎯 Simulation Accuracy" },
+                None,
+                state,
+                |ui, _| {
+                    let presets = [
+                        (
+                            GridPreset::Fast,
+                            "⚡ 빠름 (초안)",
+                            "⚡ Fast (Draft)",
+                            "수 초 내 전체 흐름 미리보기",
+                            "Instant flow preview in seconds",
+                        ),
+                        (
+                            GridPreset::Standard,
+                            "⚖ 표준 (권장)",
+                            "⚖ Standard (Balanced)",
+                            "일반 설계 검토·비교용 균형 품질",
+                            "Balanced speed & engineering accuracy",
+                        ),
+                        (
+                            GridPreset::Fine,
+                            "🔬 정밀 (상용급)",
+                            "🔬 Fine (High-Detail)",
+                            "와류·경계층·항력 정밀 검증",
+                            "Sharp wakes, drag & boundary layers",
+                        ),
+                        (
+                            GridPreset::Ultra,
+                            "💎 초정밀 (최종)",
+                            "💎 Ultra (Final)",
+                            "최종 리포트·발표용 고해상도",
+                            "Highest fidelity for final reports",
+                        ),
+                    ];
+                    for (gp, lko, len, dko, den) in presets {
+                        let sel = project.domain.grid_preset == gp;
+                        let frame = Frame::NONE
+                            .fill(if sel {
+                                pal.accent.linear_multiply(0.18)
+                            } else {
+                                pal.bg_panel
+                            })
+                            .stroke(Stroke::new(1.0, if sel { pal.accent } else { pal.border }))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::symmetric(8, 5));
+                        frame.show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(if ko { lko } else { len })
+                                            .strong()
+                                            .size(12.0),
+                                    )
+                                    .frame(false),
+                                )
+                                .clicked()
+                            {
+                                project.domain.grid_preset = gp;
+                                dirty = true;
+                            }
+                            ui.label(
+                                RichText::new(if ko { dko } else { den })
+                                    .size(10.5)
+                                    .color(pal.text_muted),
+                            );
+                        });
+                        ui.add_space(3.0);
+                    }
+                },
+            );
+
+            ui.add_space(6.0);
+            draw_warm_start_widget(ui, pal, project, summary, actions, ko);
+
+            if dirty {
+                actions.push(UiAction::RebuildSolver);
+            }
+
+            ui.add_space(6.0);
+            if ui
+                .add_sized(
+                    [ui.available_width(), 32.0],
+                    egui::Button::new(
+                        RichText::new(if ko {
+                            "다음 단계: 3. 결과·A/B 비교 보기 →"
+                        } else {
+                            "Next: 3. Results & A/B Compare →"
+                        })
+                        .strong(),
+                    ),
+                )
+                .clicked()
+            {
+                state.easy_step = EasyStep::ResultsCompare;
+            }
+        }
+
+        EasyStep::ResultsCompare => {
+            draw_confidence_verdict_card(ui, pal, summary, ko);
+            ui.add_space(6.0);
+            draw_ab_compare_card(ui, pal, state, project, summary, actions, ko);
+            ui.add_space(6.0);
+
+            // Plain-Language Real-World Metric Summary Card
+            card(
+                ui,
+                pal,
+                if ko { "🌍 알기 쉬운 핵심 결과 요약" } else { "🌍 Plain-Language Summary" },
+                None,
+                state,
+                |ui, _| {
+                    let mut metric = |title: &str, big: String, sub: String| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(title).size(12.0).color(pal.text_muted));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(RichText::new(big).strong().monospace().size(13.0));
+                            });
+                        });
+                        if !sub.is_empty() {
+                            ui.label(RichText::new(format!("  ↳ {sub}")).size(11.0).color(pal.accent));
+                        }
+                        ui.add_space(3.0);
+                    };
+
+                    metric(
+                        if ko { "최고 바람/유속" } else { "Peak Flow Speed" },
+                        format!("{:.2} m/s", summary.max_velocity_m_s),
+                        speed_realworld_hint(summary.max_velocity_m_s, ko),
+                    );
+                    if summary.drag_coeff_cd > 0.01 {
+                        metric(
+                            if ko { "공기저항 계수 (Cd)" } else { "Drag Coeff (Cd)" },
+                            format!("{:.3}", summary.drag_coeff_cd),
+                            cd_realworld_hint(summary.drag_coeff_cd, ko).to_string(),
+                        );
+                    }
+                    metric(
+                        if ko { "압력 손실 (ΔP)" } else { "Pressure Drop (ΔP)" },
+                        format!("{:.1} Pa", summary.pressure_drop_pa),
+                        String::new(),
+                    );
+                    metric(
+                        if ko { "바람 정체 구역" } else { "Stagnant Dead-Zone" },
+                        format!("{:.1} %", summary.dead_zone_pct),
+                        if ko {
+                            if summary.dead_zone_pct < 20.0 {
+                                "전체적으로 유동이 고르게 순환됨".into()
+                            } else {
+                                "일부 모서리·후류에 정체 구역 존재".into()
+                            }
+                        } else if summary.dead_zone_pct < 20.0 {
+                            "Well-swept circulation throughout".into()
+                        } else {
+                            "Recirculation / stagnant pockets present".into()
+                        },
+                    );
+                    if project.domain.thermal_enabled {
+                        metric(
+                            if ko { "최고 / 평균 온도" } else { "Peak / Mean Temp" },
+                            format!("{:.1} / {:.1} °C", summary.max_temp_c, summary.mean_temp_c),
+                            if ko {
+                                format!("주위 {}°C 기준 상승폭 +{:.1}°C", project.domain.ambient_temp_c as i32, (summary.max_temp_c - project.domain.ambient_temp_c).max(0.0))
+                            } else {
+                                format!("+{:.1}°C above ambient", (summary.max_temp_c - project.domain.ambient_temp_c).max(0.0))
+                            },
+                        );
+                    }
+                    if project.domain.species_enabled {
+                        metric(
+                            if ko { "실내 CO₂ (평균)" } else { "Indoor CO₂ (Mean)" },
+                            format!("{:.0} ppm", summary.mean_species_ppm),
+                            if summary.mean_species_ppm <= 1000.0 {
+                                if ko { "쾌적 (ASHRAE 권장 1000 ppm 이하)" } else { "Comfortable (≤ 1000 ppm)" }.into()
+                            } else {
+                                if ko { "환기량 증대 권장 (> 1000 ppm)" } else { "Increase ventilation (> 1000 ppm)" }.into()
+                            },
+                        );
+                    }
+                    metric(
+                        if ko { "격자 품질" } else { "Grid Quality" },
+                        format!("{}×{}×{}", summary.grid_dims[0], summary.grid_dims[1], summary.grid_dims[2]),
+                        if ko { summary.grid_quality_ko.clone() } else { summary.grid_quality_en.clone() },
+                    );
+                },
+            );
+
+            ui.add_space(6.0);
+            draw_warm_start_widget(ui, pal, project, summary, actions, ko);
+
+            ui.add_space(6.0);
+            card(
+                ui,
+                pal,
+                if ko { "📄 보고서 · 데이터 내보내기" } else { "📄 Export Report & Data" },
+                None,
+                state,
+                |ui, state| {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button(if ko { "📝 보고서 (.md)" } else { "📝 Report (.md)" }).clicked() {
+                            actions.push(UiAction::ExportDialog("md"));
+                        }
+                        if ui.button("ParaView (.vti)").clicked() {
+                            actions.push(UiAction::ExportDialog("vti"));
+                        }
+                        if ui.button("CSV").clicked() {
+                            actions.push(UiAction::ExportDialog("csv"));
+                        }
+                    });
+                    ui.add_space(4.0);
+                    if ui
+                        .small_button(if ko {
+                            "⚙ 전문가 모드에서 상세 그래프·스윕 보기"
+                        } else {
+                            "⚙ Open Pro Mode for Line Rake & Sweeps"
+                        })
+                        .clicked()
+                    {
+                        state.easy_mode = false;
+                        state.step = WizardStep::ResultsReport;
+                    }
+                },
+            );
+        }
+    }
+}
+
+/// 3-Question Goal-Based CAD Auto-Setup Modal (`Q1: Goal`, `Q2: Direction & Speed`, `Q3: Accuracy`).
+fn draw_goal_wizard_modal(
+    ctx: &egui::Context,
+    pal: Palette,
+    state: &mut UiState,
+    actions: &mut Vec<UiAction>,
+    ko: bool,
+    total_w: f32,
+) {
+    let mut open = true;
+    let max_w = (total_w - 32.0).clamp(300.0, 520.0);
+    egui::Window::new(if ko {
+        "🪄 목적별 CAD 자동 설정 마법사"
+    } else {
+        "🪄 Goal-Based CAD Auto-Setup Wizard"
+    })
+    .open(&mut open)
+    .collapsible(false)
+    .resizable(false)
+    .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+    .show(ctx, |ui| {
+        ui.set_max_width(max_w);
+        ui.label(
+            RichText::new(if ko {
+                "전문 CFD 용어를 몰라도 3가지만 고르면 유동 영역·경계·물성·난류 모델이 자동 구성됩니다."
+            } else {
+                "Answer 3 simple questions — KFlow configures domain sizing, BCs, fluid properties, and LES automatically."
+            })
+            .size(12.0)
+            .color(pal.text_muted),
+        );
+        ui.add_space(8.0);
+
+        // Q1: Simulation Goal
+        ui.label(
+            RichText::new(if ko { "1️⃣ 무엇을 분석하나요?" } else { "1️⃣ What are you analyzing?" })
+                .strong()
+                .size(13.0),
+        );
+        ui.add_space(4.0);
+        for goal in SimulationGoal::ALL {
+            let sel = state.wizard_goal == goal;
+            let frame = Frame::NONE
+                .fill(if sel {
+                    pal.accent.linear_multiply(0.20)
+                } else {
+                    pal.bg_card
+                })
+                .stroke(Stroke::new(1.2, if sel { pal.accent } else { pal.border }))
+                .corner_radius(CornerRadius::same(7))
+                .inner_margin(Margin::symmetric(10, 6));
+            frame.show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let title = format!("{}  {}", goal.icon(), goal.label(ko));
+                if ui
+                    .add(egui::Button::new(RichText::new(title).strong().size(12.5)).frame(false))
+                    .clicked()
+                {
+                    state.wizard_goal = goal;
+                    state.wizard_speed = goal.default_speed();
+                }
+                ui.label(
+                    RichText::new(goal.description(ko))
+                        .size(11.0)
+                        .color(pal.text_muted),
+                );
+            });
+            ui.add_space(3.0);
+        }
+
+        ui.add_space(8.0);
+        // Q2: Flow Direction & Speed
+        ui.label(
+            RichText::new(if ko {
+                "2️⃣ 바람/유체 방향과 속도를 선택하세요"
+            } else {
+                "2️⃣ Flow Direction & Speed"
+            })
+            .strong()
+            .size(13.0),
+        );
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            for dir in FlowDirection::ALL {
+                let sel = state.wizard_dir == dir;
+                if ui
+                    .selectable_label(sel, dir.label(ko))
+                    .clicked()
+                {
+                    state.wizard_dir = dir;
+                }
+            }
+        });
+        ui.add_space(4.0);
+        if !matches!(
+            state.wizard_goal,
+            SimulationGoal::WaterFlow | SimulationGoal::ThermalCooling
+        ) {
+            ui.horizontal(|ui| {
+                ui.label(if ko { "속도" } else { "Speed" });
+                ui.add(
+                    egui::Slider::new(&mut state.wizard_speed, 0.2..=45.0)
+                        .suffix(" m/s")
+                        .logarithmic(true),
+                );
+            });
+            ui.label(
+                RichText::new(format!("↳ {}", speed_realworld_hint(state.wizard_speed, ko)))
+                    .size(11.5)
+                    .color(pal.accent),
+            );
+        } else if state.wizard_goal == SimulationGoal::ThermalCooling {
+            ui.label(
+                RichText::new(if ko {
+                    "↳ 자연대류(열부력 상승기류) 모드로 자동 구성됩니다 (주위 22°C, 발열체 70°C)."
+                } else {
+                    "↳ Configured for natural-convection rising thermal plume (22°C ambient, 70°C heated body)."
+                })
+                .size(11.5)
+                .color(pal.accent),
+            );
+        } else {
+            ui.label(
+                RichText::new(if ko {
+                    "↳ 중력 구동 자유표면(VOF) 물 흐름으로 자동 구성됩니다."
+                } else {
+                    "↳ Configured for gravity-driven VOF water free-surface flow."
+                })
+                .size(11.5)
+                .color(pal.accent),
+            );
+        }
+
+        ui.add_space(8.0);
+        // Q3: Quality Preset
+        ui.label(
+            RichText::new(if ko {
+                "3️⃣ 해석 품질을 선택하세요"
+            } else {
+                "3️⃣ Choose Quality Preset"
+            })
+            .strong()
+            .size(13.0),
+        );
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            for gp in [GridPreset::Fast, GridPreset::Standard, GridPreset::Fine] {
+                if ui
+                    .selectable_label(state.wizard_quality == gp, gp.label(ko))
+                    .clicked()
+                {
+                    state.wizard_quality = gp;
+                }
+            }
+        });
+
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if ui
+                .add_sized(
+                    [220.0, 34.0],
+                    egui::Button::new(
+                        RichText::new(if ko {
+                            "🚀 자동 설정 적용 & 해석 시작"
+                        } else {
+                            "🚀 Apply & Start Auto-Solve"
+                        })
+                        .strong()
+                        .color(Color32::WHITE),
+                    )
+                    .fill(pal.accent),
+                )
+                .clicked()
+            {
+                actions.push(UiAction::ApplyGoalWizard);
+            }
+            if ui.button(if ko { "취소" } else { "Cancel" }).clicked() {
+                state.goal_wizard_open = false;
+            }
+        });
+    });
+    if !open {
+        state.goal_wizard_open = false;
+    }
+}
+
+/// 1-Click Auto-Solve Hero Card (`Warmup → Stabilizing → TimeAveraging → Completed`).
+fn draw_auto_solve_widget(
+    ui: &mut egui::Ui,
+    pal: Palette,
+    state: &mut UiState,
+    project: &Project,
+    summary: &SimulationSummary,
+    actions: &mut Vec<UiAction>,
+    ko: bool,
+) {
+    let active_phase = state.auto_solve.as_ref().map(|a| (a.phase, a.progress(summary.steps)));
+    Frame::NONE
+        .fill(pal.accent.linear_multiply(0.12))
+        .stroke(Stroke::new(1.2, pal.accent))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::same(10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new(if ko {
+                    "🚀 원클릭 자동 해석 (Auto-Solve)"
+                } else {
+                    "🚀 1-Click Auto-Solve"
+                })
+                .strong()
+                .size(13.0)
+                .color(pal.accent),
+            );
+            if let Some((phase, prog)) = active_phase {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(phase.label(ko))
+                        .strong()
+                        .size(12.0)
+                        .color(if phase == AutoSolvePhase::Completed {
+                            pal.safe
+                        } else {
+                            pal.text
+                        }),
+                );
+                ui.add(
+                    egui::ProgressBar::new(prog)
+                        .show_percentage()
+                        .animate(phase != AutoSolvePhase::Completed),
+                );
+                ui.add_space(4.0);
+                if phase != AutoSolvePhase::Completed {
+                    if ui
+                        .small_button(if ko { "⏹ 자동 해석 중지" } else { "⏹ Stop Auto-Solve" })
+                        .clicked()
+                    {
+                        actions.push(UiAction::CancelAutoSolve);
+                    }
+                } else if ui
+                    .small_button(if ko {
+                        "🔄 다시 자동 해석 실행"
+                    } else {
+                        "🔄 Run Auto-Solve Again"
+                    })
+                    .clicked()
+                {
+                    actions.push(UiAction::StartAutoSolve);
+                }
+            } else {
+                ui.label(
+                    RichText::new(if ko {
+                        format!(
+                            "워밍업 → 안정화 → 시간 평균화까지 '{}' 격자에서 자동으로 완료합니다.",
+                            project.domain.grid_preset.label(true)
+                        )
+                    } else {
+                        format!(
+                            "Automatically runs warmup, stabilization, and time-averaging on {} grid.",
+                            project.domain.grid_preset.label(false)
+                        )
+                    })
+                    .size(11.0)
+                    .color(pal.text_muted),
+                );
+                ui.add_space(5.0);
+                if ui
+                    .add_sized(
+                        [ui.available_width(), 32.0],
+                        egui::Button::new(
+                            RichText::new(if ko {
+                                "🚀 원클릭 자동 해석 시작"
+                            } else {
+                                "🚀 Start 1-Click Auto-Solve"
+                            })
+                            .strong()
+                            .color(Color32::WHITE),
+                        )
+                        .fill(pal.accent),
+                    )
+                    .clicked()
+                {
+                    actions.push(UiAction::StartAutoSolve);
+                }
+            }
+        });
+}
+
+/// 1-Click Multi-Grid Warm-Start Upgrade (`Fast -> Standard -> Fine -> Ultra`) without resetting to zero.
+fn draw_warm_start_widget(
+    ui: &mut egui::Ui,
+    pal: Palette,
+    project: &Project,
+    summary: &SimulationSummary,
+    actions: &mut Vec<UiAction>,
+    ko: bool,
+) {
+    let next_grid = match project.domain.grid_preset {
+        GridPreset::Fast => Some(GridPreset::Standard),
+        GridPreset::Standard => Some(GridPreset::Fine),
+        GridPreset::Fine => Some(GridPreset::Ultra),
+        GridPreset::Ultra | GridPreset::Custom => None,
+    };
+    let Some(next) = next_grid else {
+        return;
+    };
+    if summary.steps < 10 {
+        return;
+    }
+
+    Frame::NONE
+        .fill(pal.safe.linear_multiply(0.11))
+        .stroke(Stroke::new(1.0, pal.safe))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::same(9))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new(if ko {
+                    "⚡ 멀티그리드 이어하기 (Warm-Start)"
+                } else {
+                    "⚡ Multi-Grid Warm-Start Upgrade"
+                })
+                .strong()
+                .size(12.0)
+                .color(pal.safe),
+            );
+            ui.label(
+                RichText::new(if ko {
+                    "현재 유동장을 그대로 보간해 0부터 다시 계산하지 않고 다음 정밀 격자로 즉시 승격합니다."
+                } else {
+                    "Prolongates the current 3D flow field directly onto the next finer grid — 2–3× faster convergence."
+                })
+                .size(11.0)
+                .color(pal.text_muted),
+            );
+            ui.add_space(4.0);
+            if ui
+                .add_sized(
+                    [ui.available_width(), 28.0],
+                    egui::Button::new(
+                        RichText::new(if ko {
+                            format!("⚡ {} → {} 이어서 정밀화", project.domain.grid_preset.label(true), next.label(true))
+                        } else {
+                            format!("⚡ Refine {} → {} (Warm-Start)", project.domain.grid_preset.label(false), next.label(false))
+                        })
+                        .strong()
+                        .color(Color32::WHITE),
+                    )
+                    .fill(pal.safe),
+                )
+                .clicked()
+            {
+                actions.push(UiAction::WarmStartRefine(next));
+            }
+        });
+}
+
+/// Plain-Language Verdict Card + Numerical Confidence Score Gauge (`0–100%`).
+fn draw_confidence_verdict_card(
+    ui: &mut egui::Ui,
+    pal: Palette,
+    summary: &SimulationSummary,
+    ko: bool,
+) {
+    let v_col = verdict_color(summary.overall_verdict, pal);
+    Frame::NONE
+        .fill(v_col.linear_multiply(0.14))
+        .stroke(Stroke::new(1.5, v_col))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::same(10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("●  {}", summary.overall_verdict.label(ko)))
+                        .strong()
+                        .size(15.0)
+                        .color(v_col),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let conf = summary.confidence_pct;
+                    let c_col = if conf >= 80.0 {
+                        pal.safe
+                    } else if conf >= 55.0 {
+                        pal.caution
+                    } else {
+                        pal.text_muted
+                    };
+                    Frame::NONE
+                        .fill(c_col.linear_multiply(0.20))
+                        .stroke(Stroke::new(1.0, c_col))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::symmetric(8, 2))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(if ko {
+                                    format!("신뢰도 {:.0}%", conf)
+                                } else {
+                                    format!("Confidence {:.0}%", conf)
+                                })
+                                .strong()
+                                .size(11.5)
+                                .color(c_col),
+                            );
+                        });
+                });
+            });
+            ui.add_space(3.0);
+            ui.label(if ko {
+                &summary.headline_ko
+            } else {
+                &summary.headline_en
+            });
+        });
+}
+
+/// 1-Click A/B Baseline Design Comparison Card showing live delta `%` badges between Baseline A and Current Design B.
+fn draw_ab_compare_card(
+    ui: &mut egui::Ui,
+    pal: Palette,
+    state: &mut UiState,
+    project: &Project,
+    summary: &SimulationSummary,
+    actions: &mut Vec<UiAction>,
+    ko: bool,
+) {
+    let base_opt = state.baseline_a.clone();
+    card(
+        ui,
+        pal,
+        if ko { "⚖ 설계안 A/B 실시간 비교" } else { "⚖ A/B Design Comparison" },
+        None,
+        state,
+        |ui, _| {
+            if let Some(base) = base_opt {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(if ko {
+                            format!("기준안 A: {} ({})", base.label, base.grid_label)
+                        } else {
+                            format!("Baseline A: {} ({})", base.label, base.grid_label)
+                        })
+                        .size(11.0)
+                        .color(pal.text_muted),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.small_button(if ko { "지우기" } else { "Clear" }).clicked() {
+                            actions.push(UiAction::ClearBaselineA);
+                        }
+                        if ui.small_button(if ko { "덮어쓰기" } else { "Update A" }).clicked() {
+                            actions.push(UiAction::SaveBaselineA);
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                egui::Grid::new("ab_compare_grid")
+                    .num_columns(4)
+                    .striped(true)
+                    .spacing([8.0, 3.0])
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(if ko { "지표" } else { "Metric" }).strong().size(11.0));
+                        ui.label(RichText::new("A").strong().size(11.0));
+                        ui.label(RichText::new("B").strong().size(11.0));
+                        ui.label(RichText::new("Δ%").strong().size(11.0));
+                        ui.end_row();
+
+                        let mut cmp_row = |name: &str, a: f32, b: f32, lower_is_better: bool, prec: usize| {
+                            ui.label(RichText::new(name).size(11.0).color(pal.text_muted));
+                            ui.label(RichText::new(format!("{a:.prec$}")).monospace().size(11.0));
+                            ui.label(RichText::new(format!("{b:.prec$}")).monospace().strong().size(11.0));
+                            let pct = if a.abs() > 1e-4 {
+                                (b - a) / a.abs() * 100.0
+                            } else {
+                                0.0
+                            };
+                            let improved = if lower_is_better { pct < -0.5 } else { pct > 0.5 };
+                            let worse = if lower_is_better { pct > 0.5 } else { pct < -0.5 };
+                            let col = if improved {
+                                pal.safe
+                            } else if worse {
+                                pal.critical
+                            } else {
+                                pal.text_muted
+                            };
+                            ui.label(
+                                RichText::new(format!("{pct:+.1}%"))
+                                    .monospace()
+                                    .strong()
+                                    .size(11.0)
+                                    .color(col),
+                            );
+                            ui.end_row();
+                        };
+
+                        cmp_row(if ko { "최대유속" } else { "Max |u|" }, base.max_speed_m_s, summary.max_velocity_m_s, false, 2);
+                        cmp_row("ΔP (Pa)", base.pressure_drop_pa, summary.pressure_drop_pa, true, 1);
+                        if base.drag_coeff_cd > 0.01 || summary.drag_coeff_cd > 0.01 {
+                            cmp_row("Cd", base.drag_coeff_cd, summary.drag_coeff_cd, true, 3);
+                        }
+                        cmp_row(if ko { "정체%" } else { "Dead%" }, base.dead_zone_pct, summary.dead_zone_pct, true, 1);
+                        if project.domain.species_enabled {
+                            cmp_row("CO₂", base.mean_species_ppm, summary.mean_species_ppm, true, 0);
+                        }
+                        if project.domain.thermal_enabled {
+                            cmp_row("T_max°C", base.max_temp_c, summary.max_temp_c, true, 1);
+                        }
+                        if base.fan_flow_cfm > 0.1 || summary.fan_flow_cfm > 0.1 {
+                            cmp_row("CFM", base.fan_flow_cfm, summary.fan_flow_cfm, false, 1);
+                        }
+                    });
+            } else {
+                ui.label(
+                    RichText::new(if ko {
+                        "현재 해석 결과를 기준(A)으로 저장하면, 형상이나 속도를 바꾼 뒤 개선율(Δ%)을 즉시 비교할 수 있습니다."
+                    } else {
+                        "Snapshot this run as Baseline A to compare live Δ% improvements after editing geometry or flow speed."
+                    })
+                    .size(11.0)
+                    .color(pal.text_muted),
+                );
+                ui.add_space(4.0);
+                if ui
+                    .button(if ko {
+                        "📌 현재 결과를 기준안 A로 저장"
+                    } else {
+                        "📌 Save Current Run as Baseline A"
+                    })
+                    .clicked()
+                {
+                    actions.push(UiAction::SaveBaselineA);
+                }
+            }
+        },
+    );
+}
+
 

@@ -272,9 +272,12 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
             "air_age" => FieldKind::AirAge,
             "liquid_alpha" => FieldKind::LiquidFraction,
             "species_ppm" => FieldKind::SpeciesConc,
+            "temperature" | "temp" => FieldKind::TemperatureC,
             _ => {
                 if project.domain.multiphase_vof {
                     FieldKind::LiquidFraction
+                } else if project.domain.thermal_enabled {
+                    FieldKind::TemperatureC
                 } else if project.domain.species_enabled {
                     FieldKind::SpeciesConc
                 } else {
@@ -293,7 +296,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
             vs.colormap = kflow_solver::ColormapKind::Viridis;
         } else if vs.field == FieldKind::Pressure {
             vs.colormap = kflow_solver::ColormapKind::Coolwarm;
-        } else if vs.field == FieldKind::WallShearStress {
+        } else if matches!(vs.field, FieldKind::WallShearStress | FieldKind::TemperatureC) {
             vs.colormap = kflow_solver::ColormapKind::Inferno;
         }
         let mut cam = OrbitCamera::default();

@@ -10,8 +10,8 @@ pub use i18n::{help_topic, HelpTopic, Language};
 pub use materials::{altitude_density_factor, builtin_fluids, find_fluid, FluidMaterial};
 pub use presets::{list_presets, preset_by_id, PresetInfo};
 pub use project::{
-    DomainBoundaries, DomainConfig, FaceBoundary, FaceId, GridPreset, MonitorProbe, PartRole,
-    PartShape, Project, ScenarioCategory, ScenePart, SetupWarning, SolverBackendPref,
-    TurbulenceModel, WarningSeverity,
+    DomainBoundaries, DomainConfig, FaceBoundary, FaceId, FlowDirection, GridPreset, MonitorProbe,
+    PartRole, PartShape, Project, ScenarioCategory, ScenePart, SetupWarning, SimulationGoal,
+    SolverBackendPref, TurbulenceModel, WarningSeverity,
 };
 pub use units::{parse_quantity, QuantityKind};

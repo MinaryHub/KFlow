@@ -65,6 +65,7 @@ fn make_base_project(
             altitude_m: 0.0,
             backend_pref: SolverBackendPref::Cpu,
             boundaries,
+            ..DomainConfig::default()
         },
         parts: Vec::new(),
         probes: Vec::new(),

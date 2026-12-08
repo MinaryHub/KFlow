@@ -34,7 +34,10 @@ use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
 use winit::window::{Window, WindowId};
 
 use crate::theme::{apply_theme, apply_theme_mode, install_fonts, Palette};
-use crate::ui::{draw_shell, UiAction, UiState, UpdateUiStatus};
+use crate::ui::{
+    draw_shell, AutoSolvePhase, AutoSolveState, BaselineSnapshot, EasyStep, UiAction, UiState,
+    UpdateUiStatus,
+};
 
 #[derive(Debug)]
 pub enum UserWake {
@@ -161,6 +164,7 @@ pub struct KFlowApp {
     cached_geom: Option<SceneGeometryBuffers>,
     geom_dirty: bool,
     started_at: Instant,
+    last_visual_sync: Instant,
     bridge: Option<BridgeServer>,
     kreate_session: Option<KreateSessionLink>,
     initial_file: Option<PathBuf>,
@@ -217,6 +221,7 @@ impl KFlowApp {
             cached_geom: None,
             geom_dirty: true,
             started_at: Instant::now(),
+            last_visual_sync: Instant::now(),
             bridge,
             kreate_session: None,
             initial_file,
@@ -307,8 +312,10 @@ impl KFlowApp {
                     self.camera
                         .fit_bounds(self.project.domain.min, self.project.domain.max);
                     self.rebuild_solver();
+                    self.ui_state.auto_solve = None;
+                    self.ui_state.goal_wizard_open = true;
                     self.ui_state.status_banner = format!(
-                        "CAD/Kreate 모델 가져오기 완료 ({}개 부품): {}",
+                        "CAD/Kreate 모델 가져오기 완료 ({}개 부품) — 목적별 자동 설정을 선택하세요: {}",
                         self.project.parts.len(),
                         path.display()
                     );
@@ -331,12 +338,18 @@ impl KFlowApp {
                     self.view.selected_part_id = None;
                     self.view.active_probe = None;
                     self.ui_state.last_click_probe = None;
+                    self.ui_state.auto_solve = None;
                     self.ui_state.sweep_results.clear();
                     if self.project.domain.multiphase_vof {
                         self.view.field = kflow_solver::FieldKind::LiquidFraction;
                         self.view.colormap = kflow_solver::ColormapKind::Turbo;
                         self.view.show_streamlines = false;
                         self.view.show_particles = false;
+                    } else if self.project.domain.thermal_enabled {
+                        self.view.field = kflow_solver::FieldKind::TemperatureC;
+                        self.view.colormap = kflow_solver::ColormapKind::Inferno;
+                        self.view.show_streamlines = true;
+                        self.view.show_particles = true;
                     } else if self.project.domain.species_enabled {
                         self.view.field = kflow_solver::FieldKind::SpeciesConc;
                         self.view.colormap = kflow_solver::ColormapKind::Turbo;
@@ -792,6 +805,138 @@ impl KFlowApp {
                     self.ui_state.status_banner =
                         "🔧 모든 CAD 부품을 mm → m (×0.001) 단위로 자동 보정했습니다.".into();
                 }
+                UiAction::FixExpandDomain => {
+                    if !pushed_undo_this_frame {
+                        self.push_undo_snapshot(pre_ui_snapshot.clone());
+                        pushed_undo_this_frame = true;
+                    }
+                    self.project.fit_domain_around_parts(1.2, 2.4, 1.3);
+                    self.camera
+                        .fit_bounds(self.project.domain.min, self.project.domain.max);
+                    self.rebuild_solver();
+                    self.ui_state.status_banner = if self.ui_state.lang.is_ko() {
+                        "📐 풍동 해석 영역을 여유 있게 자동 확장했습니다 (벽면 간섭 최소화).".into()
+                    } else {
+                        "📐 Expanded wind-tunnel domain to eliminate wall blockage.".into()
+                    };
+                }
+                UiAction::ApplyGoalWizard => {
+                    if !pushed_undo_this_frame {
+                        self.push_undo_snapshot(pre_ui_snapshot.clone());
+                        pushed_undo_this_frame = true;
+                    }
+                    let goal = self.ui_state.wizard_goal;
+                    let dir = self.ui_state.wizard_dir;
+                    let spd = self.ui_state.wizard_speed;
+                    let qual = self.ui_state.wizard_quality;
+                    self.project.apply_goal_wizard(goal, dir, spd, qual);
+                    if self.project.domain.multiphase_vof {
+                        self.view.field = kflow_solver::FieldKind::LiquidFraction;
+                        self.view.colormap = kflow_solver::ColormapKind::Turbo;
+                        self.view.show_streamlines = false;
+                        self.view.show_particles = false;
+                    } else if self.project.domain.thermal_enabled {
+                        self.view.field = kflow_solver::FieldKind::TemperatureC;
+                        self.view.colormap = kflow_solver::ColormapKind::Inferno;
+                        self.view.show_streamlines = true;
+                        self.view.show_particles = true;
+                    } else if self.project.domain.species_enabled {
+                        self.view.field = kflow_solver::FieldKind::SpeciesConc;
+                        self.view.colormap = kflow_solver::ColormapKind::Turbo;
+                        self.view.show_streamlines = true;
+                        self.view.show_particles = true;
+                    } else {
+                        self.view.field = kflow_solver::FieldKind::VelocityMag;
+                        self.view.colormap = kflow_solver::ColormapKind::Turbo;
+                        self.view.show_streamlines = true;
+                        self.view.show_particles = true;
+                    }
+                    self.camera
+                        .fit_bounds(self.project.domain.min, self.project.domain.max);
+                    self.rebuild_solver();
+                    self.ui_state.goal_wizard_open = false;
+                    self.ui_state.auto_solve =
+                        Some(AutoSolveState::new(0, self.project.domain.grid_preset));
+                    self.ui_state.running = true;
+                    if self.ui_state.easy_mode {
+                        self.ui_state.easy_step = EasyStep::FlowQuality;
+                    }
+                    let ko = self.ui_state.lang.is_ko();
+                    self.ui_state.status_banner = if ko {
+                        format!("🪄 '{}' 자동 설정 적용 완료 — 원클릭 자동 해석을 시작합니다.", goal.label(true))
+                    } else {
+                        format!("🪄 Applied '{}' auto-setup — starting 1-Click Auto-Solve.", goal.label(false))
+                    };
+                }
+                UiAction::StartAutoSolve => {
+                    let cur_step = self.engine.step_count();
+                    self.ui_state.auto_solve =
+                        Some(AutoSolveState::new(cur_step, self.project.domain.grid_preset));
+                    self.ui_state.running = true;
+                    self.ui_state.status_banner = if self.ui_state.lang.is_ko() {
+                        "🚀 원클릭 자동 해석 시작 (워밍업 → 안정화 → 시간 평균화)…".into()
+                    } else {
+                        "🚀 Starting 1-Click Auto-Solve (Warmup → Stabilizing → Averaging)…".into()
+                    };
+                }
+                UiAction::CancelAutoSolve => {
+                    self.ui_state.auto_solve = None;
+                    self.ui_state.running = false;
+                    self.ui_state.status_banner = if self.ui_state.lang.is_ko() {
+                        "⏹ 자동 해석이 중지되었습니다.".into()
+                    } else {
+                        "⏹ Auto-Solve stopped.".into()
+                    };
+                }
+                UiAction::WarmStartRefine(next_grid) => {
+                    if !pushed_undo_this_frame {
+                        self.push_undo_snapshot(pre_ui_snapshot.clone());
+                        pushed_undo_this_frame = true;
+                    }
+                    self.project.domain.grid_preset = next_grid;
+                    let shared_gpu = self
+                        .gfx
+                        .as_ref()
+                        .map(|g| (g.device.clone(), g.queue.clone(), g.adapter_name.clone()));
+                    self.engine.refine_with_warm_start(&self.project, shared_gpu);
+                    self.summary = self.engine.summary(&self.project);
+                    if self.ui_state.rake_show_3d {
+                        self.refresh_line_rake();
+                    }
+                    self.geom_dirty = true;
+                    self.ui_state.running = true;
+                    let ko = self.ui_state.lang.is_ko();
+                    self.ui_state.status_banner = if ko {
+                        format!(
+                            "⚡ 멀티그리드 이어하기 완료 — {} ({}×{}×{}) 격자로 승격되어 계속 해석합니다.",
+                            next_grid.label(true),
+                            self.summary.grid_dims[0],
+                            self.summary.grid_dims[1],
+                            self.summary.grid_dims[2]
+                        )
+                    } else {
+                        format!(
+                            "⚡ Multi-Grid Warm-Start refined to {} ({}×{}×{}) — continuing live.",
+                            next_grid.label(false),
+                            self.summary.grid_dims[0],
+                            self.summary.grid_dims[1],
+                            self.summary.grid_dims[2]
+                        )
+                    };
+                }
+                UiAction::SaveBaselineA => {
+                    let ko = self.ui_state.lang.is_ko();
+                    self.ui_state.baseline_a =
+                        Some(BaselineSnapshot::capture(&self.project, &self.summary, ko));
+                    self.ui_state.status_banner = if ko {
+                        "📌 현재 해석 결과를 기준안 A로 저장했습니다. 조건 변경 후 Δ%를 비교하세요.".into()
+                    } else {
+                        "📌 Saved current run as Baseline A for live A/B comparison.".into()
+                    };
+                }
+                UiAction::ClearBaselineA => {
+                    self.ui_state.baseline_a = None;
+                }
                 UiAction::MarkGeomDirty => {
                     self.geom_dirty = true;
                 }
@@ -1229,27 +1374,86 @@ impl KFlowApp {
         self.poll_mcp_bridge();
 
         if self.ui_state.running {
-            self.engine.step_n(self.ui_state.steps_per_frame);
-            self.engine.record_probes(&self.project);
-            self.summary = self.engine.summary(&self.project);
-            if let Some(ap) = self.view.active_probe {
-                self.ui_state.last_click_probe =
-                    Some(probe_at_point(ap, self.engine.grid(), self.engine.fields()));
-            }
-            if self.ui_state.rake_show_3d {
-                self.refresh_line_rake();
-            }
-            self.geom_dirty = true;
-            if self.project.domain.auto_stop_converged && self.summary.converged {
-                self.ui_state.running = false;
-                self.ui_state.status_banner = if self.ui_state.lang.is_ko() {
-                    format!(
-                        "✅ 수렴 기준 도달 (Step {}) — 자동 일시정지됨",
-                        self.summary.steps
-                    )
-                } else {
-                    format!("✅ Converged at Step {} — auto-paused", self.summary.steps)
-                };
+            let auto_active = self
+                .ui_state
+                .auto_solve
+                .as_ref()
+                .is_some_and(|a| a.phase != AutoSolvePhase::Completed);
+            let sync_now = !self.engine.is_gpu()
+                || self.project.domain.multiphase_vof
+                || self.last_visual_sync.elapsed().as_millis() >= 85
+                || auto_active;
+            if self
+                .engine
+                .step_n_fast(self.ui_state.steps_per_frame, sync_now)
+                .is_some()
+            {
+                self.last_visual_sync = Instant::now();
+                self.engine.record_probes(&self.project);
+                self.summary = self.engine.summary(&self.project);
+                if let Some(ap) = self.view.active_probe {
+                    self.ui_state.last_click_probe =
+                        Some(probe_at_point(ap, self.engine.grid(), self.engine.fields()));
+                }
+                if self.ui_state.rake_show_3d {
+                    self.refresh_line_rake();
+                }
+                self.geom_dirty = true;
+
+                // Drive 1-Click Auto-Solve state machine: Warmup -> Stabilizing -> TimeAveraging -> Completed
+                let mut auto_finished = false;
+                let mut reset_avg_now = false;
+                if let Some(auto) = self.ui_state.auto_solve.as_mut() {
+                    let cur = self.summary.steps;
+                    if cur < auto.warmup_target {
+                        auto.phase = AutoSolvePhase::Warmup;
+                    } else if cur < auto.stabilize_target && !self.summary.converged {
+                        auto.phase = AutoSolvePhase::Stabilizing;
+                    } else if cur < auto.avg_target {
+                        if !auto.washout_reset_done {
+                            auto.washout_reset_done = true;
+                            reset_avg_now = true;
+                        }
+                        auto.phase = AutoSolvePhase::TimeAveraging;
+                    } else {
+                        auto.phase = AutoSolvePhase::Completed;
+                        auto_finished = true;
+                    }
+                }
+                if reset_avg_now {
+                    self.engine.reset_time_averages();
+                }
+                if auto_finished {
+                    self.summary = self.engine.summary(&self.project);
+                    self.ui_state.running = false;
+                    if self.ui_state.easy_mode {
+                        self.ui_state.easy_step = EasyStep::ResultsCompare;
+                    }
+                    self.ui_state.status_banner = if self.ui_state.lang.is_ko() {
+                        format!(
+                            "✅ 원클릭 자동 해석 완료 (Step {}, 해석 신뢰도 {:.0}%)",
+                            self.summary.steps, self.summary.confidence_pct
+                        )
+                    } else {
+                        format!(
+                            "✅ Auto-Solve complete (Step {}, Confidence {:.0}%)",
+                            self.summary.steps, self.summary.confidence_pct
+                        )
+                    };
+                } else if !auto_active
+                    && self.project.domain.auto_stop_converged
+                    && self.summary.converged
+                {
+                    self.ui_state.running = false;
+                    self.ui_state.status_banner = if self.ui_state.lang.is_ko() {
+                        format!(
+                            "✅ 수렴 기준 도달 (Step {}) — 자동 일시정지됨",
+                            self.summary.steps
+                        )
+                    } else {
+                        format!("✅ Converged at Step {} — auto-paused", self.summary.steps)
+                    };
+                }
             }
         }
 

@@ -220,6 +220,7 @@ pub fn load_checkpoint_bytes(bytes: &[u8]) -> Result<(Project, Option<LoadedChec
         air_age_s,
         liquid_alpha,
         species_ppm,
+        temperature_c: vec![project.domain.ambient_temp_c; total],
         mean_velocity,
         mean_pressure_pa,
         vel_rms: vec![0.0; total],
