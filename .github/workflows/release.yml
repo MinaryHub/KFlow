@@ -23,11 +23,11 @@ jobs:
             target: x86_64-pc-windows-msvc
             ext: ".exe"
           - name: macos-arm64
-            os: macos-latest
+            os: macos-14
             target: aarch64-apple-darwin
             ext: ""
           - name: macos-x86_64
-            os: macos-latest
+            os: macos-14
             target: x86_64-apple-darwin
             ext: ""
           - name: linux-x86_64
@@ -78,6 +78,34 @@ jobs:
             tar -czf "dist/kflow-${VER}-${{ matrix.name }}.tar.gz" -C stage "kflow-${VER}"
           fi
 
+      - name: Build Windows Setup Installer (Inno Setup)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ver = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (-not $iscc -and (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          $innoDir = Split-Path -Parent $iscc
+          $argsList = @(
+            "/DMyAppVersion=$ver",
+            "/DStageDir=..\stage\kflow-$ver",
+            "/DOutputDir=..\dist"
+          )
+          if (Test-Path (Join-Path $innoDir "Languages\Korean.isl")) {
+            $argsList += "/DHasKorean=1"
+          }
+          $argsList += "scripts\windows-installer.iss"
+          Write-Host "Building Windows Setup installer: $iscc $($argsList -join ' ')"
+          & $iscc @argsList
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Item "dist\kflow-$ver-windows-x86_64-setup.exe"
+
       - uses: actions/upload-artifact@v4
         with:
           name: kflow-${{ matrix.name }}
@@ -85,6 +113,7 @@ jobs:
             dist/*.zip
             dist/*.dmg
             dist/*.tar.gz
+            dist/*.exe
           if-no-files-found: error
 
   android:
@@ -154,7 +183,7 @@ jobs:
           - **Automatic Background Updates, Kreate & MCP Server**:
             - **Hands-free Auto-Update**: silent startup & periodic 4-hour background checks (zero idle CPU), automatic SHA-256 verified background download & in-place staging (Windows, macOS, Linux, Android APK), non-blocking floating update toast (**Restart Now / Install Now**), Android 14+ APEX Conscrypt CA support, and user toggle in the Update modal
             - Live `bridge.json` sync, `kreate-collab` session follower, native `.kreate` / CAD reader, and `kflow-mcp` (stdio + Streamable HTTP)
-          - **Included Builds**: Windows x86_64 (`.zip`), macOS Apple Silicon & Intel (`.dmg` / `.zip`), Linux x86_64 (`.tar.gz`), Android arm64-v8a Vulkan (`.apk`), and `SHA256SUMS.txt`.
+          - **Included Builds**: Windows x86_64 Setup Installer (`-setup.exe`) & Portable (`.zip`), macOS Apple Silicon & Intel (`.dmg` / `.zip`), Linux x86_64 (`.tar.gz`), Android arm64-v8a Vulkan (`.apk`), and `SHA256SUMS.txt`.
           EOF
           sed -i 's/^          //' RELEASE_NOTES.md
           cd release-assets
