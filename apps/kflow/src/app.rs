@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use kflow_kreate::{
     read_kreate_or_cad_file, KreateBridgeClient, KreateSessionLink, SessionEvent,
@@ -12,8 +12,8 @@ use kflow_mcp_core::bridge::BridgeServer;
 use kflow_mcp_core::execute_on_parts;
 use kflow_model::{preset_by_id, Project};
 use kflow_render::{
-    build_scene_geometry, render_png_with_device, OrbitCamera, SceneGeometryBuffers,
-    ViewportRenderer, ViewportSettings,
+    build_scene_geometry, render_png_with_device, DrawOptions, OrbitCamera,
+    SceneGeometryBuffers, ViewportRenderer, ViewportSettings,
 };
 use kflow_solver::{
     export_colored_mesh_obj, export_grid_study_csv, export_line_rake_csv, export_markdown_report,
@@ -30,13 +30,14 @@ use kflow_updater::{
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::WindowEvent;
-use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::window::{Window, WindowId};
 
+use crate::playback::{FrameRecorder, ViewPrefs};
 use crate::theme::{apply_theme, apply_theme_mode, install_fonts, Palette};
 use crate::ui::{
-    draw_shell, AutoSolvePhase, AutoSolveState, BaselineSnapshot, EasyStep, UiAction, UiState,
-    UpdateUiStatus,
+    draw_shell, viewport_bucket_size, viewport_pixel_size, AutoSolvePhase, AutoSolveState,
+    BaselineSnapshot, EasyStep, UiAction, UiState, UpdateUiStatus,
 };
 
 #[derive(Debug)]
@@ -126,8 +127,9 @@ impl ViewportTarget {
         width: u32,
         height: u32,
     ) {
-        let round = |v: u32| v.max(64).div_ceil(64) * 64;
-        let wanted = (round(width), round(height));
+        // `width`/`height` are already bucketed (multiples of 64 px) by `viewport_bucket_size`,
+        // so small window resizes re-use the texture; the renderer only draws the live region.
+        let wanted = (width.max(64), height.max(64));
         if wanted != self.size {
             egui_renderer.free_texture(&self.egui_id);
             *self = Self::new(device, egui_renderer, wanted.0, wanted.1);
@@ -162,9 +164,31 @@ pub struct KFlowApp {
     camera: OrbitCamera,
     ui_state: UiState,
     cached_geom: Option<SceneGeometryBuffers>,
+    /// Immediate static-geometry rebuild requested (user edits, view option changes).
     geom_dirty: bool,
-    started_at: Instant,
     last_visual_sync: Instant,
+    /// Solver fields advanced; static geometry rebuild may be throttled while running.
+    fields_dirty: bool,
+    last_static_build: Instant,
+    last_static_build_cost: Duration,
+    /// Committed project state used as the undo base (avoids cloning the project every frame).
+    undo_base: Project,
+    /// Solver rebuild deferred until the pointer is released (debounces slider / drag edits).
+    pending_rebuild: bool,
+    pending_undo_snapshot: Option<Project>,
+    /// Visual animation clock [s]: advances by `real dt × playback speed` while animating.
+    anim_clock: f32,
+    /// Fractional solver steps owed by the slowed-down (speed-synced) live stepping.
+    step_accum: f32,
+    /// Recorded field snapshots for slow-motion replay / frame stepping.
+    recorder: FrameRecorder,
+    /// Replay cursor (fractional recorded-frame index); `None` = live solver state.
+    replay_pos: Option<f32>,
+    /// Last persisted visualization / playback preferences.
+    saved_prefs: ViewPrefs,
+    last_frame_at: Instant,
+    /// Next time egui asked to be repainted (tooltips, animations, cursor blink).
+    next_repaint_at: Option<Instant>,
     bridge: Option<BridgeServer>,
     kreate_session: Option<KreateSessionLink>,
     initial_file: Option<PathBuf>,
@@ -179,6 +203,7 @@ impl KFlowApp {
     pub fn new(proxy: EventLoopProxy<UserWake>, initial_file: Option<PathBuf>) -> Self {
         cleanup_previous_update();
         let updater_prefs = UpdaterPrefs::load();
+        let saved_prefs = ViewPrefs::load();
 
         let project = Project::default();
         let engine = SimulationEngine::new_cpu(&project);
@@ -190,9 +215,11 @@ impl KFlowApp {
         install_fonts(&egui_ctx);
         let palette = apply_theme(&egui_ctx, true);
 
-        let mut ui_state = UiState::default();
-        ui_state.auto_update_check = updater_prefs.auto_check_on_startup;
-        ui_state.skipped_update_tag = updater_prefs.skipped_version.clone();
+        let mut ui_state = UiState {
+            auto_update_check: updater_prefs.auto_check_on_startup,
+            skipped_update_tag: updater_prefs.skipped_version.clone(),
+            ..UiState::default()
+        };
 
         let wake_proxy = proxy.clone();
         let bridge = match BridgeServer::start(move || {
@@ -205,6 +232,7 @@ impl KFlowApp {
             Err(_) => None,
         };
 
+        let undo_base = project.clone();
         let mut app = Self {
             proxy,
             egui_ctx,
@@ -220,8 +248,24 @@ impl KFlowApp {
             ui_state,
             cached_geom: None,
             geom_dirty: true,
-            started_at: Instant::now(),
             last_visual_sync: Instant::now(),
+            fields_dirty: false,
+            last_static_build: Instant::now(),
+            last_static_build_cost: Duration::ZERO,
+            undo_base,
+            pending_rebuild: false,
+            pending_undo_snapshot: None,
+            anim_clock: 0.0,
+            step_accum: 0.0,
+            recorder: FrameRecorder::new(if cfg!(target_os = "android") {
+                48 << 20
+            } else {
+                160 << 20
+            }),
+            replay_pos: None,
+            saved_prefs,
+            last_frame_at: Instant::now(),
+            next_repaint_at: None,
             bridge,
             kreate_session: None,
             initial_file,
@@ -232,20 +276,112 @@ impl KFlowApp {
             pending_exit: false,
         };
 
+        app.saved_prefs.apply(&mut app.ui_state, &mut app.view);
+        app.reset_recorder();
         if updater_prefs.auto_check_on_startup {
             app.start_update_check(true);
         }
         app
     }
 
+    /// Clears the replay timeline (new solver / reset) and records the initial state.
+    fn reset_recorder(&mut self) {
+        self.replay_pos = None;
+        self.step_accum = 0.0;
+        self.recorder
+            .clear(self.ui_state.steps_per_frame.max(1) as u64 * 2);
+        self.recorder
+            .maybe_capture(self.engine.step_count(), self.engine.fields());
+    }
+
+    /// Steps the live solver by `n` and refreshes summary, probes and the replay recording.
+    fn advance_solver(&mut self, n: usize) {
+        self.advance_solver_fast(n, true);
+    }
+
+    fn advance_solver_fast(&mut self, n: usize, sync_visuals: bool) -> bool {
+        if n == 0 {
+            return false;
+        }
+        if self.engine.step_n_fast(n, sync_visuals).is_none() {
+            return false;
+        }
+        self.last_visual_sync = Instant::now();
+        self.engine.record_probes(&self.project);
+        self.summary = self.engine.summary(&self.project);
+        if let Some(ap) = self.view.active_probe {
+            self.ui_state.last_click_probe =
+                Some(probe_at_point(ap, self.engine.grid(), self.engine.fields()));
+        }
+        if self.ui_state.rake_show_3d {
+            self.refresh_line_rake();
+        }
+        self.recorder
+            .maybe_capture(self.engine.step_count(), self.engine.fields());
+        self.fields_dirty = true;
+        true
+    }
+
+    /// One frame back / forward through the recording (forward from live advances the solver).
+    fn frame_step(&mut self, dir: i32) {
+        self.ui_state.running = false;
+        let len = self.recorder.len();
+        if dir < 0 {
+            if len == 0 {
+                return;
+            }
+            let target = match self.replay_pos {
+                Some(p) => (p.ceil() - 1.0).max(0.0),
+                None => {
+                    // The newest frame usually *is* the live state: step to the one before it
+                    let last_is_live = self.recorder.last_step() == Some(self.engine.step_count());
+                    if last_is_live {
+                        len.saturating_sub(2) as f32
+                    } else {
+                        (len - 1) as f32
+                    }
+                }
+            };
+            self.replay_pos = Some(target);
+            self.geom_dirty = true;
+        } else if let Some(p) = self.replay_pos {
+            let next = p.floor() + 1.0;
+            if next as usize >= len.saturating_sub(1)
+                && self.recorder.last_step() == Some(self.engine.step_count())
+            {
+                self.replay_pos = None;
+            } else {
+                self.replay_pos = Some(next.min(len.saturating_sub(1) as f32));
+            }
+            self.geom_dirty = true;
+        } else {
+            // Live: advance exactly one recording interval so the new state lands on the timeline
+            let n = self.recorder.interval().max(1) as usize;
+            self.advance_solver(n);
+            self.geom_dirty = true;
+        }
+    }
+
     fn push_undo_snapshot(&mut self, snapshot: Project) {
         self.undo_stack.push(snapshot);
-        if self.undo_stack.len() > 30 {
+        if self.undo_stack.len() > 40 {
             self.undo_stack.remove(0);
         }
         self.redo_stack.clear();
         self.ui_state.can_undo = !self.undo_stack.is_empty();
         self.ui_state.can_redo = false;
+    }
+
+    /// Snapshot to push before an in-place UI edit is committed: the state before the first
+    /// frame of the (possibly multi-frame) drag, not the half-edited current project.
+    fn edit_undo_snapshot(&mut self) -> Project {
+        self.pending_undo_snapshot
+            .take()
+            .unwrap_or_else(|| self.undo_base.clone())
+    }
+
+    fn sync_undo_base(&mut self) {
+        self.undo_base = self.project.clone();
     }
 
     fn rebuild_solver(&mut self) {
@@ -262,6 +398,14 @@ impl KFlowApp {
             self.ui_state.rake_points.clear();
         }
         self.geom_dirty = true;
+        self.pending_rebuild = false;
+        self.pending_undo_snapshot = None;
+        self.ui_state.last_click_probe = self
+            .view
+            .active_probe
+            .map(|ap| probe_at_point(ap, self.engine.grid(), self.engine.fields()));
+        self.sync_undo_base();
+        self.reset_recorder();
     }
 
     fn open_path(&mut self, path: &std::path::Path) {
@@ -283,6 +427,7 @@ impl KFlowApp {
                         let step = c.step_count;
                         self.engine.restore_checkpoint(c);
                         self.summary = self.engine.summary(&self.project);
+                        self.reset_recorder();
                         self.geom_dirty = true;
                         self.ui_state.running = false;
                         self.ui_state.status_banner = format!(
@@ -325,13 +470,13 @@ impl KFlowApp {
         }
     }
 
-    fn process_actions(&mut self, actions: Vec<UiAction>, pre_ui_snapshot: Project) {
+    fn process_actions(&mut self, actions: Vec<UiAction>, pointer_down: bool) {
         let mut pushed_undo_this_frame = false;
         for act in actions {
             match act {
                 UiAction::LoadPreset(id) => {
                     if !pushed_undo_this_frame {
-                        self.push_undo_snapshot(pre_ui_snapshot.clone());
+                        self.push_undo_snapshot(self.project.clone());
                         pushed_undo_this_frame = true;
                     }
                     self.project = preset_by_id(&id);
@@ -340,6 +485,8 @@ impl KFlowApp {
                     self.ui_state.last_click_probe = None;
                     self.ui_state.auto_solve = None;
                     self.ui_state.sweep_results.clear();
+                    self.ui_state.grid_results.clear();
+                    self.view.scale_lock = false;
                     if self.project.domain.multiphase_vof {
                         self.view.field = kflow_solver::FieldKind::LiquidFraction;
                         self.view.colormap = kflow_solver::ColormapKind::Turbo;
@@ -444,10 +591,10 @@ impl KFlowApp {
                             .map_err(|e| e.to_string()),
                             "csv" => {
                                 let ax = self.view.slice_axis.index();
-                                let idx = ((self.view.slice_pos
-                                    * (self.engine.grid().dims[ax] - 1) as f32)
+                                let last = self.engine.grid().dims[ax].saturating_sub(1);
+                                let idx = ((self.view.slice_pos.clamp(0.0, 1.0) * last as f32)
                                     .round() as usize)
-                                    .min(self.engine.grid().dims[ax] - 1);
+                                    .min(last);
                                 std::fs::write(
                                     &p,
                                     export_slice_csv(
@@ -500,6 +647,7 @@ impl KFlowApp {
                         .and_then(|c| c.import_live_parts(selected_only, 1))
                     {
                         Ok((parts, msg)) => {
+                            self.push_undo_snapshot(self.project.clone());
                             self.project.name = "Kreate 실시간 연동 씬".into();
                             self.project.preset_id = None;
                             self.project.parts = parts;
@@ -555,8 +703,19 @@ impl KFlowApp {
                     }
                 }
                 UiAction::RebuildSolver => {
+                    if pointer_down {
+                        // Slider / DragValue still being dragged: keep the pre-drag snapshot and
+                        // defer the (expensive) voxelization + solver re-allocation until release.
+                        if self.pending_undo_snapshot.is_none() {
+                            self.pending_undo_snapshot = Some(self.undo_base.clone());
+                        }
+                        self.pending_rebuild = true;
+                        self.geom_dirty = true;
+                        continue;
+                    }
                     if !pushed_undo_this_frame {
-                        self.push_undo_snapshot(pre_ui_snapshot.clone());
+                        let snap = self.edit_undo_snapshot();
+                        self.push_undo_snapshot(snap);
                         pushed_undo_this_frame = true;
                     }
                     self.rebuild_solver();
@@ -595,17 +754,25 @@ impl KFlowApp {
                     }
                 }
                 UiAction::StepOnce(n) => {
-                    self.engine.step_n(n);
-                    self.engine.record_probes(&self.project);
-                    self.summary = self.engine.summary(&self.project);
-                    if let Some(ap) = self.view.active_probe {
-                        self.ui_state.last_click_probe =
-                            Some(probe_at_point(ap, self.engine.grid(), self.engine.fields()));
-                    }
-                    if self.ui_state.rake_show_3d {
-                        self.refresh_line_rake();
-                    }
+                    self.replay_pos = None;
+                    self.advance_solver(n);
                     self.geom_dirty = true;
+                }
+                UiAction::FrameStep(dir) => {
+                    self.frame_step(dir);
+                }
+                UiAction::ReplaySeek(pos) => {
+                    let max = self.recorder.len().saturating_sub(1) as f32;
+                    if max > 0.0 && pos.is_finite() {
+                        self.ui_state.running = false;
+                        self.replay_pos = Some(pos.clamp(0.0, max));
+                        self.geom_dirty = true;
+                    }
+                }
+                UiAction::ReplayLive => {
+                    if self.replay_pos.take().is_some() {
+                        self.geom_dirty = true;
+                    }
                 }
                 UiAction::FitCamera => {
                     self.camera
@@ -660,7 +827,7 @@ impl KFlowApp {
                 UiAction::PinActiveProbe => {
                     if let Some(pt) = self.view.active_probe {
                         if !pushed_undo_this_frame {
-                            self.push_undo_snapshot(pre_ui_snapshot.clone());
+                            self.push_undo_snapshot(self.project.clone());
                             pushed_undo_this_frame = true;
                         }
                         let name = format!("P-{}", self.project.next_probe_id);
@@ -668,12 +835,13 @@ impl KFlowApp {
                         self.engine.record_probes(&self.project);
                         self.summary = self.engine.summary(&self.project);
                         self.geom_dirty = true;
+                        self.sync_undo_base();
                         self.ui_state.status_banner = format!("📍 유동 센서 고정됨: {name}");
                     }
                 }
                 UiAction::AddCenterProbe => {
                     if !pushed_undo_this_frame {
-                        self.push_undo_snapshot(pre_ui_snapshot.clone());
+                        self.push_undo_snapshot(self.project.clone());
                         pushed_undo_this_frame = true;
                     }
                     let c = self.project.domain.center();
@@ -682,16 +850,18 @@ impl KFlowApp {
                     self.engine.record_probes(&self.project);
                     self.summary = self.engine.summary(&self.project);
                     self.geom_dirty = true;
+                    self.sync_undo_base();
                     self.ui_state.status_banner = format!("📍 중심 유동 센서 추가됨: {name}");
                 }
                 UiAction::RemoveProbe(id) => {
                     if !pushed_undo_this_frame {
-                        self.push_undo_snapshot(pre_ui_snapshot.clone());
+                        self.push_undo_snapshot(self.project.clone());
                         pushed_undo_this_frame = true;
                     }
                     self.project.probes.retain(|p| p.id != id);
                     self.summary = self.engine.summary(&self.project);
                     self.geom_dirty = true;
+                    self.sync_undo_base();
                 }
                 UiAction::RunParametricSweep => {
                     if self.worker_rx.is_some() {
@@ -702,6 +872,7 @@ impl KFlowApp {
                         .sweep_values_str
                         .split(',')
                         .filter_map(|s| s.trim().parse::<f32>().ok())
+                        .filter(|v| v.is_finite())
                         .collect();
                     if values.is_empty() {
                         self.ui_state.status_banner =
@@ -794,7 +965,7 @@ impl KFlowApp {
                 }
                 UiAction::FixMmToMeters => {
                     if !pushed_undo_this_frame {
-                        self.push_undo_snapshot(pre_ui_snapshot.clone());
+                        self.push_undo_snapshot(self.project.clone());
                         pushed_undo_this_frame = true;
                     }
                     self.project.scale_all_parts(0.001);
@@ -807,7 +978,8 @@ impl KFlowApp {
                 }
                 UiAction::FixExpandDomain => {
                     if !pushed_undo_this_frame {
-                        self.push_undo_snapshot(pre_ui_snapshot.clone());
+                        let snap = self.edit_undo_snapshot();
+                        self.push_undo_snapshot(snap);
                         pushed_undo_this_frame = true;
                     }
                     self.project.fit_domain_around_parts(1.2, 2.4, 1.3);
@@ -822,7 +994,8 @@ impl KFlowApp {
                 }
                 UiAction::ApplyGoalWizard => {
                     if !pushed_undo_this_frame {
-                        self.push_undo_snapshot(pre_ui_snapshot.clone());
+                        let snap = self.edit_undo_snapshot();
+                        self.push_undo_snapshot(snap);
                         pushed_undo_this_frame = true;
                     }
                     let goal = self.ui_state.wizard_goal;
@@ -890,7 +1063,8 @@ impl KFlowApp {
                 }
                 UiAction::WarmStartRefine(next_grid) => {
                     if !pushed_undo_this_frame {
-                        self.push_undo_snapshot(pre_ui_snapshot.clone());
+                        let snap = self.edit_undo_snapshot();
+                        self.push_undo_snapshot(snap);
                         pushed_undo_this_frame = true;
                     }
                     self.project.domain.grid_preset = next_grid;
@@ -1365,100 +1539,175 @@ impl KFlowApp {
             self.summary = self.engine.summary(&self.project);
             self.geom_dirty = true;
         }
+        self.sync_undo_base();
+    }
+
+    /// Minimum interval between full static-geometry rebuilds while the solver is running.
+    /// Adapts to the measured build cost so large grids never starve the UI thread.
+    fn static_rebuild_interval(&self) -> Duration {
+        let adaptive = self.last_static_build_cost.mul_f32(1.6);
+        adaptive.clamp(Duration::from_millis(33), Duration::from_millis(250))
+    }
+
+    fn wants_continuous_redraw(&self) -> bool {
+        let animating = self.ui_state.animate_flow
+            && (self.view.show_streamlines
+                || self.cached_geom.as_ref().is_some_and(|g| {
+                    g.has_animated_particles() || g.has_animated_slice()
+                }));
+        self.ui_state.running
+            || animating
+            || self.pending_rebuild
+            || self.fields_dirty
+            || self.worker_rx.is_some()
+            || matches!(self.ui_state.update_status, UpdateUiStatus::Downloading { .. })
     }
 
     fn render_frame(&mut self) {
+        let now = Instant::now();
+        let dt = now.duration_since(self.last_frame_at).as_secs_f32().min(0.25);
+        self.last_frame_at = now;
+        self.ui_state.playback_speed = crate::playback::clamp_speed(self.ui_state.playback_speed);
+        let speed = self.ui_state.playback_speed;
+        if self.ui_state.animate_flow {
+            // Visual time is decoupled from frame rate and solver rate: dt_visual = dt × speed
+            self.anim_clock += dt * speed;
+        }
+        // Exponential moving average of the frame time for the status bar readout
+        let ms = dt * 1000.0;
+        self.ui_state.frame_ms = if self.ui_state.frame_ms <= 0.0 {
+            ms
+        } else {
+            self.ui_state.frame_ms * 0.9 + ms * 0.1
+        };
+
         self.poll_worker();
         self.poll_updater();
         self.poll_kreate_session();
         self.poll_mcp_bridge();
 
-        if self.ui_state.running {
+        // Deferred solver rebuild once the user lets go of a slider / drag value
+        let pointer_down_prev = self.egui_ctx.input(|i| i.pointer.any_down());
+        if self.pending_rebuild && !pointer_down_prev {
+            let snap = self.edit_undo_snapshot();
+            self.push_undo_snapshot(snap);
+            self.rebuild_solver();
+        }
+
+        if self.ui_state.running && !self.pending_rebuild && self.replay_pos.is_some() {
+            // Replay playback: walk the recording at the same pace the live solver would run
+            let pos = self.replay_pos.unwrap_or(0.0);
+            let gap = self.recorder.step_gap_at(pos) as f32;
+            let adv = self.ui_state.steps_per_frame.max(1) as f32 * speed / gap;
+            let max = self.recorder.len().saturating_sub(1) as f32;
+            let next = pos + adv;
+            if next >= max {
+                // Reached the end of the recording: continue live
+                self.replay_pos = None;
+                self.geom_dirty = true;
+            } else {
+                self.replay_pos = Some(next);
+                self.fields_dirty = true;
+            }
+        } else if self.ui_state.running && !self.pending_rebuild {
             let auto_active = self
                 .ui_state
                 .auto_solve
                 .as_ref()
                 .is_some_and(|a| a.phase != AutoSolvePhase::Completed);
+            let rate = if !auto_active && self.ui_state.sync_solver_speed {
+                speed
+            } else {
+                1.0
+            };
+            self.step_accum += self.ui_state.steps_per_frame.max(1) as f32 * rate;
+            let steps = self.step_accum.floor().clamp(0.0, 256.0) as usize;
+            self.step_accum = (self.step_accum - steps as f32).clamp(0.0, 1.0);
             let sync_now = !self.engine.is_gpu()
                 || self.project.domain.multiphase_vof
                 || self.last_visual_sync.elapsed().as_millis() >= 85
                 || auto_active;
-            if self
-                .engine
-                .step_n_fast(self.ui_state.steps_per_frame, sync_now)
-                .is_some()
-            {
-                self.last_visual_sync = Instant::now();
-                self.engine.record_probes(&self.project);
-                self.summary = self.engine.summary(&self.project);
-                if let Some(ap) = self.view.active_probe {
-                    self.ui_state.last_click_probe =
-                        Some(probe_at_point(ap, self.engine.grid(), self.engine.fields()));
-                }
-                if self.ui_state.rake_show_3d {
-                    self.refresh_line_rake();
-                }
-                self.geom_dirty = true;
-
-                // Drive 1-Click Auto-Solve state machine: Warmup -> Stabilizing -> TimeAveraging -> Completed
-                let mut auto_finished = false;
-                let mut reset_avg_now = false;
-                if let Some(auto) = self.ui_state.auto_solve.as_mut() {
-                    let cur = self.summary.steps;
-                    if cur < auto.warmup_target {
-                        auto.phase = AutoSolvePhase::Warmup;
-                    } else if cur < auto.stabilize_target && !self.summary.converged {
-                        auto.phase = AutoSolvePhase::Stabilizing;
-                    } else if cur < auto.avg_target {
-                        if !auto.washout_reset_done {
-                            auto.washout_reset_done = true;
-                            reset_avg_now = true;
+            if steps > 0 {
+                let t0 = Instant::now();
+                let synced = self.advance_solver_fast(steps, sync_now);
+                let secs = t0.elapsed().as_secs_f32().max(1e-6);
+                let s_rate = steps as f32 / secs;
+                self.ui_state.steps_per_sec = if self.ui_state.steps_per_sec <= 0.0 {
+                    s_rate
+                } else {
+                    self.ui_state.steps_per_sec * 0.85 + s_rate * 0.15
+                };
+                if synced {
+                    // Drive 1-Click Auto-Solve state machine: Warmup -> Stabilizing -> TimeAveraging -> Completed
+                    let mut auto_finished = false;
+                    let mut reset_avg_now = false;
+                    if let Some(auto) = self.ui_state.auto_solve.as_mut() {
+                        let cur = self.summary.steps;
+                        if cur < auto.warmup_target {
+                            auto.phase = AutoSolvePhase::Warmup;
+                        } else if cur < auto.stabilize_target && !self.summary.converged {
+                            auto.phase = AutoSolvePhase::Stabilizing;
+                        } else if cur < auto.avg_target {
+                            if !auto.washout_reset_done {
+                                auto.washout_reset_done = true;
+                                reset_avg_now = true;
+                            }
+                            auto.phase = AutoSolvePhase::TimeAveraging;
+                        } else {
+                            auto.phase = AutoSolvePhase::Completed;
+                            auto_finished = true;
                         }
-                        auto.phase = AutoSolvePhase::TimeAveraging;
-                    } else {
-                        auto.phase = AutoSolvePhase::Completed;
-                        auto_finished = true;
                     }
-                }
-                if reset_avg_now {
-                    self.engine.reset_time_averages();
-                }
-                if auto_finished {
-                    self.summary = self.engine.summary(&self.project);
-                    self.ui_state.running = false;
-                    if self.ui_state.easy_mode {
-                        self.ui_state.easy_step = EasyStep::ResultsCompare;
+                    if reset_avg_now {
+                        self.engine.reset_time_averages();
                     }
-                    self.ui_state.status_banner = if self.ui_state.lang.is_ko() {
-                        format!(
-                            "✅ 원클릭 자동 해석 완료 (Step {}, 해석 신뢰도 {:.0}%)",
-                            self.summary.steps, self.summary.confidence_pct
-                        )
-                    } else {
-                        format!(
-                            "✅ Auto-Solve complete (Step {}, Confidence {:.0}%)",
-                            self.summary.steps, self.summary.confidence_pct
-                        )
-                    };
-                } else if !auto_active
-                    && self.project.domain.auto_stop_converged
-                    && self.summary.converged
-                {
-                    self.ui_state.running = false;
-                    self.ui_state.status_banner = if self.ui_state.lang.is_ko() {
-                        format!(
-                            "✅ 수렴 기준 도달 (Step {}) — 자동 일시정지됨",
-                            self.summary.steps
-                        )
-                    } else {
-                        format!("✅ Converged at Step {} — auto-paused", self.summary.steps)
-                    };
+                    if auto_finished {
+                        self.summary = self.engine.summary(&self.project);
+                        self.ui_state.running = false;
+                        if self.ui_state.easy_mode {
+                            self.ui_state.easy_step = EasyStep::ResultsCompare;
+                        }
+                        self.ui_state.status_banner = if self.ui_state.lang.is_ko() {
+                            format!(
+                                "✅ 원클릭 자동 해석 완료 (Step {}, 해석 신뢰도 {:.0}%)",
+                                self.summary.steps, self.summary.confidence_pct
+                            )
+                        } else {
+                            format!(
+                                "✅ Auto-Solve complete (Step {}, Confidence {:.0}%)",
+                                self.summary.steps, self.summary.confidence_pct
+                            )
+                        };
+                    } else if !auto_active
+                        && self.project.domain.auto_stop_converged
+                        && self.summary.converged
+                    {
+                        self.ui_state.running = false;
+                        self.ui_state.status_banner = if self.ui_state.lang.is_ko() {
+                            format!(
+                                "✅ 수렴 기준 도달 (Step {}) — 자동 일시정지됨",
+                                self.summary.steps
+                            )
+                        } else {
+                            format!("✅ Converged at Step {} — auto-paused", self.summary.steps)
+                        };
+                    }
                 }
             }
         }
 
-        let pre_ui_snapshot = self.project.clone();
+        // Skip all GPU work while minimized / zero-sized (avoids surface errors & wasted power),
+        // but keep a slow tick alive so a running simulation / background job still progresses.
+        let minimized = self.gfx.as_ref().is_some_and(|g| {
+            g.window.is_minimized() == Some(true) || g.config.width < 2 || g.config.height < 2
+        });
+        if minimized {
+            self.next_repaint_at = (self.ui_state.running || self.worker_rx.is_some())
+                .then(|| Instant::now() + Duration::from_millis(50));
+            return;
+        }
 
+        let rebuild_interval = self.static_rebuild_interval();
         let Some(gfx) = self.gfx.as_mut() else {
             return;
         };
@@ -1470,6 +1719,16 @@ impl KFlowApp {
         if want_touch != self.ui_state.touch_theme_applied {
             self.ui_state.touch_theme_applied = want_touch;
             self.palette = apply_theme_mode(&self.egui_ctx, self.ui_state.dark, want_touch);
+        }
+        // Level of detail: phones / tablets get a smaller tracer budget and streamline cap
+        let budget = if cfg!(target_os = "android") || want_touch { 900 } else { 2400 };
+        if self.view.particle_budget != budget {
+            self.view.particle_budget = budget;
+            self.geom_dirty = true;
+        }
+        if want_touch && self.view.streamline_count > 128 {
+            self.view.streamline_count = 128;
+            self.geom_dirty = true;
         }
 
         let raw_input = gfx.egui_state.take_egui_input(&gfx.window);
@@ -1502,40 +1761,82 @@ impl KFlowApp {
         }
 
         let ppp = output.pixels_per_point;
-        let vp_w = (vp_rect.width() * ppp).round().max(64.0) as u32;
-        let vp_h = (vp_rect.height() * ppp).round().max(64.0) as u32;
+        let region = viewport_pixel_size(vp_rect, ppp);
+        let bucket = viewport_bucket_size(region);
         gfx.vp_target
-            .ensure_size(&gfx.device, &mut gfx.egui_renderer, vp_w, vp_h);
+            .ensure_size(&gfx.device, &mut gfx.egui_renderer, bucket.0, bucket.1);
 
-        let anim_time = self.started_at.elapsed().as_secs_f32() * 0.42;
-        if self.geom_dirty || self.view.show_particles || self.cached_geom.is_none() {
-            let geom = build_scene_geometry(
+        // Streamline pulse phase (shader) and tracer clock both follow the playback-scaled clock
+        let pulse_phase = self.anim_clock * 0.42;
+        let static_due = self.geom_dirty
+            || self.cached_geom.is_none()
+            || (self.fields_dirty
+                && (!self.ui_state.running
+                    || self.last_static_build.elapsed() >= rebuild_interval));
+        if static_due {
+            let t0 = Instant::now();
+            let replay_fields = match self.replay_pos {
+                Some(p) => self.recorder.fields_at(p),
+                None => None,
+            };
+            let fields = replay_fields.unwrap_or_else(|| self.engine.fields());
+            let mut geom = build_scene_geometry(
                 &self.project,
                 self.engine.grid(),
-                self.engine.fields(),
+                fields,
                 &self.view,
-                anim_time,
+                self.anim_clock,
             );
+            if let Some(prev) = &self.cached_geom {
+                geom.inherit_animation_state(prev);
+                geom.update_particles(self.anim_clock);
+            }
+            self.last_static_build_cost = t0.elapsed();
+            self.last_static_build = Instant::now();
             self.ui_state.field_min = geom.field_min;
             self.ui_state.field_max = geom.field_max;
             self.ui_state.peak_pos = geom.peak_pos;
             self.ui_state.peak_value = geom.peak_value;
+            self.ui_state.geom_build_ms = self.last_static_build_cost.as_secs_f32() * 1000.0;
             self.cached_geom = Some(geom);
             self.geom_dirty = false;
+            self.fields_dirty = false;
+        } else if self.ui_state.animate_flow {
+            // Cheap path: only re-sample the animated comet tracers along cached streamlines
+            if let Some(geom) = self.cached_geom.as_mut() {
+                geom.update_particles(self.anim_clock);
+            }
         }
+        if let Some(geom) = &self.cached_geom {
+            self.ui_state.realtime_factor = geom.phys_seconds_per_visual * speed;
+            self.ui_state.particle_count = geom.particle_count;
+        }
+        self.ui_state.replay_len = self.recorder.len();
+        self.ui_state.replay_pos = self.replay_pos;
+        self.ui_state.replay_step = self
+            .replay_pos
+            .map(|p| self.recorder.step_at_pos(p))
+            .unwrap_or(self.summary.steps);
+        self.ui_state.replay_range = (
+            self.recorder.step_at(0).unwrap_or(0),
+            self.recorder.last_step().unwrap_or(0),
+        );
 
         if let Some(geom) = &self.cached_geom {
-            gfx.vp_renderer.draw(
+            gfx.vp_renderer.draw_region(
                 &gfx.device,
                 &gfx.queue,
                 &gfx.vp_target.render_view,
-                gfx.vp_target.size.0,
-                gfx.vp_target.size.1,
+                gfx.vp_target.size,
+                region,
                 &self.camera,
                 geom,
-                self.view.dark_background,
-                self.view.show_contours,
-                anim_time,
+                DrawOptions {
+                    dark_bg: self.view.dark_background,
+                    show_contours: self.view.show_contours,
+                    anim_phase: pulse_phase,
+                    depth_fog: self.ui_state.depth_fog,
+                },
             );
         }
 
@@ -1597,12 +1898,35 @@ impl KFlowApp {
             gfx.egui_renderer.free_texture(id);
         }
 
+        // egui's own repaint scheduling (tooltips, spinners, text cursor blink, animations)
+        let egui_delay = output
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|v| v.repaint_delay)
+            .unwrap_or(Duration::MAX);
+
+        let pointer_down = self.egui_ctx.input(|i| i.pointer.any_down());
         if !actions.is_empty() {
-            self.process_actions(actions, pre_ui_snapshot);
+            self.process_actions(actions, pointer_down);
         }
 
-        if let Some(g) = &self.gfx {
-            g.window.request_redraw();
+        // Persist playback / visualization preferences once a drag has finished
+        if !pointer_down {
+            let prefs = ViewPrefs::capture(&self.ui_state, &self.view);
+            if prefs != self.saved_prefs {
+                prefs.save();
+                self.saved_prefs = prefs;
+            }
+        }
+
+        // Event-driven redraw: idle viewports no longer spin the GPU/CPU at full vsync.
+        self.next_repaint_at = None;
+        if self.wants_continuous_redraw() || egui_delay.is_zero() || self.geom_dirty {
+            if let Some(g) = &self.gfx {
+                g.window.request_redraw();
+            }
+        } else if egui_delay < Duration::from_secs(3600) {
+            self.next_repaint_at = Some(Instant::now() + egui_delay);
         }
     }
 }
@@ -1719,9 +2043,26 @@ impl ApplicationHandler<UserWake> for KFlowApp {
         }
     }
 
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        match self.next_repaint_at {
+            Some(at) if Instant::now() >= at => {
+                self.next_repaint_at = None;
+                if let Some(g) = &self.gfx {
+                    g.window.request_redraw();
+                }
+                event_loop.set_control_flow(ControlFlow::Wait);
+            }
+            Some(at) => event_loop.set_control_flow(ControlFlow::WaitUntil(at)),
+            None => event_loop.set_control_flow(ControlFlow::Wait),
+        }
+    }
+
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         if let Some(gfx) = &mut self.gfx {
-            let _ = gfx.egui_state.on_window_event(&gfx.window, &event);
+            let resp = gfx.egui_state.on_window_event(&gfx.window, &event);
+            if resp.repaint {
+                gfx.window.request_redraw();
+            }
         }
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
@@ -1732,10 +2073,14 @@ impl ApplicationHandler<UserWake> for KFlowApp {
                         gfx.config.height = new_size.height;
                         gfx.surface.configure(&gfx.device, &gfx.config);
                     }
+                    gfx.window.request_redraw();
                 }
             }
             WindowEvent::DroppedFile(path) => {
                 self.open_path(&path);
+                if let Some(g) = &self.gfx {
+                    g.window.request_redraw();
+                }
             }
             WindowEvent::RedrawRequested => {
                 self.render_frame();

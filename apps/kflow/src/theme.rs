@@ -37,46 +37,93 @@ pub fn install_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-#[derive(Clone, Copy)]
+/// Semantic color tokens shared by every KFlow panel, card, HUD and chart.
+///
+/// Surfaces step up in lightness (dark) / stay white with soft borders (light):
+/// `bg_app` (window backdrop) < `bg_panel` (side/top bars) < `bg_card` (cards, popups)
+/// < `bg_elevated` (hover / inputs inside cards).
+#[derive(Clone, Copy, Debug)]
 pub struct Palette {
+    pub bg_app: Color32,
     pub bg_panel: Color32,
     pub bg_card: Color32,
+    pub bg_elevated: Color32,
     pub border: Color32,
+    pub border_strong: Color32,
     pub text: Color32,
     pub text_muted: Color32,
+    pub text_faint: Color32,
     pub accent: Color32,
+    pub accent_hover: Color32,
+    /// Low-alpha accent wash for selected rows / active chips
+    pub accent_soft: Color32,
+    /// Text drawn on top of solid `accent` / status fills
+    pub on_accent: Color32,
+    pub info: Color32,
     pub safe: Color32,
     pub caution: Color32,
     pub critical: Color32,
+    /// Translucent floating HUD card fill over the 3D viewport
+    pub hud_fill: Color32,
+    pub shadow: Color32,
+    pub dark: bool,
 }
 
 impl Palette {
     pub fn dark() -> Self {
         Self {
-            bg_panel: Color32::from_rgb(20, 24, 31),
-            bg_card: Color32::from_rgb(28, 33, 43),
-            border: Color32::from_rgb(48, 56, 70),
-            text: Color32::from_rgb(232, 237, 244),
-            text_muted: Color32::from_rgb(148, 160, 178),
-            accent: Color32::from_rgb(38, 178, 184), // crisp aerodynamic teal-cyan (not purple!)
-            safe: Color32::from_rgb(46, 196, 126),
-            caution: Color32::from_rgb(242, 174, 48),
-            critical: Color32::from_rgb(235, 84, 78),
+            bg_app: Color32::from_rgb(13, 16, 22),
+            bg_panel: Color32::from_rgb(19, 23, 30),
+            bg_card: Color32::from_rgb(26, 31, 40),
+            bg_elevated: Color32::from_rgb(34, 40, 52),
+            border: Color32::from_rgb(43, 50, 63),
+            border_strong: Color32::from_rgb(64, 74, 92),
+            text: Color32::from_rgb(230, 235, 243),
+            text_muted: Color32::from_rgb(150, 161, 179),
+            text_faint: Color32::from_rgb(104, 115, 134),
+            accent: Color32::from_rgb(34, 176, 184), // crisp aerodynamic teal-cyan
+            accent_hover: Color32::from_rgb(52, 198, 206),
+            accent_soft: Color32::from_rgba_unmultiplied(34, 176, 184, 40),
+            on_accent: Color32::WHITE,
+            info: Color32::from_rgb(96, 165, 250),
+            safe: Color32::from_rgb(52, 199, 129),
+            caution: Color32::from_rgb(240, 172, 52),
+            critical: Color32::from_rgb(236, 88, 82),
+            hud_fill: Color32::from_rgba_unmultiplied(22, 27, 36, 222),
+            shadow: Color32::from_black_alpha(110),
+            dark: true,
         }
     }
 
     pub fn light() -> Self {
         Self {
-            bg_panel: Color32::from_rgb(244, 246, 250),
+            bg_app: Color32::from_rgb(236, 240, 245),
+            bg_panel: Color32::from_rgb(246, 248, 251),
             bg_card: Color32::from_rgb(255, 255, 255),
-            border: Color32::from_rgb(212, 219, 229),
-            text: Color32::from_rgb(24, 30, 40),
-            text_muted: Color32::from_rgb(94, 106, 124),
-            accent: Color32::from_rgb(14, 134, 148),
-            safe: Color32::from_rgb(22, 152, 92),
-            caution: Color32::from_rgb(196, 126, 14),
+            bg_elevated: Color32::from_rgb(240, 243, 248),
+            border: Color32::from_rgb(218, 224, 233),
+            border_strong: Color32::from_rgb(186, 196, 210),
+            text: Color32::from_rgb(22, 28, 38),
+            text_muted: Color32::from_rgb(88, 100, 118),
+            text_faint: Color32::from_rgb(138, 149, 166),
+            accent: Color32::from_rgb(12, 132, 146),
+            accent_hover: Color32::from_rgb(10, 116, 129),
+            accent_soft: Color32::from_rgba_unmultiplied(12, 132, 146, 32),
+            on_accent: Color32::WHITE,
+            info: Color32::from_rgb(37, 99, 235),
+            safe: Color32::from_rgb(22, 150, 92),
+            caution: Color32::from_rgb(194, 122, 12),
             critical: Color32::from_rgb(204, 52, 52),
+            hud_fill: Color32::from_rgba_unmultiplied(255, 255, 255, 232),
+            shadow: Color32::from_black_alpha(38),
+            dark: false,
         }
+    }
+
+    /// Semi-transparent tint of `c` suitable for status banners / pills backgrounds.
+    pub fn tint(&self, c: Color32) -> Color32 {
+        let a = if self.dark { 38 } else { 30 };
+        Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
     }
 }
 
@@ -99,20 +146,85 @@ pub fn apply_theme_mode(ctx: &egui::Context, dark: bool, touch_mode: bool) -> Pa
 
     vis.panel_fill = pal.bg_panel;
     vis.window_fill = pal.bg_card;
-    vis.extreme_bg_color = if dark {
-        Color32::from_rgb(14, 17, 22)
+    vis.window_stroke = Stroke::new(1.0, pal.border);
+    vis.faint_bg_color = if dark {
+        Color32::from_rgb(30, 36, 46)
     } else {
-        Color32::from_rgb(234, 238, 244)
+        Color32::from_rgb(246, 248, 251)
     };
-    vis.selection.bg_fill = pal.accent.linear_multiply(0.32);
+    vis.extreme_bg_color = if dark {
+        Color32::from_rgb(14, 17, 23)
+    } else {
+        Color32::from_rgb(250, 251, 253)
+    };
+    vis.code_bg_color = pal.bg_elevated;
+    vis.hyperlink_color = pal.info;
+    vis.warn_fg_color = pal.caution;
+    vis.error_fg_color = pal.critical;
+    vis.selection.bg_fill = pal.accent.linear_multiply(if dark { 0.38 } else { 0.22 });
     vis.selection.stroke = Stroke::new(1.0, pal.accent);
-    vis.widgets.noninteractive.bg_stroke = Stroke::new(1.0, pal.border);
+
     let radius = if touch_mode { 9 } else { 6 };
-    vis.widgets.inactive.corner_radius = CornerRadius::same(radius);
-    vis.widgets.hovered.corner_radius = CornerRadius::same(radius);
-    vis.widgets.active.corner_radius = CornerRadius::same(radius);
+    let w = &mut vis.widgets;
+    w.noninteractive.bg_fill = pal.bg_card;
+    w.noninteractive.weak_bg_fill = pal.bg_card;
+    w.noninteractive.bg_stroke = Stroke::new(1.0, pal.border);
+    w.noninteractive.fg_stroke = Stroke::new(1.0, pal.text);
+    w.noninteractive.corner_radius = CornerRadius::same(radius);
+
+    w.inactive.bg_fill = pal.bg_elevated;
+    w.inactive.weak_bg_fill = pal.bg_elevated;
+    w.inactive.bg_stroke = Stroke::new(1.0, pal.border);
+    w.inactive.fg_stroke = Stroke::new(1.0, pal.text);
+    w.inactive.corner_radius = CornerRadius::same(radius);
+
+    w.hovered.bg_fill = if dark {
+        Color32::from_rgb(44, 52, 66)
+    } else {
+        Color32::from_rgb(230, 235, 242)
+    };
+    w.hovered.weak_bg_fill = w.hovered.bg_fill;
+    w.hovered.bg_stroke = Stroke::new(1.0, pal.accent.linear_multiply(0.8));
+    w.hovered.fg_stroke = Stroke::new(1.5, pal.text);
+    w.hovered.corner_radius = CornerRadius::same(radius);
+    w.hovered.expansion = 0.0;
+
+    w.active.bg_fill = pal.accent.linear_multiply(if dark { 0.55 } else { 0.30 });
+    w.active.weak_bg_fill = w.active.bg_fill;
+    w.active.bg_stroke = Stroke::new(1.0, pal.accent);
+    w.active.fg_stroke = Stroke::new(1.5, pal.text);
+    w.active.corner_radius = CornerRadius::same(radius);
+    w.active.expansion = 0.0;
+
+    w.open.bg_fill = pal.bg_elevated;
+    w.open.weak_bg_fill = pal.bg_elevated;
+    w.open.bg_stroke = Stroke::new(1.0, pal.accent);
+    w.open.fg_stroke = Stroke::new(1.0, pal.text);
+    w.open.corner_radius = CornerRadius::same(radius);
+
+    vis.window_corner_radius = CornerRadius::same(if touch_mode { 14 } else { 10 });
+    vis.menu_corner_radius = CornerRadius::same(if touch_mode { 10 } else { 8 });
+    vis.window_shadow = egui::Shadow {
+        offset: [0, 8],
+        blur: 24,
+        spread: 0,
+        color: pal.shadow,
+    };
+    vis.popup_shadow = egui::Shadow {
+        offset: [0, 4],
+        blur: 14,
+        spread: 0,
+        color: pal.shadow,
+    };
+    vis.striped = true;
+    vis.slider_trailing_fill = true;
+    vis.collapsing_header_frame = false;
+    vis.indent_has_left_vline = true;
 
     style.visuals = vis;
+    style.spacing.window_margin = egui::Margin::same(if touch_mode { 14 } else { 12 });
+    style.spacing.menu_margin = egui::Margin::same(if touch_mode { 10 } else { 7 });
+    style.spacing.combo_height = 320.0;
     if touch_mode {
         style.spacing.item_spacing = egui::vec2(10.0, 8.0);
         style.spacing.button_padding = egui::vec2(12.0, 8.0);
@@ -120,14 +232,20 @@ pub fn apply_theme_mode(ctx: &egui::Context, dark: bool, touch_mode: bool) -> Pa
         style.spacing.slider_width = 148.0;
         style.spacing.slider_rail_height = 12.0;
         style.spacing.scroll.bar_width = 10.0;
+        style.spacing.icon_width = 18.0;
+        style.spacing.icon_width_inner = 10.0;
     } else {
         style.spacing.item_spacing = egui::vec2(8.0, 6.0);
         style.spacing.button_padding = egui::vec2(10.0, 5.0);
         style.spacing.interact_size = egui::vec2(36.0, 22.0);
-        style.spacing.slider_width = 110.0;
-        style.spacing.slider_rail_height = 7.0;
+        style.spacing.slider_width = 120.0;
+        style.spacing.slider_rail_height = 6.0;
         style.spacing.scroll.bar_width = 8.0;
+        style.spacing.icon_width = 15.0;
+        style.spacing.icon_width_inner = 8.0;
     }
+    style.interaction.tooltip_delay = 0.35;
+    style.interaction.show_tooltips_only_when_still = false;
 
     for (ts, fid) in style.text_styles.iter_mut() {
         fid.size = if touch_mode {

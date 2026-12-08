@@ -360,6 +360,10 @@ impl DomainConfig {
         }
         let max_len = size[0].max(size[1]).max(size[2]);
         let n_max = self.grid_preset.longest_axis_cells();
+        if !(max_len.is_finite() && max_len > 0.0) {
+            // Degenerate / inverted domain: fall back to a valid minimal grid instead of NaN Δx
+            return ([12, 12, 12], 0.01);
+        }
         let dx = max_len / n_max as f32;
         let nx = ((size[0] / dx).round() as usize).clamp(12, 220);
         let ny = ((size[1] / dx).round() as usize).clamp(12, 220);
@@ -1175,6 +1179,11 @@ impl Project {
         let mut any = false;
         for p in self.parts.iter().filter(|p| p.visible) {
             let (plo, phi) = p.shape.bounds();
+            // Skip degenerate parts (e.g. empty / NaN meshes) that would poison the domain
+            let valid = (0..3).all(|k| plo[k].is_finite() && phi[k].is_finite() && plo[k] <= phi[k]);
+            if !valid {
+                continue;
+            }
             for k in 0..3 {
                 lo[k] = lo[k].min(plo[k]);
                 hi[k] = hi[k].max(phi[k]);
