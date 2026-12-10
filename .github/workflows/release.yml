@@ -186,7 +186,10 @@ jobs:
           echo "### KFlow ${TAG} — 3D Computational Fluid Dynamics (CFD) Simulator" > RELEASE_NOTES.md
           cat >> RELEASE_NOTES.md <<'EOF'
 
-          - **New in v0.9.0 — Slow-Motion Playback, Replay Timeline & Finer Flow Detail**:
+          - **New in v0.9.1 — Windows Setup Installer & Hands-Free Auto-Updates**:
+            - **Windows Setup Installer (`kflow-0.9.1-windows-x86_64-setup.exe`)**: Inno Setup 6 (`lzma2/ultra64`) native installer with Korean & English UI, no-UAC per-user default install (`%LOCALAPPDATA%\Programs\KFlow`, full write access for built-in auto-updates, plus optional all-users dialog), Start Menu & Desktop shortcuts, `.kflow` project file association, and optional `kflowc`/`kflow-mcp` PATH registration
+            - **Hands-Free Background Auto-Update**: silent startup & periodic 4-hour background checks (zero idle CPU), automatic SHA-256 verified background download & in-place staging (Windows, macOS, Linux, Android APK), non-blocking floating update toast (**Restart Now / Install Now**), and Android 14+ APEX Conscrypt CA store support
+          - **Slow-Motion Playback, Replay Timeline & Finer Flow Detail (v0.9.0)**:
             - **Playback speed control**: `0.05× · 0.1× · 0.25× · 0.5× · 1× · 2×` presets + continuous slider (0.02–4×), slower **0.5×** default, remembered between sessions; tracers & slice streaks move proportionally to the *physical* velocity on a frame-rate-independent `dt × speed` clock (live "1/N real time" readout), optional solver sync slows flow development & VOF free surface too
             - **Replay timeline**: memory-bounded recording of the whole run, scrubber, frame step back/forward (`,` / `.`), interpolated slow-motion replay, `End` / `LIVE` returns to the solver; shortcuts `[` / `]` slower / faster
             - **Finer visualization**: up to 256 streamlines with density-adaptive filament width, adjustable tracer density & fading trail length (width/opacity by speed), LIC-style animated streaks on slice planes, streamlines & tracers coloured by the active field to match the colour bar (vorticity / Q-criterion highlight vortices), tracer LOD budget on mobile

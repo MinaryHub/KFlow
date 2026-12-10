@@ -6,10 +6,10 @@
 ; administrators to choose all-users installation via the setup dialog.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.9.0"
+  #define MyAppVersion "0.9.1"
 #endif
 #ifndef StageDir
-  #define StageDir "..\stage\kflow-0.9.0"
+  #define StageDir "..\stage\kflow-0.9.1"
 #endif
 #ifndef OutputDir
   #define OutputDir "..\dist"

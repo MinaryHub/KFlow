@@ -72,10 +72,14 @@
 
 제공 도구(22종): `get_status`, `list_presets`, `load_preset`, `list_materials`, `open_file`, `save_project`, `kreate_import_live`, `kreate_export_streamlines`, `configure_domain`, `set_boundary`, `add_box_part`, `configure_part`, `run_simulation`, `reset_simulation`, `get_summary`, `probe_point`, `manage_probes`, `run_parametric_sweep`, `run_grid_independence`, `set_view`, `capture_viewport`, `export_results`
 
-### 5. 자동 업데이트 (`crates/kflow-updater`)
-- **순수 Rust TLS + SHA-256 무결성 검증**: 외부 OpenSSL 의존성 없이 `rustls` + `ring` 기반으로 GitHub Releases 최신 버전을 확인하고, 다운로드한 패키지를 `SHA256SUMS.txt`와 대조 검증한 뒤에만 교체합니다.
-- **GUI 원클릭 업데이트**: 앱 시작 시 백그라운드 자동 확인(설정 가능), 상단 리본 **`⬆ vX.Y.Z 업데이트`** 알림 배지 및 `🔄` 버튼, 실시간 MB 다운로드 진행률 바, 원클릭 **`지금 재시작하여 적용`**, 버전 건너뛰기 지원.
-- **플랫폼별 안전 교체**: Linux(`.tar.gz`), Windows(`.zip` 실행 중 `.old` 안전 스왑), macOS(`.zip` / `KFlow.app` 번들 스왑), Android(SHA-256 검증된 `.apk` 저장) 및 CLI `kflowc update [--check]` 지원.
+### 5. 설치 파일 & 백그라운드 자동 업데이트 (`crates/kflow-updater`)
+- **최신 릴리스 다운로드**: [GitHub Releases (`MinaryHub/KFlow`)](https://github.com/MinaryHub/KFlow/releases/latest)
+  - **Windows x86_64**: **`kflow-<VER>-windows-x86_64-setup.exe`** (한국어/영어 설치 마법사 · 무권한 사용자 설치 · 시작 메뉴/바탕화면 바로가기 · `.kflow` 파일 연결 · CLI PATH 옵션) 및 포터블 `.zip`
+  - **macOS**: Apple Silicon / Intel `.dmg` · `.zip` (`KFlow.app`)
+  - **Linux x86_64**: `.tar.gz`
+  - **Android arm64 (Vulkan)**: `.apk` (영구 키스토어 서명 + SemVer `versionCode`로 기존 앱 위 인플레이스 업데이트)
+- **완전 자동 백그라운드 업데이트**: 앱 시작 시 및 4시간마다(유휴 시 CPU 0%) 최신 릴리스를 자동 확인하고, 새 버전이 있으면 **백그라운드에서 자동 다운로드 → `SHA256SUMS.txt` 무결성 검증 → 안전 교체** 후 비차단 플로팅 토스트(**`지금 재시작`** / Android **`📲 지금 설치`**)로 안내합니다.
+- **순수 Rust TLS**: 외부 OpenSSL 없이 `rustls` + `ring` 기반으로 동작하며, Android 14+ APEX Conscrypt CA 저장소(`/apex/com.android.conscrypt/cacerts`)까지 지원합니다. CLI `kflowc update [--check]`도 함께 제공합니다.
 
 ---
 
