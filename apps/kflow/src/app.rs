@@ -12,15 +12,16 @@ use kflow_mcp_core::bridge::BridgeServer;
 use kflow_mcp_core::execute_on_parts;
 use kflow_model::{preset_by_id, Project};
 use kflow_render::{
-    build_scene_geometry, render_png_with_device, DrawOptions, OrbitCamera,
-    SceneGeometryBuffers, ViewportRenderer, ViewportSettings,
+    build_scene_geometry, render_png_with_device, DrawOptions, OrbitCamera, PartShadeMode,
+    SceneGeometryBuffers, SliceAxis, ViewportRenderer, ViewportSettings,
 };
 use kflow_solver::{
-    export_colored_mesh_obj, export_grid_study_csv, export_line_rake_csv, export_markdown_report,
-    export_probe_history_csv, export_slice_csv, export_sweep_csv, export_vti_xml, export_vtk,
-    load_checkpoint_file, probe_at_point, run_grid_independence_study,
-    run_parametric_sweep_with_progress, sample_line_rake, save_checkpoint_file, GridStudyRow,
-    SimulationEngine, SimulationSummary, SweepRow,
+    encode_png_base64, export_client_html_report, export_colored_mesh_obj, export_grid_study_csv,
+    export_line_rake_csv, export_markdown_report, export_probe_history_csv, export_slice_csv,
+    export_sweep_csv, export_vti_xml, export_vtk, load_checkpoint_file, probe_at_point,
+    run_auto_design_optimizer, run_grid_independence_study, run_parametric_sweep_with_progress,
+    sample_line_rake, save_checkpoint_file, ColormapKind, DesignCandidateRow, FieldKind,
+    GridStudyRow, SimulationEngine, SimulationSummary, SweepRow,
 };
 use kflow_updater::{
     check_for_update, cleanup_previous_update, download_and_install_update_with_options,
@@ -55,6 +56,11 @@ enum WorkerMessage {
     GridProgress(usize, usize),
     GridDone {
         rows: Vec<GridStudyRow>,
+        cancelled: bool,
+    },
+    OptProgress(usize, usize),
+    OptDone {
+        rows: Vec<DesignCandidateRow>,
         cancelled: bool,
     },
 }
@@ -408,6 +414,7 @@ impl KFlowApp {
         self.geom_dirty = true;
         self.pending_rebuild = false;
         self.pending_undo_snapshot = None;
+        self.ui_state.last_roi_info = None;
         self.ui_state.last_click_probe = self
             .view
             .active_probe
@@ -428,6 +435,7 @@ impl KFlowApp {
                 Ok((proj, ckpt)) => {
                     self.push_undo_snapshot(prev);
                     self.project = proj;
+                    self.ui_state.opt_results.clear();
                     self.camera
                         .fit_bounds(self.project.domain.min, self.project.domain.max);
                     self.rebuild_solver();
@@ -462,6 +470,7 @@ impl KFlowApp {
                     self.project.parts = parts;
                     self.project.next_part_id = self.project.parts.len() as u64 + 1;
                     self.project.fit_domain_around_parts(0.6, 1.4, 0.5);
+                    self.ui_state.opt_results.clear();
                     self.camera
                         .fit_bounds(self.project.domain.min, self.project.domain.max);
                     self.rebuild_solver();
@@ -494,6 +503,7 @@ impl KFlowApp {
                     self.ui_state.auto_solve = None;
                     self.ui_state.sweep_results.clear();
                     self.ui_state.grid_results.clear();
+                    self.ui_state.opt_results.clear();
                     self.view.scale_lock = false;
                     if self.project.domain.multiphase_vof {
                         self.view.field = kflow_solver::FieldKind::LiquidFraction;
@@ -1244,8 +1254,333 @@ impl KFlowApp {
                         self.save_csv_dialog("kflow_line_rake.csv", &csv, "라인 프로파일 CSV");
                     }
                 }
+                UiAction::ExportClientHtmlReport => {
+                    #[cfg(not(target_os = "android"))]
+                    let path_opt = rfd::FileDialog::new()
+                        .set_file_name("kflow_engineering_report.html")
+                        .add_filter("HTML5 / Print-PDF Report", &["html"])
+                        .save_file();
+                    #[cfg(target_os = "android")]
+                    let path_opt = std::env::var_os("HOME").map(|h| {
+                        PathBuf::from(h).join("Documents/kflow_engineering_report.html")
+                    });
+
+                    if let Some(p) = path_opt {
+                        let ko = self.ui_state.lang.is_ko();
+                        let shots = self.capture_studio_report_shots(ko);
+                        let shot_refs: Vec<(&str, String)> =
+                            shots.into_iter().map(|(c, b)| (c, b)).collect();
+                        let base_sum = self.ui_state.baseline_a.as_ref().map(|b| &b.summary);
+                        let html = export_client_html_report(
+                            &self.project,
+                            &self.summary,
+                            &self.engine.history,
+                            &self.engine.probe_history,
+                            base_sum,
+                            &shot_refs,
+                            self.ui_state.lang,
+                        );
+                        match std::fs::write(&p, html) {
+                            Ok(()) => {
+                                open_html_in_browser(&p);
+                                self.ui_state.status_banner = if ko {
+                                    format!(
+                                        "📄 고객 납품용 HTML5/PDF 보고서 저장 및 열기 완료: {}",
+                                        p.display()
+                                    )
+                                } else {
+                                    format!(
+                                        "📄 Exported Client HTML5/PDF Deliverable Report: {}",
+                                        p.display()
+                                    )
+                                };
+                            }
+                            Err(e) => {
+                                self.ui_state.status_banner = format!("보고서 저장 실패: {e}");
+                            }
+                        }
+                    }
+                }
+                UiAction::RunRoiFocusPass => {
+                    let ko = self.ui_state.lang.is_ko();
+                    if let Some(msg) = self.execute_roi_focus_pass(140, ko) {
+                        self.ui_state.status_banner = msg;
+                    } else {
+                        self.ui_state.status_banner = if ko {
+                            "ℹ 현재 도메인은 이미 충분히 조밀하거나 관심영역(ROI) 세분화 대상 부품이 없습니다."
+                                .into()
+                        } else {
+                            "ℹ Domain is already fine or has no sub-region parts for 2:1 ROI refinement."
+                                .into()
+                        };
+                    }
+                }
+                UiAction::SnapCadPort {
+                    port_index,
+                    is_inlet,
+                    flow_cmh,
+                } => {
+                    let ports = self.project.detect_cad_open_ports();
+                    if let Some(port) = ports.get(port_index).cloned() {
+                        if !pushed_undo_this_frame {
+                            let snap = self.edit_undo_snapshot();
+                            self.push_undo_snapshot(snap);
+                            pushed_undo_this_frame = true;
+                        }
+                        self.project.snap_cad_port_boundary(
+                            &port,
+                            is_inlet,
+                            flow_cmh.max(0.5),
+                            Some(kflow_model::FlowRateUnit::Cmh),
+                        );
+                        self.camera
+                            .fit_bounds(self.project.domain.min, self.project.domain.max);
+                        self.rebuild_solver();
+                        let ko = self.ui_state.lang.is_ko();
+                        self.ui_state.status_banner = if ko {
+                            format!(
+                                "🔌 CAD 포트 #{} ({})에 {} 캡을 스냅하고 내부 유로 도메인을 자동 밀폐했습니다.",
+                                port_index + 1,
+                                port.part_name,
+                                if is_inlet {
+                                    format!("급기 입구 {:.1} CMH", flow_cmh)
+                                } else {
+                                    "압력 출구 (0 Pa)".into()
+                                }
+                            )
+                        } else {
+                            format!(
+                                "🔌 Snapped {} cap onto CAD Port #{} ({}).",
+                                if is_inlet { "Inlet" } else { "Outlet" },
+                                port_index + 1,
+                                port.part_name
+                            )
+                        };
+                    }
+                }
+                UiAction::RunAutoOptimizer => {
+                    if self.worker_rx.is_some() {
+                        continue;
+                    }
+                    let base = self.project.clone();
+                    let (tx, rx) = mpsc::channel();
+                    self.worker_cancel.store(false, Ordering::Relaxed);
+                    let cancel = self.worker_cancel.clone();
+                    let proxy = self.proxy.clone();
+                    self.worker_rx = Some(rx);
+                    self.ui_state.worker_busy = Some("opt");
+                    self.ui_state.worker_progress = Some((0, 4));
+                    self.ui_state.status_banner = if self.ui_state.lang.is_ko() {
+                        "✨ 물리 기반 자동 설계 개선안 백그라운드 탐색 중… (0/4)".into()
+                    } else {
+                        "✨ Running physics-guided Auto-Design Optimizer in background… (0/4)"
+                            .into()
+                    };
+                    std::thread::spawn(move || {
+                        let rows = run_auto_design_optimizer(&base, 90, &cancel, |done, tot| {
+                            let _ = tx.send(WorkerMessage::OptProgress(done, tot));
+                            let _ = proxy.send_event(UserWake::WorkerUpdate);
+                        });
+                        let cancelled = cancel.load(Ordering::Relaxed);
+                        let _ = tx.send(WorkerMessage::OptDone { rows, cancelled });
+                        let _ = proxy.send_event(UserWake::WorkerUpdate);
+                    });
+                }
+                UiAction::ApplyDesignCandidate(idx) => {
+                    if let Some(cand) = self.ui_state.opt_results.get(idx).cloned() {
+                        let ko = self.ui_state.lang.is_ko();
+                        if self.ui_state.baseline_a.is_none() && self.summary.steps >= 5 {
+                            self.ui_state.baseline_a =
+                                Some(BaselineSnapshot::capture(&self.project, &self.summary, ko));
+                        }
+                        if !pushed_undo_this_frame {
+                            self.push_undo_snapshot(self.project.clone());
+                            pushed_undo_this_frame = true;
+                        }
+                        let lbl = if ko {
+                            cand.label_ko.clone()
+                        } else {
+                            cand.label_en.clone()
+                        };
+                        self.project = cand.candidate_project;
+                        self.camera
+                            .fit_bounds(self.project.domain.min, self.project.domain.max);
+                        self.rebuild_solver();
+                        self.ui_state.auto_solve =
+                            Some(AutoSolveState::new(0, self.project.domain.grid_preset));
+                        self.ui_state.running = true;
+                        self.ui_state.status_banner = if ko {
+                            format!(
+                                "✨ 최적 설계안 적용됨 ({lbl}, 예상 개선 {:+.1}%) — 정밀 재해석을 시작합니다.",
+                                cand.improvement_pct
+                            )
+                        } else {
+                            format!(
+                                "✨ Applied '{lbl}' ({:+.1}% expected gain) — starting Auto-Solve.",
+                                cand.improvement_pct
+                            )
+                        };
+                    }
+                }
             }
         }
+    }
+
+    fn execute_roi_focus_pass(&mut self, steps: usize, ko: bool) -> Option<String> {
+        let shared_gpu = self
+            .gfx
+            .as_ref()
+            .map(|g| (g.device.clone(), g.queue.clone(), g.adapter_name.clone()));
+        let res = self
+            .engine
+            .run_roi_focus_pass(&self.project, steps, shared_gpu)?;
+        self.summary = self.engine.summary(&self.project);
+        if self.ui_state.rake_show_3d {
+            self.refresh_line_rake();
+        }
+        self.geom_dirty = true;
+        let info = if ko {
+            format!(
+                "✓ 2:1 국소 정밀 격자 반영됨 ({}×{}×{}, Δx = {:.2} mm, |u|_max = {:.2} m/s)",
+                res.fine_dims[0], res.fine_dims[1], res.fine_dims[2], res.fine_dx_mm, res.fine_max_speed_m_s
+            )
+        } else {
+            format!(
+                "✓ 2:1 ROI Focus applied ({}×{}×{}, Δx = {:.2} mm, |u|_max = {:.2} m/s)",
+                res.fine_dims[0], res.fine_dims[1], res.fine_dims[2], res.fine_dx_mm, res.fine_max_speed_m_s
+            )
+        };
+        self.ui_state.last_roi_info = Some(info.clone());
+        Some(info)
+    }
+
+    fn capture_studio_report_shots(&self, ko: bool) -> Vec<(&'static str, String)> {
+        let dev_pair = self.gfx.as_ref().map(|g| (g.device.clone(), g.queue.clone()));
+        let render_view = |vs: &ViewportSettings, cam: &OrbitCamera| -> Option<String> {
+            let png = if let Some((dev, queue)) = &dev_pair {
+                render_png_with_device(
+                    dev,
+                    queue,
+                    &self.project,
+                    self.engine.grid(),
+                    self.engine.fields(),
+                    vs,
+                    cam,
+                    960,
+                    560,
+                )
+                .ok()?
+            } else {
+                kflow_render::render_headless_png(
+                    &self.project,
+                    self.engine.grid(),
+                    self.engine.fields(),
+                    vs,
+                    cam,
+                    960,
+                    560,
+                )
+                .ok()?
+            };
+            Some(encode_png_base64(&png))
+        };
+
+        let mut shots = Vec::with_capacity(4);
+        let mut cam_iso = self.camera.clone();
+        cam_iso.fit_bounds(self.project.domain.min, self.project.domain.max);
+        cam_iso.set_standard_view("iso");
+
+        // 1. 3D Isometric Velocity Streamlines (using user's live camera or clean iso)
+        let mut vs1 = self.view.clone();
+        vs1.dark_background = false;
+        vs1.show_streamlines = !self.project.domain.multiphase_vof;
+        vs1.show_slice = true;
+        if let Some(b64) = render_view(&vs1, &self.camera) {
+            shots.push((
+                if ko {
+                    "1. 3D 현재 뷰포트 · 유선 및 유동 분포"
+                } else {
+                    "1. 3D Isometric Streamlines & Flow Distribution"
+                },
+                b64,
+            ));
+        }
+
+        // 2. Side Section: Temperature CHT (if thermal) or Static Pressure
+        let mut vs2 = vs1.clone();
+        vs2.slice_axis = SliceAxis::Y;
+        vs2.slice_pos = 0.5;
+        vs2.show_streamlines = false;
+        vs2.show_contours = true;
+        if self.project.domain.thermal_enabled {
+            vs2.field = FieldKind::TemperatureC;
+            vs2.colormap = ColormapKind::Inferno;
+        } else {
+            vs2.field = FieldKind::Pressure;
+            vs2.colormap = ColormapKind::Coolwarm;
+            vs2.part_mode = PartShadeMode::PressureSurface;
+        }
+        let mut cam_front = cam_iso.clone();
+        cam_front.set_standard_view("front");
+        if let Some(b64) = render_view(&vs2, &cam_front) {
+            shots.push((
+                if self.project.domain.thermal_enabled {
+                    if ko {
+                        "2. 측면 중심 단면 · 온도 및 고체 복합열전달 (°C)"
+                    } else {
+                        "2. Side Center Section — Temperature & CHT (°C)"
+                    }
+                } else if ko {
+                    "2. 측면 중심 단면 · 정압 분포 및 표면 압력 (Pa)"
+                } else {
+                    "2. Side Center Section — Static & Surface Pressure (Pa)"
+                },
+                b64,
+            ));
+        }
+
+        // 3. Top Horizontal Plan Slice (Wake & Circulation)
+        let mut vs3 = vs1.clone();
+        vs3.slice_axis = SliceAxis::Z;
+        vs3.slice_pos = 0.5;
+        vs3.field = FieldKind::VelocityMag;
+        vs3.colormap = ColormapKind::Turbo;
+        vs3.show_vectors = true;
+        vs3.show_streamlines = false;
+        let mut cam_top = cam_iso.clone();
+        cam_top.set_standard_view("top");
+        if let Some(b64) = render_view(&vs3, &cam_top) {
+            shots.push((
+                if ko {
+                    "3. 상면 수평 단면 · 유속 벡터 및 후류 재순환"
+                } else {
+                    "3. Top Plan Section — Velocity Vectors & Wake"
+                },
+                b64,
+            ));
+        }
+
+        // 4. Cross-Flow X Slice (Downstream Wake / Vorticity)
+        let mut vs4 = vs1.clone();
+        vs4.slice_axis = SliceAxis::X;
+        vs4.slice_pos = 0.65;
+        vs4.field = FieldKind::Vorticity;
+        vs4.colormap = ColormapKind::Viridis;
+        vs4.show_contours = true;
+        let mut cam_right = cam_iso;
+        cam_right.set_standard_view("right");
+        if let Some(b64) = render_view(&vs4, &cam_right) {
+            shots.push((
+                if ko {
+                    "4. 하류 횡단면 (X=65%) · 와도(Vorticity) 및 이차 유동"
+                } else {
+                    "4. Downstream Cross-Section (X=65%) — Vorticity & Swirl"
+                },
+                b64,
+            ));
+        }
+
+        shots
     }
 
     fn refresh_line_rake(&mut self) {
@@ -1550,6 +1885,42 @@ impl KFlowApp {
                         };
                         finished = true;
                     }
+                    WorkerMessage::OptProgress(done, total) => {
+                        self.ui_state.worker_progress = Some((done, total));
+                        self.ui_state.status_banner = if self.ui_state.lang.is_ko() {
+                            format!("✨ 자동 설계 개선안 탐색 중… ({done}/{total})")
+                        } else {
+                            format!("✨ Auto-Design Optimizer running… ({done}/{total})")
+                        };
+                    }
+                    WorkerMessage::OptDone { rows, cancelled } => {
+                        let best_gain = rows
+                            .iter()
+                            .filter(|r| !r.is_baseline)
+                            .map(|r| r.improvement_pct)
+                            .fold(0.0f32, f32::max);
+                        let n = rows.iter().filter(|r| !r.is_baseline).count();
+                        self.ui_state.opt_results = rows;
+                        let ko = self.ui_state.lang.is_ko();
+                        self.ui_state.status_banner = if cancelled {
+                            if ko {
+                                format!("⏹ 자동 설계 최적화 취소됨 ({n}개 대안 평가)")
+                            } else {
+                                format!("⏹ Auto-Optimizer cancelled ({n} variants)")
+                            }
+                        } else if ko {
+                            format!(
+                                "✨ 자동 설계 개선안 탐색 완료 ({n}개 대안 · 최고 예상 개선 {:+.1}%)",
+                                best_gain
+                            )
+                        } else {
+                            format!(
+                                "✨ Auto-Design Optimizer complete ({n} variants · best {:+.1}%)",
+                                best_gain
+                            )
+                        };
+                        finished = true;
+                    }
                 }
             }
         }
@@ -1764,20 +2135,29 @@ impl KFlowApp {
                         self.engine.reset_time_averages();
                     }
                     if auto_finished {
+                        let ko = self.ui_state.lang.is_ko();
+                        if self.project.domain.auto_focus_mesh && !self.project.domain.multiphase_vof
+                        {
+                            let _ = self.execute_roi_focus_pass(80, ko);
+                        }
                         self.summary = self.engine.summary(&self.project);
                         self.ui_state.running = false;
                         if self.ui_state.easy_mode {
                             self.ui_state.easy_step = EasyStep::ResultsCompare;
                         }
-                        self.ui_state.status_banner = if self.ui_state.lang.is_ko() {
+                        self.ui_state.status_banner = if ko {
                             format!(
-                                "✅ 원클릭 자동 해석 완료 (Step {}, 해석 신뢰도 {:.0}%)",
-                                self.summary.steps, self.summary.confidence_pct
+                                "✅ 원클릭 자동 해석 완료 (Step {}, 신뢰도 {:.0}%, QA {})",
+                                self.summary.steps,
+                                self.summary.confidence_pct,
+                                self.summary.sign_off.grade
                             )
                         } else {
                             format!(
-                                "✅ Auto-Solve complete (Step {}, Confidence {:.0}%)",
-                                self.summary.steps, self.summary.confidence_pct
+                                "✅ Auto-Solve complete (Step {}, Confidence {:.0}%, QA {})",
+                                self.summary.steps,
+                                self.summary.confidence_pct,
+                                self.summary.sign_off.grade
                             )
                         };
                     } else if !auto_active
@@ -2226,3 +2606,26 @@ pub fn run_event_loop(event_loop: EventLoop<UserWake>, initial_file: Option<Path
     let mut app = KFlowApp::new(proxy, initial_file);
     let _ = event_loop.run_app(&mut app);
 }
+
+fn open_html_in_browser(path: &std::path::Path) {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("rundll32.exe")
+            .arg("url.dll,FileProtocolHandler")
+            .arg(path)
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(path).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+    }
+    #[cfg(target_os = "android")]
+    {
+        let _ = path;
+    }
+}
+

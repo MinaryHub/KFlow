@@ -98,3 +98,266 @@ pub fn find_fluid(id: &str) -> FluidMaterial {
         .find(|f| f.id == id)
         .unwrap_or_else(|| builtin_fluids().remove(0))
 }
+
+/// Solid material properties for 3D Conjugate Heat Transfer (CHT) conduction inside solid CAD parts.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SolidMaterial {
+    pub id: String,
+    pub name_ko: String,
+    pub name_en: String,
+    /// Thermal conductivity `k` [W/(m·K)]
+    pub thermal_conductivity_w_mk: f32,
+    /// Density `ρ_s` [kg/m³]
+    pub density: f32,
+    /// Specific heat capacity `c_p` [J/(kg·K)]
+    pub specific_heat_j_kgk: f32,
+}
+
+impl SolidMaterial {
+    /// Thermal diffusivity `α_s = k / (ρ_s · c_p)` [m²/s].
+    pub fn thermal_diffusivity(&self) -> f32 {
+        self.thermal_conductivity_w_mk / (self.density * self.specific_heat_j_kgk).max(1.0)
+    }
+}
+
+pub fn builtin_solids() -> Vec<SolidMaterial> {
+    vec![
+        SolidMaterial {
+            id: "al_6061".into(),
+            name_ko: "알루미늄 6061 (방열판/하우징, 167 W/m·K)".into(),
+            name_en: "Aluminum 6061 (Heatsink/Chassis, 167 W/m·K)".into(),
+            thermal_conductivity_w_mk: 167.0,
+            density: 2700.0,
+            specific_heat_j_kgk: 896.0,
+        },
+        SolidMaterial {
+            id: "copper".into(),
+            name_ko: "구리 C1100 (히트스프레더/냉각판, 398 W/m·K)".into(),
+            name_en: "Copper C1100 (Coldplate/Spreader, 398 W/m·K)".into(),
+            thermal_conductivity_w_mk: 398.0,
+            density: 8960.0,
+            specific_heat_j_kgk: 385.0,
+        },
+        SolidMaterial {
+            id: "silicon_die".into(),
+            name_ko: "실리콘 반도체 패키지 (CPU/GPU 다이, 130 W/m·K)".into(),
+            name_en: "Silicon Semiconductor Die (130 W/m·K)".into(),
+            thermal_conductivity_w_mk: 130.0,
+            density: 2330.0,
+            specific_heat_j_kgk: 700.0,
+        },
+        SolidMaterial {
+            id: "steel_304".into(),
+            name_ko: "스테인리스 SUS304 (배관/덕트, 16.2 W/m·K)".into(),
+            name_en: "Stainless Steel 304 (16.2 W/m·K)".into(),
+            thermal_conductivity_w_mk: 16.2,
+            density: 8000.0,
+            specific_heat_j_kgk: 500.0,
+        },
+        SolidMaterial {
+            id: "pcb_fr4".into(),
+            name_ko: "FR-4 PCB 기판 (0.35 W/m·K)".into(),
+            name_en: "FR-4 PCB Substrate (0.35 W/m·K)".into(),
+            thermal_conductivity_w_mk: 0.35,
+            density: 1850.0,
+            specific_heat_j_kgk: 1100.0,
+        },
+        SolidMaterial {
+            id: "plastic_abs".into(),
+            name_ko: "ABS / 폴리카보네이트 외함 (0.22 W/m·K)".into(),
+            name_en: "ABS / Polycarbonate Enclosure (0.22 W/m·K)".into(),
+            thermal_conductivity_w_mk: 0.22,
+            density: 1050.0,
+            specific_heat_j_kgk: 1400.0,
+        },
+        SolidMaterial {
+            id: "concrete".into(),
+            name_ko: "건축 콘크리트 / 벽체 (1.4 W/m·K)".into(),
+            name_en: "Architectural Concrete (1.4 W/m·K)".into(),
+            thermal_conductivity_w_mk: 1.4,
+            density: 2300.0,
+            specific_heat_j_kgk: 880.0,
+        },
+    ]
+}
+
+pub fn find_solid(id: &str) -> SolidMaterial {
+    builtin_solids()
+        .into_iter()
+        .find(|s| s.id == id)
+        .unwrap_or_else(|| builtin_solids().remove(0))
+}
+
+/// Beginner 1-click thermal component preset (no thermal engineering jargon needed).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ThermalComponentPreset {
+    pub id: &'static str,
+    pub name_ko: &'static str,
+    pub name_en: &'static str,
+    pub watts: f32,
+    pub material_id: &'static str,
+    pub max_safe_temp_c: f32,
+}
+
+pub fn builtin_thermal_presets() -> Vec<ThermalComponentPreset> {
+    vec![
+        ThermalComponentPreset {
+            id: "cpu_65w",
+            name_ko: "💻 CPU / 프로세서 칩셋 (65 W · 허용 85°C)",
+            name_en: "💻 CPU / Processor Package (65 W · Limit 85°C)",
+            watts: 65.0,
+            material_id: "silicon_die",
+            max_safe_temp_c: 85.0,
+        },
+        ThermalComponentPreset {
+            id: "gpu_180w",
+            name_ko: "🎮 고성능 GPU / AI 가속기 (180 W · 허용 88°C)",
+            name_en: "🎮 High-Power GPU / Accelerator (180 W · Limit 88°C)",
+            watts: 180.0,
+            material_id: "silicon_die",
+            max_safe_temp_c: 88.0,
+        },
+        ThermalComponentPreset {
+            id: "battery_30w",
+            name_ko: "🔋 배터리 모듈 / 셀 팩 (30 W · 허용 55°C)",
+            name_en: "🔋 EV / ESS Battery Module (30 W · Limit 55°C)",
+            watts: 30.0,
+            material_id: "al_6061",
+            max_safe_temp_c: 55.0,
+        },
+        ThermalComponentPreset {
+            id: "psu_22w",
+            name_ko: "⚡ 전원공급기 / 인버터 소자 (22 W · 허용 80°C)",
+            name_en: "⚡ Power Supply / MOSFET Module (22 W · Limit 80°C)",
+            watts: 22.0,
+            material_id: "al_6061",
+            max_safe_temp_c: 80.0,
+        },
+        ThermalComponentPreset {
+            id: "occupant_100w",
+            name_ko: "🧍 실내 재실자 인체 발열 (100 W · 쾌적 36°C)",
+            name_en: "🧍 Indoor Human Occupant (100 W · 36°C)",
+            watts: 100.0,
+            material_id: "concrete",
+            max_safe_temp_c: 42.0,
+        },
+    ]
+}
+
+/// Commercial axial fan / blower datasheet preset with realistic multi-point P-Q stall saddle curve.
+/// Curve points are `[q_m3_s, dp_pa]` sorted from shut-off (`Q = 0`) to free-delivery (`ΔP = 0`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FanDatasheetPreset {
+    pub id: &'static str,
+    pub name_ko: &'static str,
+    pub name_en: &'static str,
+    pub diameter_mm: f32,
+    pub rpm: f32,
+    pub max_pressure_pa: f32,
+    pub max_flow_m3s: f32,
+    pub pq_curve: Vec<[f32; 2]>,
+}
+
+pub fn builtin_fan_datasheets() -> Vec<FanDatasheetPreset> {
+    vec![
+        FanDatasheetPreset {
+            id: "server_40mm_1u",
+            name_ko: "40mm 1U 서버 고풍압 팬 (12,000 RPM · 240 Pa)",
+            name_en: "40mm 1U Server Counter-Rotating Fan (12,000 RPM · 240 Pa)",
+            diameter_mm: 40.0,
+            rpm: 12000.0,
+            max_pressure_pa: 240.0,
+            max_flow_m3s: 0.011,
+            pq_curve: vec![
+                [0.0, 240.0],
+                [0.0025, 195.0],
+                [0.0045, 162.0], // axial stall dip
+                [0.0065, 148.0],
+                [0.0090, 82.0],
+                [0.0110, 0.0],
+            ],
+        },
+        FanDatasheetPreset {
+            id: "chassis_80mm",
+            name_ko: "80mm 산업용 장비 쿨링팬 (3,800 RPM · 68 Pa)",
+            name_en: "80mm Industrial Chassis Fan (3,800 RPM · 68 Pa)",
+            diameter_mm: 80.0,
+            rpm: 3800.0,
+            max_pressure_pa: 68.0,
+            max_flow_m3s: 0.022,
+            pq_curve: vec![
+                [0.0, 68.0],
+                [0.005, 54.0],
+                [0.010, 41.0],
+                [0.016, 26.0],
+                [0.022, 0.0],
+            ],
+        },
+        FanDatasheetPreset {
+            id: "axial_120mm_high",
+            name_ko: "120mm 고효율 라디에이터 팬 (2,400 RPM · 42 Pa · 125 CMH)",
+            name_en: "120mm Radiator High-Static Fan (2,400 RPM · 42 Pa · 74 CFM)",
+            diameter_mm: 120.0,
+            rpm: 2400.0,
+            max_pressure_pa: 42.0,
+            max_flow_m3s: 0.035,
+            pq_curve: vec![
+                [0.0, 42.0],
+                [0.008, 33.0],
+                [0.015, 25.0],
+                [0.024, 17.0],
+                [0.035, 0.0],
+            ],
+        },
+        FanDatasheetPreset {
+            id: "hvac_250mm_duct",
+            name_ko: "250mm 공조 덕트 인라인 블로워 (2,850 RPM · 320 Pa · 950 CMH)",
+            name_en: "250mm HVAC Inline Duct Blower (2,850 RPM · 320 Pa · 560 CFM)",
+            diameter_mm: 250.0,
+            rpm: 2850.0,
+            max_pressure_pa: 320.0,
+            max_flow_m3s: 0.264,
+            pq_curve: vec![
+                [0.0, 320.0],
+                [0.060, 285.0],
+                [0.130, 230.0],
+                [0.200, 135.0],
+                [0.264, 0.0],
+            ],
+        },
+    ]
+}
+
+/// Piecewise-linear interpolation on a multi-point fan P-Q curve `[(q_m3s, dp_pa)]`.
+/// Falls back to standard quadratic curve `dp_max * (1 - (q/q_max)^2)` when `curve` has `< 2` points.
+pub fn eval_fan_pq_pressure(
+    curve: &[[f32; 2]],
+    q_m3s: f32,
+    max_pressure_pa: f32,
+    max_flow_m3s: f32,
+) -> f32 {
+    if curve.len() < 2 {
+        let r = q_m3s / max_flow_m3s.max(1e-5);
+        return max_pressure_pa * (1.0 - r * r.abs()).clamp(-0.5, 1.0);
+    }
+    if q_m3s <= curve[0][0] {
+        return curve[0][1];
+    }
+    for w in curve.windows(2) {
+        let [q0, p0] = w[0];
+        let [q1, p1] = w[1];
+        if q_m3s <= q1 {
+            let span = (q1 - q0).max(1e-7);
+            let t = ((q_m3s - q0) / span).clamp(0.0, 1.0);
+            return p0 + (p1 - p0) * t;
+        }
+    }
+    let last = curve[curve.len() - 1];
+    if q_m3s > last[0] {
+        let over = (q_m3s - last[0]) / max_flow_m3s.max(last[0]).max(1e-5);
+        (last[1] - max_pressure_pa * over).max(-0.5 * max_pressure_pa)
+    } else {
+        last[1]
+    }
+}
+

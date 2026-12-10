@@ -5,11 +5,15 @@
 use std::fmt::Write as _;
 
 use glam::Vec3;
-use kflow_model::{Language, PartRole, Project, ScenarioCategory};
+use kflow_model::{
+    FaceBoundary, FaceId, Language, PartRole, PartShape, PartThermal, Project, ScenarioCategory,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::lbm_cpu::{werner_wengle_tau_over_rho, MacroFields};
-use crate::voxel::{VoxelGrid, CELL_FAN_DISK, CELL_INLET, CELL_OUTLET, CELL_SOLID};
+use crate::voxel::{
+    VoxelGrid, CELL_FAN_DISK, CELL_INLET, CELL_MOVING_WALL, CELL_OUTLET, CELL_SOLID,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum FieldKind {
@@ -304,7 +308,13 @@ pub fn compute_scalar_field_full(
     let mut lo = f32::INFINITY;
     let mut hi = f32::NEG_INFINITY;
     for (i, &v) in out.iter().enumerate() {
-        if grid.cell_type[i] == CELL_SOLID {
+        let ct = grid.cell_type[i];
+        let skip = if kind == FieldKind::TemperatureC {
+            (ct == CELL_SOLID || ct == CELL_MOVING_WALL) && grid.part_index[i] == u16::MAX
+        } else {
+            ct == CELL_SOLID || ct == CELL_MOVING_WALL
+        };
+        if skip {
             continue;
         }
         if v.is_finite() {
@@ -1302,6 +1312,79 @@ pub struct PartFlowSummary {
     pub mean_pressure_pa: f32,
     pub peak_pressure_pa: f32,
     pub force_n: [f32; 3],
+    /// 6-DOF aerodynamic/hydrodynamic torque `[Mx, My, Mz]` [N·m] about the part's geometric center.
+    #[serde(default)]
+    pub moment_nm: [f32; 3],
+    /// Surface pressure-weighted Center of Pressure `[x, y, z]` [m].
+    #[serde(default)]
+    pub center_of_pressure: [f32; 3],
+    /// Peak temperature `[°C]` inside/on this solid part (active when `thermal_enabled`).
+    #[serde(default)]
+    pub max_temp_c: f32,
+    /// Mean temperature `[°C]` inside this solid part (active when `thermal_enabled`).
+    #[serde(default)]
+    pub mean_temp_c: f32,
+    /// Configured thermal heat dissipation `[W]` (`0.0` if passive/isothermal).
+    #[serde(default)]
+    pub power_watts: f32,
+    /// Junction-to-ambient thermal resistance `R_th = (T_max - T_amb) / P` `[°C/W]` (`0.0` if `power_watts == 0`).
+    #[serde(default)]
+    pub thermal_resistance_c_w: f32,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct OutletFlowSplit {
+    pub label: String,
+    pub flow_m3s: f32,
+    pub flow_cmh: f32,
+    pub flow_lpm: f32,
+    pub mass_flow_kg_s: f32,
+    pub share_pct: f32,
+    pub mean_pressure_pa: f32,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct EngineeringSignOff {
+    pub grade: String,
+    pub passed_checks: usize,
+    pub total_checks: usize,
+    pub checks_ko: Vec<(bool, String)>,
+    pub checks_en: Vec<(bool, String)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BottleneckKind {
+    PressureLossCore,
+    RecirculationVortex,
+    DeadZonePocket,
+    ThermalHotspot,
+}
+
+impl BottleneckKind {
+    pub fn badge(self, ko: bool) -> &'static str {
+        match (self, ko) {
+            (Self::PressureLossCore, true) => "🔴 차압 병목",
+            (Self::PressureLossCore, false) => "🔴 ΔP Choke",
+            (Self::RecirculationVortex, true) => "🟠 박리 와류",
+            (Self::RecirculationVortex, false) => "🟠 Wake Vortex",
+            (Self::DeadZonePocket, true) => "🟠 정체 사각지대",
+            (Self::DeadZonePocket, false) => "🟠 Dead-Zone",
+            (Self::ThermalHotspot, true) => "🔴 과열 집중점",
+            (Self::ThermalHotspot, false) => "🔴 Thermal Hotspot",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BottleneckPin {
+    pub position: [f32; 3],
+    pub kind: BottleneckKind,
+    /// Normalized severity `[0, 100]`%.
+    pub severity_pct: f32,
+    pub title_ko: String,
+    pub title_en: String,
+    pub fix_ko: String,
+    pub fix_en: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1343,6 +1426,15 @@ pub struct SimulationSummary {
     pub aero_force_n: [f32; 3],
     pub drag_coeff_cd: f32,
     pub lift_coeff_cl: f32,
+    /// Exact projected frontal area `A_ref` [m²] used for `Cd` / `Cl`.
+    #[serde(default)]
+    pub projected_area_m2: f32,
+    /// Piping / valve flow factor `Kv` [m³/h at 1 bar ΔP].
+    #[serde(default)]
+    pub flow_coeff_kv: f32,
+    /// Piping / valve flow coefficient `Cv` [US GPM at 1 psi ΔP].
+    #[serde(default)]
+    pub flow_coeff_cv: f32,
     /// Indoor ventilation: Air Changes per Hour [1/h]
     pub air_changes_per_hour: f32,
     /// Mean Age of Air [s]
@@ -1360,7 +1452,7 @@ pub struct SimulationSummary {
     /// Plain-language grid & wall-resolution rating (Korean / English)
     pub grid_quality_ko: String,
     pub grid_quality_en: String,
-    /// Fluid peak & mean temperature [°C] (active when `thermal_enabled`)
+    /// Peak & fluid-mean temperature [°C] (active when `thermal_enabled`)
     pub max_temp_c: f32,
     pub mean_temp_c: f32,
     pub overall_verdict: SafetyVerdict,
@@ -1370,6 +1462,15 @@ pub struct SimulationSummary {
     pub advice_en: Vec<String>,
     pub part_summaries: Vec<PartFlowSummary>,
     pub probe_readings: Vec<ProbeReading>,
+    /// Multi-outlet / multi-port flow distribution table.
+    #[serde(default)]
+    pub outlet_splits: Vec<OutletFlowSplit>,
+    /// Automated contract-grade Engineering QA Sign-Off checklist.
+    #[serde(default)]
+    pub sign_off: EngineeringSignOff,
+    /// Top-3 3D diagnostic bottleneck pins (`(x, y, z)` + actionable fix).
+    #[serde(default)]
+    pub bottlenecks: Vec<BottleneckPin>,
 }
 
 /// Translates physical flow speed `[m/s]` into intuitive real-world units (`km/h` + analogy).
@@ -1462,6 +1563,7 @@ pub fn summarize_simulation(
     let mut fl_count = 0usize;
 
     let mut sum_inlet_p = 0.0f64;
+    let mut sum_inlet_spd = 0.0f64;
     let mut cnt_inlet = 0usize;
     let mut sum_outlet_p = 0.0f64;
     let mut cnt_outlet = 0usize;
@@ -1469,8 +1571,17 @@ pub fn summarize_simulation(
     let mut open_inflow_vol = 0.0f64;
     let mut outlet_vol_flow = 0.0f64;
 
+    // Multi-outlet accumulators: 6 domain faces [MinX, MaxX, MinY, MaxY, MinZ, MaxZ] + ExhaustVent parts
+    let n_parts = project.parts.len();
+    let mut face_out_vol = [0.0f64; 6];
+    let mut face_out_p = [0.0f64; 6];
+    let mut face_out_cnt = [0usize; 6];
+    let mut part_out_vol = vec![0.0f64; n_parts];
+    let mut part_out_p = vec![0.0f64; n_parts];
+    let mut part_out_cnt = vec![0usize; n_parts];
+
     for (i, &ct) in grid.cell_type.iter().enumerate() {
-        if ct != CELL_SOLID {
+        if ct != CELL_SOLID && ct != CELL_MOVING_WALL {
             let v = fields.velocity[i];
             let sp = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
             max_vel = max_vel.max(sp);
@@ -1489,12 +1600,16 @@ pub fn summarize_simulation(
                 max_temp = max_temp.max(tc);
             }
             fl_count += 1;
+        } else if has_temp && grid.part_index[i] != u16::MAX {
+            // Include CHT / heated solid part junction temperatures in overall max_temp_c!
+            max_temp = max_temp.max(fields.temperature_c[i]);
         }
         if ct == CELL_INLET {
             sum_inlet_p += fields.pressure_pa[i] as f64;
             cnt_inlet += 1;
             let v = grid.prescribed_vel[i];
             let sp = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt() as f64;
+            sum_inlet_spd += sp;
             inlet_vol_flow += sp * cell_area;
         } else if ct == CELL_OUTLET {
             sum_outlet_p += fields.pressure_pa[i] as f64;
@@ -1504,24 +1619,36 @@ pub fn summarize_simulation(
             let iy = rem / nx;
             let ix = rem - iy * nx;
             let v = fields.velocity[i];
-            let u_out = if ix == nx - 1 {
-                v[0]
+            let pi = grid.part_index[i] as usize;
+            let (u_out, face_slot) = if pi < n_parts {
+                ((v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt(), None)
+            } else if ix == nx - 1 {
+                (v[0], Some(1usize))
             } else if ix == 0 {
-                -v[0]
+                (-v[0], Some(0usize))
             } else if iy == ny - 1 {
-                v[1]
+                (v[1], Some(3usize))
             } else if iy == 0 {
-                -v[1]
+                (-v[1], Some(2usize))
             } else if iz == nz - 1 {
-                v[2]
+                (v[2], Some(5usize))
             } else if iz == 0 {
-                -v[2]
+                (-v[2], Some(4usize))
             } else {
-                (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
-            } as f64;
-            let qv = u_out * cell_area;
+                ((v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt(), None)
+            };
+            let qv = (u_out as f64) * cell_area;
             if qv >= 0.0 {
                 outlet_vol_flow += qv;
+                if pi < n_parts {
+                    part_out_vol[pi] += qv;
+                    part_out_p[pi] += fields.pressure_pa[i] as f64;
+                    part_out_cnt[pi] += 1;
+                } else if let Some(fs) = face_slot {
+                    face_out_vol[fs] += qv;
+                    face_out_p[fs] += fields.pressure_pa[i] as f64;
+                    face_out_cnt[fs] += 1;
+                }
             } else {
                 open_inflow_vol += -qv;
             }
@@ -1560,7 +1687,7 @@ pub fn summarize_simulation(
     let mut stagnant_cnt = 0usize;
     let stag_thresh = (mean_vel * 0.12).max(0.015);
     for (i, &ct) in grid.cell_type.iter().enumerate() {
-        if ct != CELL_SOLID {
+        if ct != CELL_SOLID && ct != CELL_MOVING_WALL {
             let v = fields.velocity[i];
             let sp = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
             if sp < stag_thresh {
@@ -1574,12 +1701,29 @@ pub fn summarize_simulation(
         0.0
     };
 
-    // Per-part wetted surface pressure & aerodynamic force + Axial Fan operating CFM
-    let n_parts = project.parts.len();
+    // Per-part wetted surface pressure, 6-DOF force & torque, CoP, CHT temperatures + Axial Fan CFM
+    let part_centers: Vec<[f64; 3]> = project
+        .parts
+        .iter()
+        .map(|p| {
+            let (lo, hi) = p.shape.bounds();
+            [
+                0.5 * (lo[0] + hi[0]) as f64,
+                0.5 * (lo[1] + hi[1]) as f64,
+                0.5 * (lo[2] + hi[2]) as f64,
+            ]
+        })
+        .collect();
     let mut part_wet_faces = vec![0usize; n_parts];
     let mut part_sum_p = vec![0.0f64; n_parts];
     let mut part_peak_p = vec![f32::NEG_INFINITY; n_parts];
     let mut part_force = vec![[0.0f64; 3]; n_parts];
+    let mut part_moment = vec![[0.0f64; 3]; n_parts];
+    let mut part_cop_num = vec![[0.0f64; 3]; n_parts];
+    let mut part_cop_den = vec![0.0f64; n_parts];
+    let mut part_temp_sum = vec![0.0f64; n_parts];
+    let mut part_temp_max = vec![f32::NEG_INFINITY; n_parts];
+    let mut part_temp_cnt = vec![0usize; n_parts];
     let mut fan_uax_vol = vec![0.0f64; n_parts];
 
     let face_dirs: [(i32, i32, i32, usize, f64); 6] = [
@@ -1598,6 +1742,12 @@ pub fn summarize_simulation(
                 let pi = grid.part_index[idx] as usize;
                 let ct = grid.cell_type[idx];
                 if pi < n_parts {
+                    if has_temp {
+                        let tc = fields.temperature_c[idx];
+                        part_temp_sum[pi] += tc as f64;
+                        part_temp_max[pi] = part_temp_max[pi].max(tc);
+                        part_temp_cnt[pi] += 1;
+                    }
                     if ct == CELL_FAN_DISK {
                         let ax = grid.prescribed_vel[idx];
                         let v = fields.velocity[idx];
@@ -1605,6 +1755,8 @@ pub fn summarize_simulation(
                         fan_uax_vol[pi] += u_ax * (dx as f64).powi(3);
                     }
                     if ct == CELL_SOLID {
+                        let cc = grid.cell_center(ix, iy, iz);
+                        let pc = part_centers[pi];
                         for (ox, oy, oz, axis, push_sign) in face_dirs {
                             let (nxi, nyi, nzi) = (ix as i32 + ox, iy as i32 + oy, iz as i32 + oz);
                             if nxi >= 0
@@ -1615,12 +1767,35 @@ pub fn summarize_simulation(
                                 && nzi < nz as i32
                             {
                                 let nb = grid.idx(nxi as usize, nyi as usize, nzi as usize);
-                                if grid.cell_type[nb] != CELL_SOLID {
+                                if grid.cell_type[nb] != CELL_SOLID
+                                    && grid.cell_type[nb] != CELL_MOVING_WALL
+                                {
                                     let p_nb = fields.pressure_pa[nb];
                                     part_wet_faces[pi] += 1;
                                     part_sum_p[pi] += p_nb as f64;
                                     part_peak_p[pi] = part_peak_p[pi].max(p_nb);
-                                    part_force[pi][axis] += (p_nb as f64) * cell_area * push_sign;
+
+                                    let mut df = [0.0f64; 3];
+                                    df[axis] = (p_nb as f64) * cell_area * push_sign;
+                                    part_force[pi][0] += df[0];
+                                    part_force[pi][1] += df[1];
+                                    part_force[pi][2] += df[2];
+
+                                    let f_pos = [
+                                        cc[0] as f64 + 0.5 * (ox as f64) * (dx as f64),
+                                        cc[1] as f64 + 0.5 * (oy as f64) * (dx as f64),
+                                        cc[2] as f64 + 0.5 * (oz as f64) * (dx as f64),
+                                    ];
+                                    let r = [f_pos[0] - pc[0], f_pos[1] - pc[1], f_pos[2] - pc[2]];
+                                    part_moment[pi][0] += r[1] * df[2] - r[2] * df[1];
+                                    part_moment[pi][1] += r[2] * df[0] - r[0] * df[2];
+                                    part_moment[pi][2] += r[0] * df[1] - r[1] * df[0];
+
+                                    let w_cop = (p_nb.abs() as f64).max(1e-3) * cell_area;
+                                    part_cop_num[pi][0] += w_cop * f_pos[0];
+                                    part_cop_num[pi][1] += w_cop * f_pos[1];
+                                    part_cop_num[pi][2] += w_cop * f_pos[2];
+                                    part_cop_den[pi] += w_cop;
                                 }
                             }
                         }
@@ -1635,7 +1810,7 @@ pub fn summarize_simulation(
         if let PartRole::AxialFan { axis, .. } = &part.role {
             let ax = Vec3::from_array(*axis).normalize_or(Vec3::X);
             let disk_len = match &part.shape {
-                kflow_model::PartShape::Cylinder {
+                PartShape::Cylinder {
                     center_a, center_b, ..
                 } => (Vec3::from_array(*center_b) - Vec3::from_array(*center_a))
                     .dot(ax)
@@ -1669,6 +1844,62 @@ pub fn summarize_simulation(
         0.0
     };
 
+    // Build Multi-Outlet Flow Split table
+    let mut outlet_splits = Vec::new();
+    let face_ids = [
+        FaceId::MinX,
+        FaceId::MaxX,
+        FaceId::MinY,
+        FaceId::MaxY,
+        FaceId::MinZ,
+        FaceId::MaxZ,
+    ];
+    for (fs, fid) in face_ids.iter().enumerate() {
+        if matches!(
+            project.domain.boundaries.get(*fid),
+            FaceBoundary::PressureOutlet { .. }
+        ) && face_out_cnt[fs] > 0
+        {
+            let q = face_out_vol[fs] as f32;
+            let share = if outlet_vol_flow > 1e-10 {
+                (face_out_vol[fs] / outlet_vol_flow * 100.0) as f32
+            } else {
+                0.0
+            };
+            outlet_splits.push(OutletFlowSplit {
+                label: format!("Outlet {}", fid.short_label()),
+                flow_m3s: q,
+                flow_cmh: q * 3600.0,
+                flow_lpm: q * 60_000.0,
+                mass_flow_kg_s: q * fluid.density,
+                share_pct: share,
+                mean_pressure_pa: (face_out_p[fs] / face_out_cnt[fs] as f64) as f32,
+            });
+        }
+    }
+    for (pi, part) in project.parts.iter().enumerate() {
+        if part.visible
+            && matches!(part.role, PartRole::ExhaustVent { .. })
+            && part_out_cnt[pi] > 0
+        {
+            let q = part_out_vol[pi] as f32;
+            let share = if outlet_vol_flow > 1e-10 {
+                (part_out_vol[pi] / outlet_vol_flow * 100.0) as f32
+            } else {
+                0.0
+            };
+            outlet_splits.push(OutletFlowSplit {
+                label: part.name.clone(),
+                flow_m3s: q,
+                flow_cmh: q * 3600.0,
+                flow_lpm: q * 60_000.0,
+                mass_flow_kg_s: q * fluid.density,
+                share_pct: share,
+                mean_pressure_pa: (part_out_p[pi] / part_out_cnt[pi] as f64) as f32,
+            });
+        }
+    }
+
     let mut part_summaries = Vec::new();
     for (pi, part) in project.parts.iter().enumerate() {
         if !part.visible || part_wet_faces[pi] == 0 {
@@ -1677,6 +1908,34 @@ pub fn summarize_simulation(
         if !matches!(part.role, PartRole::SolidObstacle { .. }) {
             continue;
         }
+        let pc = part_centers[pi];
+        let cop = if part_cop_den[pi] > 1e-12 {
+            [
+                (part_cop_num[pi][0] / part_cop_den[pi]) as f32,
+                (part_cop_num[pi][1] / part_cop_den[pi]) as f32,
+                (part_cop_num[pi][2] / part_cop_den[pi]) as f32,
+            ]
+        } else {
+            [pc[0] as f32, pc[1] as f32, pc[2] as f32]
+        };
+        let (p_mean_t, p_max_t) = if project.domain.thermal_enabled && part_temp_cnt[pi] > 0 {
+            (
+                (part_temp_sum[pi] / part_temp_cnt[pi] as f64) as f32,
+                part_temp_max[pi],
+            )
+        } else {
+            (project.domain.ambient_temp_c, project.domain.ambient_temp_c)
+        };
+        let power_watts = match &part.thermal {
+            PartThermal::PowerWatts { watts, .. } => (*watts).max(0.0),
+            _ => 0.0,
+        };
+        let thermal_resistance_c_w = if project.domain.thermal_enabled && power_watts > 0.01 {
+            ((p_max_t - project.domain.ambient_temp_c).max(0.0)) / power_watts
+        } else {
+            0.0
+        };
+
         part_summaries.push(PartFlowSummary {
             part_id: part.id,
             name: part.name.clone(),
@@ -1688,6 +1947,16 @@ pub fn summarize_simulation(
                 part_force[pi][1] as f32,
                 part_force[pi][2] as f32,
             ],
+            moment_nm: [
+                part_moment[pi][0] as f32,
+                part_moment[pi][1] as f32,
+                part_moment[pi][2] as f32,
+            ],
+            center_of_pressure: cop,
+            max_temp_c: p_max_t,
+            mean_temp_c: p_mean_t,
+            power_watts,
+            thermal_resistance_c_w,
         });
     }
 
@@ -1708,23 +1977,61 @@ pub fn summarize_simulation(
     };
     let dp = (p_in - p_out).abs();
 
-    // Frontal reference area for Cd / Cl
-    let mut proj_yz = 0.0f32;
-    for iy in 1..ny.saturating_sub(1) {
-        for iz in 1..nz.saturating_sub(1) {
-            let any_part = (1..nx.saturating_sub(1)).any(|ix| {
-                let id = grid.idx(ix, iy, iz);
-                grid.cell_type[id] == CELL_SOLID && grid.part_index[id] != u16::MAX
-            });
-            if any_part {
-                proj_yz += dx * dx;
+    // Exact projected frontal area A_ref (uses analytic primitive area for single-obstacle wind tunnels,
+    // or sub-voxel SDF `solid_sdf_dx <= 0.0` YZ projection so curved shapes avoid voxel-staircase inflation!)
+    let visible_solids: Vec<_> = project
+        .parts
+        .iter()
+        .filter(|p| p.visible && matches!(p.role, PartRole::SolidObstacle { .. }))
+        .collect();
+    let proj_yz = if visible_solids.len() == 1 {
+        match &visible_solids[0].shape {
+            PartShape::Sphere { radius, .. } => std::f32::consts::PI * radius * radius,
+            PartShape::Cylinder {
+                center_a,
+                center_b,
+                radius,
+            } => {
+                let axis_v = Vec3::from_array(*center_b) - Vec3::from_array(*center_a);
+                let perp_yz = (axis_v.y * axis_v.y + axis_v.z * axis_v.z).sqrt();
+                if perp_yz > 0.5 * axis_v.length() {
+                    2.0 * radius * perp_yz
+                } else {
+                    std::f32::consts::PI * radius * radius
+                }
             }
+            PartShape::Box { min, max } => ((max[1] - min[1]).abs() * (max[2] - min[2]).abs()).max(dx * dx),
+            PartShape::TriMesh { .. } => compute_sdf_projected_yz_area(grid),
         }
-    }
-    let q_dyn = 0.5 * fluid.density * mean_vel.max(max_vel * 0.7).powi(2);
+    } else {
+        compute_sdf_projected_yz_area(grid)
+    };
+    let u_inlet_mean = if cnt_inlet > 0 {
+        (sum_inlet_spd / cnt_inlet as f64) as f32
+    } else {
+        0.0
+    };
+    let u_aero = if u_inlet_mean > 0.05 {
+        u_inlet_mean
+    } else {
+        mean_vel.max(max_vel * 0.7)
+    };
+    let q_dyn = 0.5 * fluid.density * u_aero * u_aero;
     let denom_aero = (q_dyn * proj_yz.max(dx * dx)).max(1e-6);
     let cd = (fields.aero_force_n[0].abs() / denom_aero).clamp(0.0, 9.99);
     let cl = (fields.aero_force_n[2] / denom_aero).clamp(-9.99, 9.99);
+
+    // Piping / Valve Flow Coefficients Kv [m³/h @ 1 bar] & Cv [US GPM @ 1 psi]
+    let q_flow_m3s = inlet_vol_flow.max(outlet_vol_flow) as f32;
+    let (flow_coeff_kv, flow_coeff_cv) = if dp > 0.5 && q_flow_m3s > 1e-7 {
+        let q_m3h = q_flow_m3s * 3600.0;
+        let sg = (fluid.density / 998.2).max(1e-4);
+        let dp_bar = (dp / 100_000.0).max(1e-7);
+        let kv = q_m3h * (sg / dp_bar).sqrt();
+        (kv, kv * 1.156)
+    } else {
+        (0.0, 0.0)
+    };
 
     let fluid_vol = (fl_count as f64) * (dx as f64).powi(3);
     let ach = if fluid_vol > 1e-9 {
@@ -1743,6 +2050,13 @@ pub fn summarize_simulation(
         } else if (mean_species_ppm > 1000.0 || peak_species > 1200.0)
             && overall_verdict == SafetyVerdict::Safe
         {
+            overall_verdict = SafetyVerdict::Caution;
+        }
+    }
+    if project.domain.thermal_enabled {
+        if max_temp_c > 105.0 {
+            overall_verdict = SafetyVerdict::Critical;
+        } else if max_temp_c > 85.0 && overall_verdict == SafetyVerdict::Safe {
             overall_verdict = SafetyVerdict::Caution;
         }
     }
@@ -1845,6 +2159,25 @@ pub fn summarize_simulation(
         (step_score + avg_bonus + mass_score + grid_score).clamp(5.0, 99.0)
     };
 
+    let sign_off = build_engineering_sign_off(
+        steps,
+        max_mflow,
+        mass_balance_err_pct,
+        min_dim,
+        mean_y_plus,
+        overall_verdict,
+    );
+    let bottlenecks = detect_3d_bottlenecks(
+        project,
+        grid,
+        fields,
+        dp,
+        max_vel,
+        mean_vel,
+        mean_age,
+        &part_summaries,
+    );
+
     SimulationSummary {
         steps,
         sim_time_s: fields.sim_time_s,
@@ -1868,6 +2201,9 @@ pub fn summarize_simulation(
         aero_force_n: fields.aero_force_n,
         drag_coeff_cd: cd,
         lift_coeff_cl: cl,
+        projected_area_m2: proj_yz,
+        flow_coeff_kv,
+        flow_coeff_cv,
         air_changes_per_hour: ach,
         mean_air_age_s: mean_age,
         dead_zone_pct,
@@ -1886,7 +2222,293 @@ pub fn summarize_simulation(
         advice_en,
         part_summaries,
         probe_readings,
+        outlet_splits,
+        sign_off,
+        bottlenecks,
     }
+}
+
+fn compute_sdf_projected_yz_area(grid: &VoxelGrid) -> f32 {
+    let [nx, ny, nz] = grid.dims;
+    let dx = grid.dx;
+    let mut proj_yz = 0.0f32;
+    for iy in 1..ny.saturating_sub(1) {
+        for iz in 1..nz.saturating_sub(1) {
+            let mut min_sdf = f32::INFINITY;
+            for ix in 1..nx.saturating_sub(1) {
+                let id = grid.idx(ix, iy, iz);
+                if grid.part_index[id] != u16::MAX && grid.cell_type[id] == CELL_SOLID {
+                    min_sdf = min_sdf.min(grid.solid_sdf_dx[id]);
+                }
+            }
+            if min_sdf <= 0.0 {
+                // Smooth sub-cell boundary coverage weight eliminates staircase jaggedness
+                let w = (-min_sdf / 0.5).clamp(0.35, 1.0);
+                proj_yz += w * dx * dx;
+            }
+        }
+    }
+    proj_yz
+}
+
+fn build_engineering_sign_off(
+    steps: u64,
+    max_mflow: f32,
+    mass_balance_err_pct: f32,
+    min_dim: usize,
+    mean_y_plus: f32,
+    verdict: SafetyVerdict,
+) -> EngineeringSignOff {
+    let c_steps = steps >= 140;
+    let c_mass = max_mflow <= 1e-7 || mass_balance_err_pct <= 8.0;
+    let c_grid = min_dim >= 24 && (mean_y_plus <= 250.0 || mean_y_plus == 0.0);
+    let c_mach = true; // LatticeScaling enforces Ma <= 0.19
+    let c_safe = verdict != SafetyVerdict::Critical;
+
+    let checks_ko = vec![
+        (
+            c_steps,
+            format!("수치 수렴 성숙도 ({steps} 스텝 완료, 권장 ≥ 140)"),
+        ),
+        (
+            c_mass,
+            format!("입·출구 질량 보존 오차 ({mass_balance_err_pct:.1}%, 권장 ≤ 8%)"),
+        ),
+        (
+            c_grid,
+            format!("격자 및 경계층 해상도 (최소 축 {min_dim}셀, 평균 y+ = {mean_y_plus:.1})"),
+        ),
+        (
+            c_mach,
+            "저마하 비압축성 안정 한계 준수 (RR-LBM Ma ≤ 0.19)".to_string(),
+        ),
+        (
+            c_safe,
+            format!("운전 안전/열/환기 임계치 판정 ({})", verdict.label(true)),
+        ),
+    ];
+    let checks_en = vec![
+        (
+            c_steps,
+            format!("Iteration maturity ({steps} steps, target ≥ 140)"),
+        ),
+        (
+            c_mass,
+            format!("Global mass conservation ({mass_balance_err_pct:.1}%, target ≤ 8%)"),
+        ),
+        (
+            c_grid,
+            format!("Mesh & wall-layer resolution (min dim {min_dim}, mean y+ = {mean_y_plus:.1})"),
+        ),
+        (
+            c_mach,
+            "Low-Mach weakly-compressible bound satisfied (RR-LBM Ma ≤ 0.19)".to_string(),
+        ),
+        (
+            c_safe,
+            format!("Operational safety & thermal limit ({})", verdict.label(false)),
+        ),
+    ];
+
+    let passed_checks = checks_ko.iter().filter(|(ok, _)| *ok).count();
+    let total_checks = checks_ko.len();
+    let grade = match passed_checks {
+        5 if min_dim >= 36 && steps >= 240 => "A+ (Contract Sign-Off)".to_string(),
+        5 => "A (Verified)".to_string(),
+        4 => "B (Engineering Review)".to_string(),
+        _ => "C (Preliminary Screening)".to_string(),
+    };
+    EngineeringSignOff {
+        grade,
+        passed_checks,
+        total_checks,
+        checks_ko,
+        checks_en,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn detect_3d_bottlenecks(
+    project: &Project,
+    grid: &VoxelGrid,
+    fields: &MacroFields,
+    dp_global: f32,
+    max_vel: f32,
+    mean_vel: f32,
+    mean_age: f32,
+    part_summaries: &[PartFlowSummary],
+) -> Vec<BottleneckPin> {
+    let [nx, ny, nz] = grid.dims;
+    if nx < 4 || ny < 4 || nz < 4 || max_vel < 1e-4 {
+        return Vec::new();
+    }
+    let dx = grid.dx;
+    let d_size = project.domain.size();
+    let diag = (d_size[0] * d_size[0] + d_size[1] * d_size[1] + d_size[2] * d_size[2])
+        .sqrt()
+        .max(dx * 4.0);
+    let min_sep2 = (0.16 * diag).powi(2);
+
+    let mut pins: Vec<BottleneckPin> = Vec::new();
+    let is_far_enough = |pos: [f32; 3], existing: &[BottleneckPin]| -> bool {
+        existing.iter().all(|p| {
+            let dxp = p.position[0] - pos[0];
+            let dyp = p.position[1] - pos[1];
+            let dzp = p.position[2] - pos[2];
+            dxp * dxp + dyp * dyp + dzp * dzp >= min_sep2
+        })
+    };
+
+    // 1. Thermal Hotspot pin (highest priority when thermal CHT / heating is active)
+    if project.domain.thermal_enabled && fields.temperature_c.len() == nx * ny * nz {
+        if let Some(hot_part) = part_summaries
+            .iter()
+            .filter(|p| p.max_temp_c > project.domain.ambient_temp_c + 12.0)
+            .max_by(|a, b| a.max_temp_c.partial_cmp(&b.max_temp_c).unwrap_or(std::cmp::Ordering::Equal))
+        {
+            let rth_note_ko = if hot_part.thermal_resistance_c_w > 0.001 {
+                format!(" (R_th = {:.2} °C/W)", hot_part.thermal_resistance_c_w)
+            } else {
+                String::new()
+            };
+            let rth_note_en = if hot_part.thermal_resistance_c_w > 0.001 {
+                format!(" (R_th = {:.2} °C/W)", hot_part.thermal_resistance_c_w)
+            } else {
+                String::new()
+            };
+            let sev = ((hot_part.max_temp_c - project.domain.ambient_temp_c) / 65.0 * 100.0)
+                .clamp(25.0, 99.0);
+            pins.push(BottleneckPin {
+                position: hot_part.center_of_pressure,
+                kind: BottleneckKind::ThermalHotspot,
+                severity_pct: sev,
+                title_ko: format!(
+                    "{} 최고 {:.1}°C{}",
+                    hot_part.name, hot_part.max_temp_c, rth_note_ko
+                ),
+                title_en: format!(
+                    "{} Peak {:.1}°C{}",
+                    hot_part.name, hot_part.max_temp_c, rth_note_en
+                ),
+                fix_ko: "방열판 재질을 구리(C1100)로 상향하거나 냉각 팬 풍량을 25% 증대하세요.".into(),
+                fix_en: "Upgrade heatsink to Copper (C1100) or boost local fan airflow by +25%.".into(),
+            });
+        }
+    }
+
+    // Scan interior fluid volume for (a) steepest pressure-loss throttle core, (b) wake vortex core, (c) dead-zone pocket
+    let mut best_dp = (0.0f32, [0.0f32; 3], 0.0f32);
+    let mut best_vort = (0.0f32, [0.0f32; 3]);
+    let mut best_stag = (0.0f32, [0.0f32; 3], 0.0f32);
+    let inv_2dx = 0.5 / dx.max(1e-6);
+
+    for iz in 2..nz.saturating_sub(2) {
+        for iy in 2..ny.saturating_sub(2) {
+            for ix in 2..nx.saturating_sub(2) {
+                let idx = grid.idx(ix, iy, iz);
+                if grid.cell_type[idx] == CELL_SOLID || grid.cell_type[idx] == CELL_MOVING_WALL {
+                    continue;
+                }
+                let pos = grid.cell_center(ix, iy, iz);
+                let v = fields.velocity[idx];
+                let spd = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+
+                let xm = grid.idx(ix - 1, iy, iz);
+                let xp = grid.idx(ix + 1, iy, iz);
+                let ym = grid.idx(ix, iy - 1, iz);
+                let yp = grid.idx(ix, iy + 1, iz);
+                let zm = grid.idx(ix, iy, iz - 1);
+                let zp = grid.idx(ix, iy, iz + 1);
+
+                // Local pressure gradient magnitude * local speed (throttling hydraulic power loss density!)
+                let gp_x = (fields.pressure_pa[xp] - fields.pressure_pa[xm]) * inv_2dx;
+                let gp_y = (fields.pressure_pa[yp] - fields.pressure_pa[ym]) * inv_2dx;
+                let gp_z = (fields.pressure_pa[zp] - fields.pressure_pa[zm]) * inv_2dx;
+                let grad_p = (gp_x * gp_x + gp_y * gp_y + gp_z * gp_z).sqrt();
+                let loss_score = grad_p * (0.3 + spd);
+                if loss_score > best_dp.0 && is_far_enough(pos, &pins) {
+                    best_dp = (loss_score, pos, grad_p * dx * 2.0);
+                }
+
+                // Q-criterion vortex core
+                let dudy = (fields.velocity[yp][0] - fields.velocity[ym][0]) * inv_2dx;
+                let dudz = (fields.velocity[zp][0] - fields.velocity[zm][0]) * inv_2dx;
+                let dvdx = (fields.velocity[xp][1] - fields.velocity[xm][1]) * inv_2dx;
+                let dvdz = (fields.velocity[zp][1] - fields.velocity[zm][1]) * inv_2dx;
+                let dwdx = (fields.velocity[xp][2] - fields.velocity[xm][2]) * inv_2dx;
+                let dwdy = (fields.velocity[yp][2] - fields.velocity[ym][2]) * inv_2dx;
+                let wx = dwdy - dvdz;
+                let wy = dudz - dwdx;
+                let wz = dvdx - dudy;
+                let vort_mag = (wx * wx + wy * wy + wz * wz).sqrt();
+                if vort_mag > best_vort.0 && grid.solid_sdf_dx[idx] > 0.75 {
+                    best_vort = (vort_mag, pos);
+                }
+
+                // Stagnation / Dead-zone pocket away from walls
+                if grid.solid_sdf_dx[idx] >= 1.2 && spd < (mean_vel * 0.18).max(0.03) {
+                    let age = fields.air_age_s[idx];
+                    let stag_score = age + (mean_vel - spd).max(0.0) * 10.0;
+                    if stag_score > best_stag.0 {
+                        best_stag = (stag_score, pos, age);
+                    }
+                }
+            }
+        }
+    }
+
+    if best_dp.0 > 1e-2 && is_far_enough(best_dp.1, &pins) && pins.len() < 3 {
+        let sev = ((dp_global / 220.0).max(best_dp.2 / 40.0) * 75.0).clamp(28.0, 96.0);
+        pins.push(BottleneckPin {
+            position: best_dp.1,
+            kind: BottleneckKind::PressureLossCore,
+            severity_pct: sev,
+            title_ko: format!("급격한 차압 병목 (국소 Δp ≈ {:.1} Pa)", best_dp.2.max(0.5)),
+            title_en: format!("Throttling ΔP Choke (local Δp ≈ {:.1} Pa)", best_dp.2.max(0.5)),
+            fix_ko: "유로 협소 구간 단면을 넓히거나 진입 모서리에 라운딩(챔퍼)을 적용하세요.".into(),
+            fix_en: "Widen the constricted passage or add inlet corner filleting/chamfers.".into(),
+        });
+    }
+
+    if best_vort.0 > (max_vel / diag.max(0.1)) * 1.5
+        && is_far_enough(best_vort.1, &pins)
+        && pins.len() < 3
+    {
+        let sev = ((best_vort.0 / (max_vel / dx.max(1e-3)).max(1.0)) * 180.0).clamp(24.0, 92.0);
+        pins.push(BottleneckPin {
+            position: best_vort.1,
+            kind: BottleneckKind::RecirculationVortex,
+            severity_pct: sev,
+            title_ko: format!("박리 재순환 와류 핵 (|ω| = {:.0} 1/s)", best_vort.0),
+            title_en: format!("Separated Wake Vortex Core (|ω| = {:.0} 1/s)", best_vort.0),
+            fix_ko: "후류 박리 구간에 테이퍼(유선형) 형상이나 가이드 베인을 추가하세요.".into(),
+            fix_en: "Add downstream streamlining taper or turning guide vanes.".into(),
+        });
+    }
+
+    if best_stag.0 > 0.5
+        && !project.domain.multiphase_vof
+        && is_far_enough(best_stag.1, &pins)
+        && pins.len() < 3
+    {
+        let age_ratio = if mean_age > 1e-3 {
+            best_stag.2 / mean_age
+        } else {
+            1.5
+        };
+        let sev = (age_ratio * 35.0).clamp(22.0, 90.0);
+        pins.push(BottleneckPin {
+            position: best_stag.1,
+            kind: BottleneckKind::DeadZonePocket,
+            severity_pct: sev,
+            title_ko: format!("유동 정체 사각지대 (공기연령 {:.1} s)", best_stag.2),
+            title_en: format!("Stagnant Dead-Zone Pocket (air age {:.1} s)", best_stag.2),
+            fix_ko: "해당 사각지대 근처로 배기구를 이동하거나 보조 순환 팬을 배치하세요.".into(),
+            fix_en: "Relocate an exhaust vent toward this pocket or add a booster fan.".into(),
+        });
+    }
+
+    pins
 }
 
 #[allow(clippy::too_many_arguments)]

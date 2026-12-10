@@ -5,7 +5,10 @@
 //! with X-ray parity interior classification for closed 3D solids.
 
 use glam::Vec3;
-use kflow_model::{DomainConfig, FaceBoundary, PartRole, PartShape, Project};
+use kflow_model::{
+    eval_fan_pq_pressure, find_solid, DomainConfig, FaceBoundary, FaceId, PartRole, PartShape,
+    PartThermal, Project,
+};
 use rayon::prelude::*;
 
 pub const CELL_FLUID: u8 = 0;
@@ -14,22 +17,34 @@ pub const CELL_INLET: u8 = 2;
 pub const CELL_OUTLET: u8 = 3;
 pub const CELL_POROUS: u8 = 4;
 pub const CELL_FAN_DISK: u8 = 5;
+pub const CELL_MOVING_WALL: u8 = 6;
+
+pub const THERMAL_MODE_FLUID: u8 = 0;
+pub const THERMAL_MODE_FIXED_T: u8 = 1;
+pub const THERMAL_MODE_CHT_SOLID: u8 = 2;
 
 #[derive(Clone, Debug)]
 pub struct VoxelGrid {
     pub dims: [usize; 3],
     pub origin: [f32; 3],
     pub dx: f32,
-    /// Cell classification (`CELL_FLUID`, `CELL_SOLID`, `CELL_INLET`, `CELL_OUTLET`, `CELL_POROUS`, `CELL_FAN_DISK`).
+    /// Cell classification (`CELL_FLUID`, `CELL_SOLID`, `CELL_INLET`, `CELL_OUTLET`, `CELL_POROUS`, `CELL_FAN_DISK`, `CELL_MOVING_WALL`).
     pub cell_type: Vec<u8>,
     /// Index into `Project::parts` (`u16::MAX` if domain/background fluid or boundary).
     pub part_index: Vec<u16>,
-    /// Prescribed velocity `[ux, uy, uz]` [m/s] for `CELL_INLET`, or unit thrust axis for `CELL_FAN_DISK`.
+    /// Prescribed velocity `[ux, uy, uz]` [m/s] for `CELL_INLET`/`CELL_MOVING_WALL`, or unit thrust axis for `CELL_FAN_DISK`.
     pub prescribed_vel: Vec<[f32; 3]>,
-    /// Porous resistance `K` [1/m] for `CELL_POROUS`.
+    /// Target static gauge pressure [Pa] for `CELL_OUTLET`.
+    pub outlet_gauge_pa: Vec<f32>,
+    /// Porous Darcy viscous/linear resistance `K` [1/m] for `CELL_POROUS`.
     pub porous_loss: Vec<f32>,
+    /// Anisotropic Forchheimer inertial quadratic loss `[C2_x, C2_y, C2_z]` [1/m] for `CELL_POROUS`.
+    pub porous_c2: Vec<[f32; 3]>,
     /// Per-cell axial fan P-Q parameters `[a_max_m_s2, u_max_m_s]` for `CELL_FAN_DISK`.
     pub fan_pq: Vec<[f32; 2]>,
+    /// Normalized 4-point P-Q curve lookup `[p(0.25 Qmax), p(0.50 Qmax), p(0.75 Qmax), p(1.00 Qmax)] / Pmax`.
+    /// Empty/quadratic fan uses `[0.9375, 0.75, 0.4375, 0.0]`.
+    pub fan_pq_lut: Vec<[f32; 4]>,
     /// Per-cell tangential swirl target velocity `[vx, vy, vz]` [m/s] for `CELL_FAN_DISK`.
     pub fan_swirl_vel: Vec<[f32; 3]>,
     /// Initial VOF liquid volume fraction `α ∈ [0, 1]` (`1.0` inside `LiquidRegion`).
@@ -40,6 +55,12 @@ pub struct VoxelGrid {
     /// (`> 0` in fluid, `< 0` inside solid). Enables Bouzidi (2001) curved-wall bounce-back
     /// and accurate near-wall `y+` / wall shear stress (`WSS`).
     pub solid_sdf_dx: Vec<f32>,
+    /// Thermal classification (`THERMAL_MODE_FLUID`, `THERMAL_MODE_FIXED_T`, `THERMAL_MODE_CHT_SOLID`).
+    pub thermal_mode: Vec<u8>,
+    /// Thermal conductivity `k` [W/(m·K)] for CHT solids (or fluid molecular `k_f`).
+    pub thermal_k_w_mk: Vec<f32>,
+    /// Per-voxel heat generation `[W]` for `THERMAL_MODE_CHT_SOLID`, or fixed `T [°C]` for `THERMAL_MODE_FIXED_T`.
+    pub thermal_power_or_temp: Vec<f32>,
 }
 
 impl VoxelGrid {
@@ -62,6 +83,10 @@ impl VoxelGrid {
         let [nx, ny, nz] = dims;
         let total = nx * ny * nz;
         let fluid = project.domain.fluid();
+        // Estimate fluid molecular thermal conductivity k_f = rho * cp * (nu / Pr)
+        let cp_fluid = if fluid.density > 100.0 { 4182.0 } else { 1006.0 };
+        let pr_fluid = if fluid.density > 100.0 { 6.2 } else { 0.71 };
+        let k_fluid = (fluid.density * cp_fluid * fluid.kinematic_viscosity / pr_fluid).max(0.01);
 
         let mut grid = Self {
             dims,
@@ -70,23 +95,38 @@ impl VoxelGrid {
             cell_type: vec![CELL_FLUID; total],
             part_index: vec![u16::MAX; total],
             prescribed_vel: vec![[0.0; 3]; total],
+            outlet_gauge_pa: vec![0.0; total],
             porous_loss: vec![0.0; total],
+            porous_c2: vec![[0.0; 3]; total],
             fan_pq: vec![[0.0; 2]; total],
+            fan_pq_lut: vec![[0.9375, 0.75, 0.4375, 0.0]; total],
             fan_swirl_vel: vec![[0.0; 3]; total],
             initial_alpha: vec![0.0; total],
             species_source_ppm_s: vec![0.0; total],
             solid_sdf_dx: vec![2.0; total],
+            thermal_mode: vec![THERMAL_MODE_FLUID; total],
+            thermal_k_w_mk: vec![k_fluid; total],
+            thermal_power_or_temp: vec![project.domain.ambient_temp_c; total],
         };
 
         // 1. Apply outer domain boundary conditions on the 6 faces.
         apply_domain_boundaries(&mut grid, &project.domain);
+        for i in 0..total {
+            if grid.cell_type[i] == CELL_SOLID || grid.cell_type[i] == CELL_MOVING_WALL {
+                grid.thermal_mode[i] = THERMAL_MODE_FIXED_T;
+                grid.thermal_power_or_temp[i] = project.domain.ambient_temp_c;
+            }
+        }
 
         // 2. Voxelize each visible scene part in order.
         for (p_idx, part) in project.parts.iter().enumerate() {
             if !part.visible {
                 continue;
             }
-            let mask = voxelize_shape(&part.shape, dims, grid.origin, dx);
+            let mut mask = voxelize_shape(&part.shape, dims, grid.origin, dx);
+            if project.domain.auto_heal_cad && matches!(part.shape, PartShape::TriMesh { .. }) {
+                heal_cad_micro_pinholes(&mut mask, dims);
+            }
             let voxel_count: usize = mask.iter().map(|&b| usize::from(b)).sum();
             if voxel_count == 0 {
                 continue;
@@ -114,11 +154,40 @@ impl VoxelGrid {
                         grid.cell_type[i] = CELL_SOLID;
                         grid.prescribed_vel[i] = [0.0; 3];
                         grid.porous_loss[i] = 0.0;
+                        grid.porous_c2[i] = [0.0; 3];
+                        match &part.thermal {
+                            PartThermal::DefaultRole => {
+                                grid.thermal_mode[i] = THERMAL_MODE_FIXED_T;
+                                grid.thermal_k_w_mk[i] = 167.0;
+                                grid.thermal_power_or_temp[i] = project.domain.heat_source_temp_c;
+                            }
+                            PartThermal::FixedTempC { temp_c } => {
+                                grid.thermal_mode[i] = THERMAL_MODE_FIXED_T;
+                                grid.thermal_k_w_mk[i] = 167.0;
+                                grid.thermal_power_or_temp[i] = *temp_c;
+                            }
+                            PartThermal::PowerWatts {
+                                watts, material_id, ..
+                            } => {
+                                let mat = find_solid(material_id);
+                                grid.thermal_mode[i] = THERMAL_MODE_CHT_SOLID;
+                                grid.thermal_k_w_mk[i] = mat.thermal_conductivity_w_mk.max(0.05);
+                                grid.thermal_power_or_temp[i] =
+                                    (*watts).max(0.0) / (voxel_count as f32);
+                            }
+                            PartThermal::ConductingSolid { material_id } => {
+                                let mat = find_solid(material_id);
+                                grid.thermal_mode[i] = THERMAL_MODE_CHT_SOLID;
+                                grid.thermal_k_w_mk[i] = mat.thermal_conductivity_w_mk.max(0.05);
+                                grid.thermal_power_or_temp[i] = 0.0;
+                            }
+                        }
                     }
                     PartRole::SupplyFan { velocity } => {
                         grid.part_index[i] = p_idx.min(u16::MAX as usize - 1) as u16;
                         grid.cell_type[i] = CELL_INLET;
                         grid.prescribed_vel[i] = *velocity;
+                        grid.thermal_mode[i] = THERMAL_MODE_FLUID;
                     }
                     PartRole::AxialFan {
                         axis,
@@ -146,8 +215,24 @@ impl VoxelGrid {
                             .max(dx),
                         };
                         let disk_area = (total_part_vol / disk_len).max(dx * dx);
-                        let u_max = (max_flow_m3s / disk_area).clamp(0.2, 60.0);
-                        let a_max = (max_pressure_pa / (fluid.density * disk_len)).max(0.0);
+                        let q_max_eff = max_flow_m3s.max(1e-5);
+                        let p_max_eff = max_pressure_pa.max(0.1);
+                        let u_max = (q_max_eff / disk_area).clamp(0.2, 80.0);
+                        let a_max = (p_max_eff / (fluid.density * disk_len)).max(0.0);
+
+                        let lut = if part.fan_curve_pts.len() >= 2 {
+                            [0.25f32, 0.50, 0.75, 1.00].map(|f| {
+                                (eval_fan_pq_pressure(
+                                    &part.fan_curve_pts,
+                                    f * q_max_eff,
+                                    p_max_eff,
+                                    q_max_eff,
+                                ) / p_max_eff)
+                                    .clamp(-0.5, 1.2)
+                            })
+                        } else {
+                            [0.9375, 0.75, 0.4375, 0.0]
+                        };
 
                         // Tangential swirl velocity from blade rotation `omega × r_perp` (slip factor 0.26)
                         let omega_rad_s = rpm * std::f32::consts::TAU / 60.0;
@@ -159,17 +244,23 @@ impl VoxelGrid {
                         grid.cell_type[i] = CELL_FAN_DISK;
                         grid.prescribed_vel[i] = ax_unit.to_array();
                         grid.fan_pq[i] = [a_max, u_max];
+                        grid.fan_pq_lut[i] = lut;
                         grid.fan_swirl_vel[i] = swirl.to_array();
+                        grid.thermal_mode[i] = THERMAL_MODE_FLUID;
                     }
-                    PartRole::ExhaustVent { .. } => {
+                    PartRole::ExhaustVent { gauge_pa } => {
                         grid.part_index[i] = p_idx.min(u16::MAX as usize - 1) as u16;
                         grid.cell_type[i] = CELL_OUTLET;
                         grid.prescribed_vel[i] = [0.0; 3];
+                        grid.outlet_gauge_pa[i] = *gauge_pa;
+                        grid.thermal_mode[i] = THERMAL_MODE_FLUID;
                     }
                     PartRole::PorousFilter { loss_coeff } => {
                         grid.part_index[i] = p_idx.min(u16::MAX as usize - 1) as u16;
                         grid.cell_type[i] = CELL_POROUS;
                         grid.porous_loss[i] = *loss_coeff;
+                        grid.porous_c2[i] = part.porous_inertial_c2;
+                        grid.thermal_mode[i] = THERMAL_MODE_FLUID;
                     }
                     PartRole::LiquidRegion => {
                         if grid.cell_type[i] != CELL_SOLID {
@@ -194,7 +285,7 @@ impl VoxelGrid {
 
         // 3. Enforce exact sign consistency for solid_sdf_dx (halfway ±0.5 on outer domain walls)
         for i in 0..total {
-            if grid.cell_type[i] == CELL_SOLID {
+            if grid.cell_type[i] == CELL_SOLID || grid.cell_type[i] == CELL_MOVING_WALL {
                 if grid.part_index[i] == u16::MAX {
                     grid.solid_sdf_dx[i] = -0.5;
                 } else {
@@ -209,27 +300,20 @@ impl VoxelGrid {
             for iy in 0..ny {
                 for ix in 0..nx {
                     let i = grid.idx(ix, iy, iz);
-                    if grid.cell_type[i] == CELL_SOLID {
+                    if grid.cell_type[i] == CELL_SOLID || grid.cell_type[i] == CELL_MOVING_WALL {
                         continue;
                     }
-                    let borders_outer_wall = (ix > 0
-                        && grid.cell_type[grid.idx(ix - 1, iy, iz)] == CELL_SOLID
-                        && grid.part_index[grid.idx(ix - 1, iy, iz)] == u16::MAX)
-                        || (ix + 1 < nx
-                            && grid.cell_type[grid.idx(ix + 1, iy, iz)] == CELL_SOLID
-                            && grid.part_index[grid.idx(ix + 1, iy, iz)] == u16::MAX)
-                        || (iy > 0
-                            && grid.cell_type[grid.idx(ix, iy - 1, iz)] == CELL_SOLID
-                            && grid.part_index[grid.idx(ix, iy - 1, iz)] == u16::MAX)
-                        || (iy + 1 < ny
-                            && grid.cell_type[grid.idx(ix, iy + 1, iz)] == CELL_SOLID
-                            && grid.part_index[grid.idx(ix, iy + 1, iz)] == u16::MAX)
-                        || (iz > 0
-                            && grid.cell_type[grid.idx(ix, iy, iz - 1)] == CELL_SOLID
-                            && grid.part_index[grid.idx(ix, iy, iz - 1)] == u16::MAX)
-                        || (iz + 1 < nz
-                            && grid.cell_type[grid.idx(ix, iy, iz + 1)] == CELL_SOLID
-                            && grid.part_index[grid.idx(ix, iy, iz + 1)] == u16::MAX);
+                    let is_outer_wall = |nb_idx: usize| {
+                        (grid.cell_type[nb_idx] == CELL_SOLID
+                            || grid.cell_type[nb_idx] == CELL_MOVING_WALL)
+                            && grid.part_index[nb_idx] == u16::MAX
+                    };
+                    let borders_outer_wall = (ix > 0 && is_outer_wall(grid.idx(ix - 1, iy, iz)))
+                        || (ix + 1 < nx && is_outer_wall(grid.idx(ix + 1, iy, iz)))
+                        || (iy > 0 && is_outer_wall(grid.idx(ix, iy - 1, iz)))
+                        || (iy + 1 < ny && is_outer_wall(grid.idx(ix, iy + 1, iz)))
+                        || (iz > 0 && is_outer_wall(grid.idx(ix, iy, iz - 1)))
+                        || (iz + 1 < nz && is_outer_wall(grid.idx(ix, iy, iz + 1)));
                     if borders_outer_wall {
                         grid.solid_sdf_dx[i] = grid.solid_sdf_dx[i].min(0.5);
                     }
@@ -238,6 +322,40 @@ impl VoxelGrid {
         }
 
         grid
+    }
+}
+
+/// Seals sub-voxel pinhole leaks (`<= 1 dx` isolated cracks) in dirty non-watertight CAD meshes
+/// without thickening sharp external edges.
+fn heal_cad_micro_pinholes(mask: &mut [bool], dims: [usize; 3]) {
+    let [nx, ny, nz] = dims;
+    if nx < 3 || ny < 3 || nz < 3 {
+        return;
+    }
+    let snap = mask.to_vec();
+    let idx = |x: usize, y: usize, z: usize| (z * ny + y) * nx + x;
+    for iz in 1..nz - 1 {
+        for iy in 1..ny - 1 {
+            for ix in 1..nx - 1 {
+                let i = idx(ix, iy, iz);
+                if snap[i] {
+                    continue;
+                }
+                let solid_nbs = usize::from(snap[idx(ix - 1, iy, iz)])
+                    + usize::from(snap[idx(ix + 1, iy, iz)])
+                    + usize::from(snap[idx(ix, iy - 1, iz)])
+                    + usize::from(snap[idx(ix, iy + 1, iz)])
+                    + usize::from(snap[idx(ix, iy, iz - 1)])
+                    + usize::from(snap[idx(ix, iy, iz + 1)]);
+                // Seal pinhole when 5+ of 6 neighbors are solid, OR opposite pairs along 2 axes are solid
+                let opp_pairs = usize::from(snap[idx(ix - 1, iy, iz)] && snap[idx(ix + 1, iy, iz)])
+                    + usize::from(snap[idx(ix, iy - 1, iz)] && snap[idx(ix, iy + 1, iz)])
+                    + usize::from(snap[idx(ix, iy, iz - 1)] && snap[idx(ix, iy, iz + 1)]);
+                if solid_nbs >= 5 || (opp_pairs >= 2 && solid_nbs >= 4) {
+                    mask[i] = true;
+                }
+            }
+        }
     }
 }
 
@@ -452,19 +570,59 @@ fn point_tri_dist_sq(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> f32 {
 
 fn apply_domain_boundaries(grid: &mut VoxelGrid, domain: &DomainConfig) {
     let [nx, ny, nz] = grid.dims;
+    let dx = grid.dx;
+    let z_ground = domain.min[2];
 
-    let mut apply_cell = |ix: usize, iy: usize, iz: usize, bc: &FaceBoundary| {
+    let face_area = |face: FaceId| -> f32 {
+        let cells = match face {
+            FaceId::MinX | FaceId::MaxX => ny * nz,
+            FaceId::MinY | FaceId::MaxY => nx * nz,
+            FaceId::MinZ | FaceId::MaxZ => nx * ny,
+        };
+        (cells as f32 * dx * dx).max(dx * dx)
+    };
+
+    let mut apply_cell = |ix: usize, iy: usize, iz: usize, face: FaceId, bc: &FaceBoundary| {
         let i = grid.idx(ix, iy, iz);
+        let nrm = face.inward_normal();
         match bc {
             FaceBoundary::VelocityInlet { velocity } => {
                 grid.cell_type[i] = CELL_INLET;
                 grid.prescribed_vel[i] = *velocity;
             }
-            FaceBoundary::PressureOutlet { .. } | FaceBoundary::OpenVent => {
+            FaceBoundary::VolumeFlowInlet { flow_m3_s, .. } => {
+                let speed = (*flow_m3_s / face_area(face)).clamp(0.0, 120.0);
+                grid.cell_type[i] = CELL_INLET;
+                grid.prescribed_vel[i] = [nrm[0] * speed, nrm[1] * speed, nrm[2] * speed];
+            }
+            FaceBoundary::AblWindInlet {
+                ref_speed_m_s,
+                ref_height_m,
+                terrain,
+            } => {
+                let z_cell = grid.origin[2] + (iz as f32 + 0.5) * dx;
+                let z_rel = (z_cell - z_ground).max(0.25 * dx);
+                let factor = (z_rel / ref_height_m.max(0.1))
+                    .powf(terrain.exponent())
+                    .clamp(0.08, 2.25);
+                let speed = (ref_speed_m_s * factor).clamp(0.0, 120.0);
+                grid.cell_type[i] = CELL_INLET;
+                grid.prescribed_vel[i] = [nrm[0] * speed, nrm[1] * speed, nrm[2] * speed];
+            }
+            FaceBoundary::PressureOutlet { gauge_pa } => {
                 grid.cell_type[i] = CELL_OUTLET;
+                grid.outlet_gauge_pa[i] = *gauge_pa;
+            }
+            FaceBoundary::OpenVent => {
+                grid.cell_type[i] = CELL_OUTLET;
+                grid.outlet_gauge_pa[i] = 0.0;
             }
             FaceBoundary::NoSlipWall => {
                 grid.cell_type[i] = CELL_SOLID;
+            }
+            FaceBoundary::MovingWall { velocity } => {
+                grid.cell_type[i] = CELL_MOVING_WALL;
+                grid.prescribed_vel[i] = *velocity;
             }
             FaceBoundary::FreeSlipSymmetry => {
                 // Handled in LBM streaming as specular reflection; remains fluid cell!
@@ -474,42 +632,35 @@ fn apply_domain_boundaries(grid: &mut VoxelGrid, domain: &DomainConfig) {
 
     // Apply walls/symmetry first, then inlets/outlets last so corner edges favour open flow.
     for pass in 0..2 {
-        let is_open = |bc: &FaceBoundary| {
-            matches!(
-                bc,
-                FaceBoundary::VelocityInlet { .. }
-                    | FaceBoundary::PressureOutlet { .. }
-                    | FaceBoundary::OpenVent
-            )
-        };
+        let is_open = |bc: &FaceBoundary| bc.is_inflow() || bc.is_outlet();
 
         for iz in 0..nz {
             for iy in 0..ny {
                 if is_open(&domain.boundaries.min_x) == (pass == 1) {
-                    apply_cell(0, iy, iz, &domain.boundaries.min_x);
+                    apply_cell(0, iy, iz, FaceId::MinX, &domain.boundaries.min_x);
                 }
                 if is_open(&domain.boundaries.max_x) == (pass == 1) {
-                    apply_cell(nx - 1, iy, iz, &domain.boundaries.max_x);
+                    apply_cell(nx - 1, iy, iz, FaceId::MaxX, &domain.boundaries.max_x);
                 }
             }
         }
         for iz in 0..nz {
             for ix in 0..nx {
                 if is_open(&domain.boundaries.min_y) == (pass == 1) {
-                    apply_cell(ix, 0, iz, &domain.boundaries.min_y);
+                    apply_cell(ix, 0, iz, FaceId::MinY, &domain.boundaries.min_y);
                 }
                 if is_open(&domain.boundaries.max_y) == (pass == 1) {
-                    apply_cell(ix, ny - 1, iz, &domain.boundaries.max_y);
+                    apply_cell(ix, ny - 1, iz, FaceId::MaxY, &domain.boundaries.max_y);
                 }
             }
         }
         for iy in 0..ny {
             for ix in 0..nx {
                 if is_open(&domain.boundaries.min_z) == (pass == 1) {
-                    apply_cell(ix, iy, 0, &domain.boundaries.min_z);
+                    apply_cell(ix, iy, 0, FaceId::MinZ, &domain.boundaries.min_z);
                 }
                 if is_open(&domain.boundaries.max_z) == (pass == 1) {
-                    apply_cell(ix, iy, nz - 1, &domain.boundaries.max_z);
+                    apply_cell(ix, iy, nz - 1, FaceId::MaxZ, &domain.boundaries.max_z);
                 }
             }
         }

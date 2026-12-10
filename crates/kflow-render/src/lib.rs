@@ -2307,6 +2307,16 @@ fn push_boundary_glyphs(
                 let d = if d.length_squared() > 0.1 { d } else { inward_n };
                 (d, [0.16, 0.86, 0.96, 1.0], true)
             }
+            FaceBoundary::VolumeFlowInlet { .. } | FaceBoundary::AblWindInlet { .. } => {
+                (inward_n, [0.18, 0.92, 0.78, 1.0], true)
+            }
+            FaceBoundary::MovingWall { velocity } => {
+                let d = Vec3::from_array(*velocity).normalize_or_zero();
+                if d.length_squared() < 0.05 {
+                    continue;
+                }
+                (d, [0.76, 0.56, 0.98, 0.95], false)
+            }
             FaceBoundary::PressureOutlet { .. } | FaceBoundary::OpenVent => {
                 (-inward_n, [0.96, 0.56, 0.24, 0.90], false)
             }

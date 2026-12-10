@@ -11,7 +11,7 @@ use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
-use kflow_model::{PartRole, PartShape, ScenePart};
+use kflow_model::{PartRole, PartShape, PartThermal, ScenePart};
 use kflow_solver::{export_colored_mesh_obj, ColoredMesh};
 use kreate_collab::client::{Connection, Incoming};
 use kreate_collab::wire::Msg;
@@ -66,6 +66,7 @@ pub fn parts_from_document(
             .collect();
 
         let role = infer_role_from_name(&obj.name);
+        let thermal = infer_thermal_from_name(&obj.name);
         parts.push(ScenePart {
             id: next_id,
             name: obj.name.clone(),
@@ -76,6 +77,9 @@ pub fn parts_from_document(
                 source_label: source_label.to_string(),
             },
             role,
+            thermal,
+            fan_curve_pts: Vec::new(),
+            porous_inertial_c2: [0.0; 3],
         });
         next_id += 1;
     }
@@ -123,6 +127,47 @@ fn infer_role_from_name(name: &str) -> PartRole {
     PartRole::SolidObstacle {
         color_rgb: [0.64, 0.70, 0.78],
     }
+}
+
+/// Smart-infers Conjugate Heat Transfer (CHT) / heat-source properties from CAD part names.
+fn infer_thermal_from_name(name: &str) -> PartThermal {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("cpu")
+        || lower.contains("gpu")
+        || lower.contains("chip")
+        || lower.contains("heater")
+        || name.contains("발열")
+        || name.contains("히터")
+    {
+        return PartThermal::PowerWatts {
+            watts: 65.0,
+            material_id: "silicon_die".into(),
+            max_safe_temp_c: 85.0,
+        };
+    }
+    if lower.contains("battery") || name.contains("배터리") {
+        return PartThermal::PowerWatts {
+            watts: 30.0,
+            material_id: "al_6061".into(),
+            max_safe_temp_c: 55.0,
+        };
+    }
+    if lower.contains("copper") || lower.contains("coldplate") || name.contains("구리") {
+        return PartThermal::ConductingSolid {
+            material_id: "copper".into(),
+        };
+    }
+    if lower.contains("heatsink") || lower.contains("fin") || name.contains("방열판") {
+        return PartThermal::ConductingSolid {
+            material_id: "al_6061".into(),
+        };
+    }
+    if lower.contains("pcb") || name.contains("기판") {
+        return PartThermal::ConductingSolid {
+            material_id: "pcb_fr4".into(),
+        };
+    }
+    PartThermal::DefaultRole
 }
 
 /// Reads `.kreate` or standard CAD/mesh bytes (`STEP`, `STL`, `OBJ`, `glTF/GLB`, `3MF`, `PLY`, `FBX`) into `ScenePart`s.

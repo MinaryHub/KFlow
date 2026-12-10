@@ -476,4 +476,288 @@ fn test_goal_wizard_blockage_and_wall_model() {
     assert_eq!(proj.domain.grid_preset, GridPreset::Fast);
 }
 
+#[test]
+fn test_cht_power_watts_copper_vs_fr4_and_gpu_parity() {
+    let build_cht_case = |spreader_material: &str| -> kflow_model::Project {
+        let mut proj = kflow_model::Project::default();
+        proj.parts.clear();
+        proj.domain.min = [0.0, 0.0, 0.0];
+        proj.domain.max = [0.16, 0.12, 0.10];
+        proj.domain.grid_preset = GridPreset::Custom;
+        proj.domain.custom_cells = [32, 24, 20];
+        proj.domain.thermal_enabled = true;
+        proj.domain.ambient_temp_c = 25.0;
+        proj.domain.boundaries = kflow_model::DomainBoundaries {
+            min_x: kflow_model::FaceBoundary::VelocityInlet {
+                velocity: [2.2, 0.0, 0.0],
+            },
+            max_x: kflow_model::FaceBoundary::PressureOutlet { gauge_pa: 0.0 },
+            min_y: kflow_model::FaceBoundary::NoSlipWall,
+            max_y: kflow_model::FaceBoundary::NoSlipWall,
+            min_z: kflow_model::FaceBoundary::NoSlipWall,
+            max_z: kflow_model::FaceBoundary::NoSlipWall,
+        };
+
+        // 45W Silicon Die mounted at bottom-center, flush against an upper heat-spreader block
+        let chip_id = proj.add_part(
+            "CPU_Die_45W",
+            kflow_model::PartShape::Box {
+                min: [0.055, 0.045, 0.015],
+                max: [0.095, 0.075, 0.032],
+            },
+            PartRole::SolidObstacle {
+                color_rgb: [0.85, 0.25, 0.20],
+            },
+        );
+        if let Some(p) = proj.parts.iter_mut().find(|p| p.id == chip_id) {
+            p.thermal = kflow_model::PartThermal::PowerWatts {
+                watts: 45.0,
+                material_id: "silicon_die".into(),
+                max_safe_temp_c: 85.0,
+            };
+        }
+
+        let hs_id = proj.add_part(
+            "HeatSpreader",
+            kflow_model::PartShape::Box {
+                min: [0.035, 0.025, 0.032],
+                max: [0.115, 0.095, 0.068],
+            },
+            PartRole::SolidObstacle {
+                color_rgb: [0.78, 0.52, 0.30],
+            },
+        );
+        if let Some(p) = proj.parts.iter_mut().find(|p| p.id == hs_id) {
+            p.thermal = kflow_model::PartThermal::ConductingSolid {
+                material_id: spreader_material.into(),
+            };
+        }
+        proj
+    };
+
+    let proj_cu = build_cht_case("copper_c1100");
+    let proj_fr4 = build_cht_case("pcb_fr4");
+
+    let mut cpu_cu = SimulationEngine::new_cpu(&proj_cu);
+    cpu_cu.step_n(120);
+    let sum_cu = cpu_cu.summary(&proj_cu);
+
+    let mut cpu_fr4 = SimulationEngine::new_cpu(&proj_fr4);
+    cpu_fr4.step_n(120);
+    let sum_fr4 = cpu_fr4.summary(&proj_fr4);
+
+    let chip_cu = &sum_cu.part_summaries[0];
+    let chip_fr4 = &sum_fr4.part_summaries[0];
+    assert!(
+        chip_cu.max_temp_c > 27.0 && chip_cu.thermal_resistance_c_w > 0.01,
+        "45W chip must heat above 25°C ambient and report positive R_th: T_max={:.2}°C, R_th={:.4}",
+        chip_cu.max_temp_c,
+        chip_cu.thermal_resistance_c_w
+    );
+    assert!(
+        chip_cu.max_temp_c + 0.5 < chip_fr4.max_temp_c
+            && chip_cu.thermal_resistance_c_w < chip_fr4.thermal_resistance_c_w,
+        "High-k Copper C1100 spreader (398 W/m·K) must cool 45W die better than FR-4 insulator (0.35 W/m·K): T_cu={:.2}°C (Rth={:.3}) vs T_fr4={:.2}°C (Rth={:.3})",
+        chip_cu.max_temp_c,
+        chip_cu.thermal_resistance_c_w,
+        chip_fr4.max_temp_c,
+        chip_fr4.thermal_resistance_c_w
+    );
+
+    // Verify GPU executes 3D CHT natively (no CPU fallback!) and matches CPU CHT closely
+    let grid = VoxelGrid::build(&proj_cu);
+    if GpuSolver::try_new_headless(&proj_cu, grid).is_ok() {
+        let mut auto_eng = SimulationEngine::new(&proj_cu, None);
+        assert!(
+            auto_eng.is_gpu(),
+            "SimulationEngine::new with thermal_enabled=true must stay on GPU (got {})",
+            auto_eng.backend_label()
+        );
+        auto_eng.step_n(120);
+        let gpu_sum = auto_eng.summary(&proj_cu);
+        let dt = (gpu_sum.max_temp_c - sum_cu.max_temp_c).abs();
+        assert!(
+            dt < 4.5,
+            "GPU and CPU 3D CHT max temperatures diverged: gpu={:.2}°C vs cpu={:.2}°C",
+            gpu_sum.max_temp_c,
+            sum_cu.max_temp_c
+        );
+    }
+}
+
+#[test]
+fn test_field_flow_units_abl_and_open_cad_port_snapper() {
+    // 1. Verify ABL power-law wind inlet + MovingWall ground belt voxelization
+    let mut abl_proj = preset_by_id("wind_tunnel");
+    abl_proj.domain.grid_preset = GridPreset::Custom;
+    abl_proj.domain.custom_cells = [24, 14, 16];
+    abl_proj.domain.boundaries.min_x = kflow_model::FaceBoundary::AblWindInlet {
+        ref_speed_m_s: 12.0,
+        ref_height_m: 0.5,
+        terrain: kflow_model::AblTerrain::Urban,
+    };
+    abl_proj.domain.boundaries.min_z = kflow_model::FaceBoundary::MovingWall {
+        velocity: [12.0, 0.0, 0.0],
+    };
+    let abl_grid = VoxelGrid::build(&abl_proj);
+    let iy_mid = abl_grid.dims[1] / 2;
+    let iz_hi = abl_grid.dims[2].saturating_sub(2);
+    let i_low = abl_grid.idx(0, iy_mid, 1);
+    let i_high = abl_grid.idx(0, iy_mid, iz_hi);
+    assert!(
+        abl_grid.prescribed_vel[i_high][0] > abl_grid.prescribed_vel[i_low][0] * 1.25,
+        "ABL Urban profile must increase wind speed with height Z: low={:.2}, high={:.2}",
+        abl_grid.prescribed_vel[i_low][0],
+        abl_grid.prescribed_vel[i_high][0]
+    );
+    assert!(
+        abl_grid
+            .cell_type
+            .iter()
+            .any(|&c| c == kflow_solver::CELL_MOVING_WALL),
+        "MovingWall boundary should mark floor cells as CELL_MOVING_WALL"
+    );
+
+    // 2. Build an open-ended cylindrical pipe CAD TriMesh (uncapped at x=0.05 and x=0.35)
+    let n_seg = 16usize;
+    let r = 0.045f32;
+    let cy = 0.12f32;
+    let cz = 0.12f32;
+    let mut vertices = Vec::with_capacity(n_seg * 2);
+    let mut indices = Vec::with_capacity(n_seg * 2);
+    for k in 0..n_seg {
+        let th = (k as f32) * std::f32::consts::TAU / (n_seg as f32);
+        let y = cy + r * th.cos();
+        let z = cz + r * th.sin();
+        vertices.push([0.05, y, z]);
+        vertices.push([0.35, y, z]);
+    }
+    for k in 0..n_seg {
+        let kn = (k + 1) % n_seg;
+        let a0 = (2 * k) as u32;
+        let a1 = (2 * k + 1) as u32;
+        let b0 = (2 * kn) as u32;
+        let b1 = (2 * kn + 1) as u32;
+        indices.push([a0, b0, a1]);
+        indices.push([b0, b1, a1]);
+    }
+
+    let mut pipe_proj = kflow_model::Project::default();
+    pipe_proj.parts.clear();
+    pipe_proj.add_part(
+        "OpenDuctCAD",
+        kflow_model::PartShape::TriMesh {
+            vertices,
+            indices,
+            source_label: "open_duct.stl".into(),
+        },
+        PartRole::SolidObstacle {
+            color_rgb: [0.6, 0.65, 0.72],
+        },
+    );
+    pipe_proj.fit_domain_around_parts(0.2, 0.2, 0.2);
+
+    let ports = pipe_proj.detect_cad_open_ports();
+    assert!(
+        ports.len() >= 2,
+        "Uncapped cylindrical CAD mesh must expose 2 open port rim loops, got {}",
+        ports.len()
+    );
+
+    // Snap Port 0 as 180 CMH Inlet and Port 1 as 0 Pa Exhaust Outlet
+    pipe_proj.snap_cad_port_boundary(&ports[0], true, 180.0, Some(kflow_model::FlowRateUnit::Cmh));
+    pipe_proj.snap_cad_port_boundary(&ports[1], false, 0.0, None);
+    pipe_proj.domain.grid_preset = GridPreset::Custom;
+    pipe_proj.domain.custom_cells = [30, 18, 18];
+
+    let mut sim = SimulationEngine::new_cpu(&pipe_proj);
+    sim.step_n(60);
+    let sum = sim.summary(&pipe_proj);
+    assert!(
+        sum.max_velocity_m_s > 0.5 && sum.max_velocity_m_s.is_finite(),
+        "Snapped CAD ports should drive internal duct flow, got |u|_max = {}",
+        sum.max_velocity_m_s
+    );
+}
+
+#[test]
+fn test_coupled_2_to_1_roi_auto_focus_refinement() {
+    let mut proj = preset_by_id("wind_tunnel");
+    proj.domain.grid_preset = GridPreset::Custom;
+    proj.domain.custom_cells = [28, 16, 14];
+    proj.domain.backend_pref = kflow_model::SolverBackendPref::Cpu;
+
+    let mut sim = SimulationEngine::new(&proj, None);
+    sim.step_n(40);
+    let coarse_dx_mm = sim.grid().dx * 1000.0;
+
+    let roi = sim
+        .run_roi_focus_pass(&proj, 45, None)
+        .expect("2:1 ROI Auto-Focus pass should succeed around wind-tunnel obstacle");
+    assert!(
+        roi.fine_dx_mm < coarse_dx_mm * 0.70,
+        "ROI fine dx ({:.2} mm) must refine coarse dx ({:.2} mm)",
+        roi.fine_dx_mm,
+        coarse_dx_mm
+    );
+    assert!(
+        roi.fine_max_speed_m_s > 1.5 && roi.fine_max_speed_m_s.is_finite(),
+        "ROI fine sub-grid must develop physical wake flow: {:.2} m/s",
+        roi.fine_max_speed_m_s
+    );
+    let sum = sim.summary(&proj);
+    assert!(sum.max_velocity_m_s.is_finite() && sum.aero_force_n[0].is_finite());
+}
+
+#[test]
+fn test_bottlenecks_auto_optimizer_and_client_html_report() {
+    let mut proj = preset_by_id("pipe_manifold");
+    proj.domain.grid_preset = GridPreset::Custom;
+    proj.domain.custom_cells = [30, 18, 14];
+
+    let mut sim = SimulationEngine::new_cpu(&proj);
+    for _ in 0..4 {
+        sim.step_n(18);
+        sim.record_probes(&proj);
+    }
+    let sum = sim.summary(&proj);
+
+    assert!(
+        !sum.bottlenecks.is_empty(),
+        "3D bottleneck detector should identify at least 1 hotspot/choke pin"
+    );
+    assert!(
+        !sum.sign_off.grade.is_empty() && sum.sign_off.total_checks >= 4,
+        "Engineering QA Sign-Off checklist must assign a valid grade"
+    );
+
+    let cancel = AtomicBool::new(false);
+    let cands = kflow_solver::run_auto_design_optimizer(&proj, 60, &cancel, |_, _| {});
+    assert!(
+        cands.len() >= 3 && cands[0].is_baseline,
+        "Auto-Design Optimizer should return Baseline at [0] followed by ranked modifications"
+    );
+    assert!(
+        cands[1].improvement_pct > 0.0,
+        "Top ranked non-baseline candidate should improve objective over baseline, got {:+.2}%",
+        cands[1].improvement_pct
+    );
+
+    let dummy_png = kflow_solver::encode_png_base64(b"\x89PNG\r\n\x1a\n");
+    let html = kflow_solver::export_client_html_report(
+        &proj,
+        &sum,
+        &sim.history,
+        &sim.probe_history,
+        Some(&sum),
+        &[("1. 3D Isometric View", dummy_png)],
+        kflow_model::Language::Ko,
+    );
+    assert!(html.contains("<!DOCTYPE html>"));
+    assert!(html.contains("<svg"));
+    assert!(html.contains("data:image/png;base64,"));
+    assert!(html.contains(&sum.sign_off.grade));
+}
+
+
 

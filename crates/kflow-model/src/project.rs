@@ -41,6 +41,7 @@ pub enum GridPreset {
     Standard,
     Fine,
     Ultra,
+    Contract,
     Custom,
 }
 
@@ -55,6 +56,8 @@ impl GridPreset {
             (Self::Fine, false) => "Fine (Detailed wake/boundary)",
             (Self::Ultra, true) => "초정밀 (GPU 고해상도)",
             (Self::Ultra, false) => "Ultra (High-res GPU)",
+            (Self::Contract, true) => "수주 납품급 (FP16 초고밀도)",
+            (Self::Contract, false) => "Contract Grade (FP16 High-Density)",
             (Self::Custom, true) => "사용자 직접 지정",
             (Self::Custom, false) => "Custom grid",
         }
@@ -64,8 +67,9 @@ impl GridPreset {
         match self {
             Self::Fast => 44,
             Self::Standard => 64,
-            Self::Fine => 88,
-            Self::Ultra => 116,
+            Self::Fine => 92,
+            Self::Ultra => 136,
+            Self::Contract => 184,
             Self::Custom => 64,
         }
     }
@@ -136,16 +140,133 @@ impl FaceId {
             (Self::MaxZ, false) => "+Z Face (Ceiling / Top)",
         }
     }
+
+    /// Short compact axis-face tag (`-X`, `+X`, `-Y`, `+Y`, `-Z`, `+Z`).
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::MinX => "-X",
+            Self::MaxX => "+X",
+            Self::MinY => "-Y",
+            Self::MaxY => "+Y",
+            Self::MinZ => "-Z",
+            Self::MaxZ => "+Z",
+        }
+    }
+
+    /// Inward unit normal pointing from the boundary face into the domain interior.
+    pub fn inward_normal(self) -> [f32; 3] {
+        match self {
+            Self::MinX => [1.0, 0.0, 0.0],
+            Self::MaxX => [-1.0, 0.0, 0.0],
+            Self::MinY => [0.0, 1.0, 0.0],
+            Self::MaxY => [0.0, -1.0, 0.0],
+            Self::MinZ => [0.0, 0.0, 1.0],
+            Self::MaxZ => [0.0, 0.0, -1.0],
+        }
+    }
+}
+
+/// Practical catalog / field engineering flow-rate units (no manual `m/s` conversion needed).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum FlowRateUnit {
+    #[default]
+    Cmh,
+    Cfm,
+    Lpm,
+    M3s,
+    KgS,
+}
+
+impl FlowRateUnit {
+    pub const ALL: [Self; 5] = [Self::Cmh, Self::Cfm, Self::Lpm, Self::M3s, Self::KgS];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Cmh => "CMH (m³/h)",
+            Self::Cfm => "CFM (ft³/min)",
+            Self::Lpm => "L/min (LPM)",
+            Self::M3s => "m³/s",
+            Self::KgS => "kg/s",
+        }
+    }
+
+    pub fn to_m3_s(self, value: f32, fluid_density: f32) -> f32 {
+        let v = value.max(0.0);
+        match self {
+            Self::Cmh => v / 3600.0,
+            Self::Cfm => v / 2118.88,
+            Self::Lpm => v / 60_000.0,
+            Self::M3s => v,
+            Self::KgS => v / fluid_density.max(1e-3),
+        }
+    }
+
+    pub fn from_m3_s(self, q_m3_s: f32, fluid_density: f32) -> f32 {
+        match self {
+            Self::Cmh => q_m3_s * 3600.0,
+            Self::Cfm => q_m3_s * 2118.88,
+            Self::Lpm => q_m3_s * 60_000.0,
+            Self::M3s => q_m3_s,
+            Self::KgS => q_m3_s * fluid_density.max(1e-3),
+        }
+    }
+}
+
+/// Atmospheric Boundary Layer (ABL) terrain roughness profile `U(z) = U_ref * (z / z_ref)^α`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum AblTerrain {
+    #[default]
+    Urban,
+    Suburban,
+    OpenCoast,
+}
+
+impl AblTerrain {
+    pub const ALL: [Self; 3] = [Self::Urban, Self::Suburban, Self::OpenCoast];
+
+    pub fn exponent(self) -> f32 {
+        match self {
+            Self::Urban => 0.30,
+            Self::Suburban => 0.22,
+            Self::OpenCoast => 0.14,
+        }
+    }
+
+    pub fn label(self, ko: bool) -> &'static str {
+        match (self, ko) {
+            (Self::Urban, true) => "도심지 · 빌딩군 (α=0.30)",
+            (Self::Urban, false) => "Urban / City Center (α=0.30)",
+            (Self::Suburban, true) => "교외 · 저층 주거지 (α=0.22)",
+            (Self::Suburban, false) => "Suburban / Residential (α=0.22)",
+            (Self::OpenCoast, true) => "해안 · 평야 개활지 (α=0.14)",
+            (Self::OpenCoast, false) => "Open Terrain / Coastal (α=0.14)",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum FaceBoundary {
     /// Prescribed velocity vector `[ux, uy, uz]` [m/s].
     VelocityInlet { velocity: [f32; 3] },
-    /// Constant static gauge pressure outlet [Pa].
+    /// Prescribed volumetric or mass flow rate (`CMH`, `CFM`, `L/min`, `m³/s`, `kg/s`) normal to the face.
+    VolumeFlowInlet {
+        flow_m3_s: f32,
+        #[serde(default)]
+        unit: FlowRateUnit,
+    },
+    /// Atmospheric Boundary Layer (ABL) altitude-dependent wind profile `U(z) = U_ref * ((z - z0)/z_ref)^α`.
+    AblWindInlet {
+        ref_speed_m_s: f32,
+        ref_height_m: f32,
+        #[serde(default)]
+        terrain: AblTerrain,
+    },
+    /// Constant static gauge pressure outlet [Pa] (with characteristic non-reflecting CBC damping).
     PressureOutlet { gauge_pa: f32 },
     /// Impermeable no-slip solid wall (`u = 0`).
     NoSlipWall,
+    /// Moving tangential solid wall (e.g. automotive wind-tunnel moving ground belt or conveyor).
+    MovingWall { velocity: [f32; 3] },
     /// Free-slip symmetry / wind-tunnel outer boundary (zero normal velocity, zero shear).
     FreeSlipSymmetry,
     /// Open ambient-pressure vent (allows bidirectional inflow/outflow at 0 Pa gauge).
@@ -155,17 +276,34 @@ pub enum FaceBoundary {
 impl FaceBoundary {
     pub fn kind_label(&self, ko: bool) -> &'static str {
         match (self, ko) {
-            (Self::VelocityInlet { .. }, true) => "유속 입구 (급기)",
-            (Self::VelocityInlet { .. }, false) => "Velocity Inlet",
-            (Self::PressureOutlet { .. }, true) => "압력 출구 (배기)",
-            (Self::PressureOutlet { .. }, false) => "Pressure Outlet",
+            (Self::VelocityInlet { .. }, true) => "유속 입구 (m/s)",
+            (Self::VelocityInlet { .. }, false) => "Velocity Inlet (m/s)",
+            (Self::VolumeFlowInlet { .. }, true) => "유량/풍량 입구 (CMH·LPM)",
+            (Self::VolumeFlowInlet { .. }, false) => "Flow-Rate Inlet (CMH·LPM)",
+            (Self::AblWindInlet { .. }, true) => "대기경계층 바람 입구 (ABL)",
+            (Self::AblWindInlet { .. }, false) => "ABL Wind Profile Inlet",
+            (Self::PressureOutlet { .. }, true) => "압력 출구 (비반사 배기)",
+            (Self::PressureOutlet { .. }, false) => "Pressure Outlet (CBC)",
             (Self::NoSlipWall, true) => "점착 벽면 (No-Slip)",
             (Self::NoSlipWall, false) => "No-Slip Wall",
+            (Self::MovingWall { .. }, true) => "이동 지면/벽면 (Moving Wall)",
+            (Self::MovingWall { .. }, false) => "Moving Ground / Wall",
             (Self::FreeSlipSymmetry, true) => "대칭/슬립 벽면 (풍동 외벽)",
             (Self::FreeSlipSymmetry, false) => "Free-Slip / Symmetry",
             (Self::OpenVent, true) => "개방 통풍구 (0 Pa)",
             (Self::OpenVent, false) => "Open Ambient Vent",
         }
+    }
+
+    pub fn is_inflow(&self) -> bool {
+        matches!(
+            self,
+            Self::VelocityInlet { .. } | Self::VolumeFlowInlet { .. } | Self::AblWindInlet { .. }
+        )
+    }
+
+    pub fn is_outlet(&self) -> bool {
+        matches!(self, Self::PressureOutlet { .. } | Self::OpenVent)
     }
 }
 
@@ -242,6 +380,9 @@ fn default_heat_source_temp_c() -> f32 {
 fn default_thermal_beta() -> f32 {
     0.0034
 }
+fn default_true() -> bool {
+    true
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DomainConfig {
@@ -276,18 +417,27 @@ pub struct DomainConfig {
     /// Molecular diffusivity `D_m` [m²/s] (CO₂ in air ≈ 1.6e-5 m²/s).
     #[serde(default = "default_species_diff")]
     pub species_diffusivity: f32,
-    /// Enables optional 3D thermal transport & Boussinesq natural convection buoyancy (zero overhead when off).
+    /// Enables optional 3D thermal transport, CHT conduction & Boussinesq buoyancy (GPU-accelerated).
     #[serde(default)]
     pub thermal_enabled: bool,
     /// Ambient inlet / reference temperature [°C] (default 22 °C).
     #[serde(default = "default_ambient_temp_c")]
     pub ambient_temp_c: f32,
-    /// Heated solid obstacle surface temperature [°C] when thermal convection is enabled (default 65 °C).
+    /// Default heated solid obstacle surface temperature [°C] when per-part thermal is unset (default 65 °C).
     #[serde(default = "default_heat_source_temp_c")]
     pub heat_source_temp_c: f32,
     /// Volumetric thermal expansion coefficient `β` [1/K] (air ≈ 0.0034 1/K).
     #[serde(default = "default_thermal_beta")]
     pub thermal_expansion_beta: f32,
+    /// Enables automatic 2:1 Local ROI Mesh Refinement around CAD bodies & wake (default ON).
+    #[serde(default = "default_true")]
+    pub auto_focus_mesh: bool,
+    /// Enables characteristic non-reflecting CBC + acoustic sponge damping at pressure outlets (default ON).
+    #[serde(default = "default_true")]
+    pub non_reflecting_outlet: bool,
+    /// Automatically seals sub-voxel non-watertight CAD micro-gaps during voxelization (default ON).
+    #[serde(default = "default_true")]
+    pub auto_heal_cad: bool,
     /// Automatically pause solver when velocity residual meets convergence tolerance.
     #[serde(default)]
     pub auto_stop_converged: bool,
@@ -322,6 +472,9 @@ impl Default for DomainConfig {
             ambient_temp_c: 22.0,
             heat_source_temp_c: 65.0,
             thermal_expansion_beta: 0.0034,
+            auto_focus_mesh: true,
+            non_reflecting_outlet: true,
+            auto_heal_cad: true,
             auto_stop_converged: false,
             convergence_vel_tol: 0.003,
             altitude_m: 0.0,
@@ -352,10 +505,10 @@ impl DomainConfig {
     pub fn resolved_grid(&self) -> ([usize; 3], f32) {
         let size = self.size();
         if self.grid_preset == GridPreset::Custom {
-            let nx = self.custom_cells[0].clamp(12, 256);
+            let nx = self.custom_cells[0].clamp(12, 360);
             let dx = size[0] / nx as f32;
-            let ny = ((size[1] / dx).round() as usize).clamp(12, 256);
-            let nz = ((size[2] / dx).round() as usize).clamp(12, 256);
+            let ny = ((size[1] / dx).round() as usize).clamp(12, 360);
+            let nz = ((size[2] / dx).round() as usize).clamp(12, 360);
             return ([nx, ny, nz], dx);
         }
         let max_len = size[0].max(size[1]).max(size[2]);
@@ -365,9 +518,9 @@ impl DomainConfig {
             return ([12, 12, 12], 0.01);
         }
         let dx = max_len / n_max as f32;
-        let nx = ((size[0] / dx).round() as usize).clamp(12, 220);
-        let ny = ((size[1] / dx).round() as usize).clamp(12, 220);
-        let nz = ((size[2] / dx).round() as usize).clamp(12, 220);
+        let nx = ((size[0] / dx).round() as usize).clamp(12, 360);
+        let ny = ((size[1] / dx).round() as usize).clamp(12, 360);
+        let nz = ((size[2] / dx).round() as usize).clamp(12, 360);
         ([nx, ny, nz], size[0] / nx as f32)
     }
 
@@ -724,6 +877,77 @@ impl PartShape {
     }
 }
 
+fn default_safe_temp_c() -> f32 {
+    85.0
+}
+
+fn default_solid_mat() -> String {
+    "al_6061".into()
+}
+
+/// Per-part thermal boundary / Conjugate Heat Transfer (CHT) specification.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+pub enum PartThermal {
+    /// Uses global fallback (`heat_source_temp_c`) or passive solid when `thermal_enabled` is off.
+    #[default]
+    DefaultRole,
+    /// Volumetric heat dissipation in Watts (`Q [W]`) conducted through solid `material_id` into fluid.
+    PowerWatts {
+        watts: f32,
+        #[serde(default = "default_solid_mat")]
+        material_id: String,
+        #[serde(default = "default_safe_temp_c")]
+        max_safe_temp_c: f32,
+    },
+    /// Fixed isothermal component surface/volume temperature `[°C]` (e.g. coldplate coil or constant-T heater).
+    FixedTempC { temp_c: f32 },
+    /// Passive heat-conducting solid (`Al 6061`, `Copper`, `PCB FR4`) for CHT fin/spreader conduction.
+    ConductingSolid {
+        #[serde(default = "default_solid_mat")]
+        material_id: String,
+    },
+}
+
+impl PartThermal {
+    pub fn summary_badge(&self, ko: bool) -> Option<String> {
+        match self {
+            Self::DefaultRole => None,
+            Self::PowerWatts {
+                watts,
+                material_id,
+                max_safe_temp_c,
+            } => Some(if ko {
+                format!("🔥 발열 {watts:.1} W ({material_id} · 허용 {max_safe_temp_c:.0}°C)")
+            } else {
+                format!("🔥 {watts:.1} W ({material_id} · Limit {max_safe_temp_c:.0}°C)")
+            }),
+            Self::FixedTempC { temp_c } => Some(if ko {
+                format!("🌡 고정 온도 {temp_c:.1} °C")
+            } else {
+                format!("🌡 Fixed {temp_c:.1} °C")
+            }),
+            Self::ConductingSolid { material_id } => Some(if ko {
+                format!("🧊 열전도 고체 ({material_id})")
+            } else {
+                format!("🧊 CHT Solid ({material_id})")
+            }),
+        }
+    }
+}
+
+/// Auto-detected open boundary port (circular/planar rim opening) on an imported 3D CAD mesh.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DetectedCadPort {
+    pub index: usize,
+    pub part_id: u64,
+    pub part_name: String,
+    pub center: [f32; 3],
+    /// Outward-pointing unit normal of the open port plane.
+    pub normal: [f32; 3],
+    pub radius_m: f32,
+    pub area_m2: f32,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ScenePart {
     pub id: u64,
@@ -731,18 +955,35 @@ pub struct ScenePart {
     pub visible: bool,
     pub shape: PartShape,
     pub role: PartRole,
+    /// Per-part CHT / power-dissipation thermal model (`PowerWatts`, `FixedTempC`, `ConductingSolid`).
+    #[serde(default)]
+    pub thermal: PartThermal,
+    /// Optional multi-point fan datasheet P-Q curve `[(q_m3_s, dp_pa)]` when `role` is `AxialFan`.
+    #[serde(default)]
+    pub fan_curve_pts: Vec<[f32; 2]>,
+    /// Optional anisotropic Forchheimer quadratic inertial resistance `[C2_x, C2_y, C2_z]` `[1/m]` for `PorousFilter`.
+    #[serde(default)]
+    pub porous_inertial_c2: [f32; 3],
 }
 
 impl ScenePart {
     pub fn display_color(&self) -> [f32; 3] {
-        match &self.role {
-            PartRole::SolidObstacle { color_rgb } => *color_rgb,
-            PartRole::SupplyFan { .. } => [0.18, 0.72, 0.82],
-            PartRole::AxialFan { .. } => [0.16, 0.62, 0.90],
-            PartRole::ExhaustVent { .. } => [0.46, 0.76, 0.44],
-            PartRole::PorousFilter { .. } => [0.68, 0.64, 0.46],
-            PartRole::LiquidRegion => [0.14, 0.56, 0.92],
-            PartRole::SpeciesSource { .. } => [0.88, 0.66, 0.20],
+        match (&self.role, &self.thermal) {
+            (PartRole::SolidObstacle { .. }, PartThermal::PowerWatts { .. }) => [0.94, 0.42, 0.24],
+            (PartRole::SolidObstacle { .. }, PartThermal::FixedTempC { temp_c }) => {
+                if *temp_c < 20.0 {
+                    [0.24, 0.68, 0.96]
+                } else {
+                    [0.92, 0.50, 0.22]
+                }
+            }
+            (PartRole::SolidObstacle { color_rgb }, _) => *color_rgb,
+            (PartRole::SupplyFan { .. }, _) => [0.18, 0.72, 0.82],
+            (PartRole::AxialFan { .. }, _) => [0.16, 0.62, 0.90],
+            (PartRole::ExhaustVent { .. }, _) => [0.46, 0.76, 0.44],
+            (PartRole::PorousFilter { .. }, _) => [0.68, 0.64, 0.46],
+            (PartRole::LiquidRegion, _) => [0.14, 0.56, 0.92],
+            (PartRole::SpeciesSource { .. }, _) => [0.88, 0.66, 0.20],
         }
     }
 }
@@ -800,8 +1041,8 @@ impl SimulationGoal {
             (Self::IndoorVentilation, false) => "Indoor Ventilation",
             (Self::WaterFlow, true) => "물 · 액체 유동",
             (Self::WaterFlow, false) => "Water / Liquid Flow",
-            (Self::ThermalCooling, true) => "발열 · 자연대류 냉각",
-            (Self::ThermalCooling, false) => "Thermal / Buoyancy",
+            (Self::ThermalCooling, true) => "발열 · 복합 열유동 냉각",
+            (Self::ThermalCooling, false) => "Thermal / Electronics CHT",
         }
     }
 
@@ -811,7 +1052,7 @@ impl SimulationGoal {
             Self::FanDuct => 4.0,
             Self::IndoorVentilation => 1.5,
             Self::WaterFlow => 1.2,
-            Self::ThermalCooling => 0.8,
+            Self::ThermalCooling => 1.2,
         }
     }
 
@@ -819,14 +1060,14 @@ impl SimulationGoal {
         match (self, ko) {
             (Self::WindTunnel, true) => "차량·드론·건물 주변의 바람 흐름, 공기저항(Cd), 후류 와류를 분석합니다.",
             (Self::WindTunnel, false) => "External airflow, drag (Cd), and wake vortices around vehicles or buildings.",
-            (Self::FanDuct, true) => "덕트·배관·냉각기 내부의 풍속 분포와 압력 손실(ΔP)을 확인합니다.",
-            (Self::FanDuct, false) => "Internal duct, pipe, and cooling channel velocity and pressure drop (ΔP).",
+            (Self::FanDuct, true) => "덕트·배관·냉각기 내부의 풍속 분포, 유량 분배, 압력 손실(ΔP·Cv)을 확인합니다.",
+            (Self::FanDuct, false) => "Internal duct, pipe, and cooling channel velocity, flow split, and pressure drop (ΔP).",
             (Self::IndoorVentilation, true) => "실내 환기 횟수(ACH), 공기 정체 구역, CO₂ 농도 분포를 점검합니다.",
             (Self::IndoorVentilation, false) => "Room ventilation (ACH), stagnant dead-zones, and CO₂ air quality.",
             (Self::WaterFlow, true) => "물·액체의 자유표면(VOF) 낙하·충돌·유동 거동을 시뮬레이션합니다.",
             (Self::WaterFlow, false) => "Free-surface water/liquid flow (VOF) with gravity and splashing.",
-            (Self::ThermalCooling, true) => "발열체 주변의 3D 온도 분포와 뜨거운 공기 상승(자연대류 부력)을 분석합니다.",
-            (Self::ThermalCooling, false) => "3D temperature field and rising thermal plume from heated components.",
+            (Self::ThermalCooling, true) => "부품 발열량(W)·방열판 열전도(CHT)와 공기 부력/강제냉각 최고온도(°C)를 GPU로 분석합니다.",
+            (Self::ThermalCooling, false) => "GPU 3D conjugate heat transfer (W), heatsink conduction, and buoyancy/forced cooling.",
         }
     }
 }
@@ -913,6 +1154,9 @@ impl Project {
             visible: true,
             shape,
             role,
+            thermal: PartThermal::DefaultRole,
+            fan_curve_pts: Vec::new(),
+            porous_inertial_c2: [0.0; 3],
         });
         id
     }
@@ -955,6 +1199,324 @@ impl Project {
             self.domain.min[k] *= f;
             self.domain.max[k] *= f;
         }
+    }
+
+    /// Computes the tight Region-of-Interest (ROI) bounding box around active CAD bodies, fans,
+    /// porous media, and downstream wake zone for 2:1 Local Mesh Refinement (`Auto-Focus`).
+    pub fn roi_focus_bounds(&self) -> Option<([f32; 3], [f32; 3])> {
+        let mut lo = [f32::INFINITY; 3];
+        let mut hi = [f32::NEG_INFINITY; 3];
+        let mut any = false;
+        for p in self.parts.iter().filter(|p| p.visible) {
+            if matches!(p.role, PartRole::LiquidRegion) {
+                continue;
+            }
+            let (plo, phi) = p.shape.bounds();
+            if !(0..3).all(|k| plo[k].is_finite() && phi[k].is_finite() && plo[k] <= phi[k]) {
+                continue;
+            }
+            for k in 0..3 {
+                lo[k] = lo[k].min(plo[k]);
+                hi[k] = hi[k].max(phi[k]);
+            }
+            any = true;
+        }
+        if !any {
+            return None;
+        }
+        let span = [
+            (hi[0] - lo[0]).max(0.02),
+            (hi[1] - lo[1]).max(0.02),
+            (hi[2] - lo[2]).max(0.02),
+        ];
+        // Pad upstream by 0.65L, downstream wake by 1.35L, and lateral sides by 0.65L, clamped inside domain
+        let r_lo = [
+            (lo[0] - span[0] * 0.65).max(self.domain.min[0]),
+            (lo[1] - span[1] * 0.65).max(self.domain.min[1]),
+            (lo[2] - span[2] * 0.55).max(self.domain.min[2]),
+        ];
+        let r_hi = [
+            (hi[0] + span[0] * 1.35).min(self.domain.max[0]),
+            (hi[1] + span[1] * 0.65).min(self.domain.max[1]),
+            (hi[2] + span[2] * 0.65).min(self.domain.max[2]),
+        ];
+        if (0..3).all(|k| r_hi[k] - r_lo[k] > 1e-3) {
+            Some((r_lo, r_hi))
+        } else {
+            None
+        }
+    }
+
+    /// Automatically detects open boundary loops / tubular openings on imported `TriMesh` CAD parts
+    /// so beginners can click 2 ports ("Inlet" -> "Outlet") to set up internal pipe/duct/housing flow.
+    pub fn detect_cad_open_ports(&self) -> Vec<DetectedCadPort> {
+        use std::collections::{HashMap, HashSet, VecDeque};
+
+        let mut ports = Vec::new();
+        for part in self.parts.iter().filter(|p| p.visible) {
+            let PartShape::TriMesh {
+                vertices, indices, ..
+            } = &part.shape
+            else {
+                continue;
+            };
+            if vertices.len() < 3 || indices.is_empty() {
+                continue;
+            }
+            let (blo, bhi) = part.shape.bounds();
+            let diag = ((bhi[0] - blo[0]).powi(2)
+                + (bhi[1] - blo[1]).powi(2)
+                + (bhi[2] - blo[2]).powi(2))
+            .sqrt()
+            .max(1e-4);
+            // Quantize vertices to weld duplicate STL triangle corners (`1e-5 * diag`)
+            let inv_tol = 1.0 / (diag * 1e-5).max(1e-7);
+            let mut welded_pos: Vec<[f32; 3]> = Vec::new();
+            let mut vert_map: HashMap<(i64, i64, i64), usize> = HashMap::new();
+            let mut remap = Vec::with_capacity(vertices.len());
+            for &v in vertices {
+                let key = (
+                    (v[0] * inv_tol).round() as i64,
+                    (v[1] * inv_tol).round() as i64,
+                    (v[2] * inv_tol).round() as i64,
+                );
+                let idx = *vert_map.entry(key).or_insert_with(|| {
+                    let id = welded_pos.len();
+                    welded_pos.push(v);
+                    id
+                });
+                remap.push(idx);
+            }
+
+            let mut edge_counts: HashMap<(usize, usize), u32> = HashMap::new();
+            for tri in indices {
+                let (Some(&a), Some(&b), Some(&c)) = (
+                    remap.get(tri[0] as usize),
+                    remap.get(tri[1] as usize),
+                    remap.get(tri[2] as usize),
+                ) else {
+                    continue;
+                };
+                if a == b || b == c || c == a {
+                    continue;
+                }
+                for (u, v) in [(a, b), (b, c), (c, a)] {
+                    let e = if u < v { (u, v) } else { (v, u) };
+                    *edge_counts.entry(e).or_insert(0) += 1;
+                }
+            }
+
+            let mut adj: HashMap<usize, Vec<usize>> = HashMap::new();
+            for ((u, v), cnt) in edge_counts {
+                if cnt == 1 {
+                    adj.entry(u).or_default().push(v);
+                    adj.entry(v).or_default().push(u);
+                }
+            }
+
+            let part_center = [
+                0.5 * (blo[0] + bhi[0]),
+                0.5 * (blo[1] + bhi[1]),
+                0.5 * (blo[2] + bhi[2]),
+            ];
+            let mut visited: HashSet<usize> = HashSet::new();
+            let mut part_ports_before = ports.len();
+
+            for &start_v in adj.keys() {
+                if !visited.insert(start_v) {
+                    continue;
+                }
+                let mut comp = Vec::new();
+                let mut q = VecDeque::new();
+                q.push_back(start_v);
+                while let Some(cur) = q.pop_front() {
+                    comp.push(cur);
+                    if let Some(nbs) = adj.get(&cur) {
+                        for &nb in nbs {
+                            if visited.insert(nb) {
+                                q.push_back(nb);
+                            }
+                        }
+                    }
+                }
+                if comp.len() < 3 {
+                    continue;
+                }
+                let mut cx = 0.0f32;
+                let mut cy = 0.0f32;
+                let mut cz = 0.0f32;
+                for &vi in &comp {
+                    let p = welded_pos[vi];
+                    cx += p[0];
+                    cy += p[1];
+                    cz += p[2];
+                }
+                let inv_n = 1.0 / (comp.len() as f32);
+                let center = [cx * inv_n, cy * inv_n, cz * inv_n];
+                let mut r_sum = 0.0f32;
+                let mut r_max = 0.0f32;
+                for &vi in &comp {
+                    let p = welded_pos[vi];
+                    let r = ((p[0] - center[0]).powi(2)
+                        + (p[1] - center[1]).powi(2)
+                        + (p[2] - center[2]).powi(2))
+                    .sqrt();
+                    r_sum += r;
+                    r_max = r_max.max(r);
+                }
+                let r_mean = (r_sum * inv_n).max(r_max * 0.75);
+                // Ignore microscopic non-watertight pinhole defects (`r < 1.5% of CAD diagonal`)
+                if r_mean < diag * 0.015 {
+                    continue;
+                }
+                // Estimate outward normal from covariance minor axis or vector from part centroid
+                let mut out_vec = [
+                    center[0] - part_center[0],
+                    center[1] - part_center[1],
+                    center[2] - part_center[2],
+                ];
+                let mut n_est = [0.0f32; 3];
+                for i in 0..comp.len() {
+                    let p0 = welded_pos[comp[i]];
+                    let p1 = welded_pos[comp[(i + 1) % comp.len()]];
+                    let u = [p0[0] - center[0], p0[1] - center[1], p0[2] - center[2]];
+                    let v = [p1[0] - center[0], p1[1] - center[1], p1[2] - center[2]];
+                    n_est[0] += u[1] * v[2] - u[2] * v[1];
+                    n_est[1] += u[2] * v[0] - u[0] * v[2];
+                    n_est[2] += u[0] * v[1] - u[1] * v[0];
+                }
+                let n_len =
+                    (n_est[0] * n_est[0] + n_est[1] * n_est[1] + n_est[2] * n_est[2]).sqrt();
+                let o_len =
+                    (out_vec[0].powi(2) + out_vec[1].powi(2) + out_vec[2].powi(2)).sqrt();
+                let normal = if n_len > 1e-9 {
+                    let mut nn = [n_est[0] / n_len, n_est[1] / n_len, n_est[2] / n_len];
+                    if nn[0] * out_vec[0] + nn[1] * out_vec[1] + nn[2] * out_vec[2] < 0.0 {
+                        nn = [-nn[0], -nn[1], -nn[2]];
+                    }
+                    nn
+                } else if o_len > 1e-6 {
+                    out_vec[0] /= o_len;
+                    out_vec[1] /= o_len;
+                    out_vec[2] /= o_len;
+                    out_vec
+                } else {
+                    [1.0, 0.0, 0.0]
+                };
+                let area = (std::f32::consts::PI * r_mean * r_mean).max(1e-6);
+                let index = ports.len();
+                ports.push(DetectedCadPort {
+                    index,
+                    part_id: part.id,
+                    part_name: part.name.clone(),
+                    center,
+                    normal,
+                    radius_m: r_mean,
+                    area_m2: area,
+                });
+            }
+
+            // Fallback for watertight double-walled hollow pipes/ducts: detect ends along longest axis
+            if ports.len() == part_ports_before {
+                let spans = [bhi[0] - blo[0], bhi[1] - blo[1], bhi[2] - blo[2]];
+                let main_ax = if spans[0] >= spans[1] && spans[0] >= spans[2] {
+                    0
+                } else if spans[1] >= spans[2] {
+                    1
+                } else {
+                    2
+                };
+                let cross_r = 0.35
+                    * match main_ax {
+                        0 => spans[1].min(spans[2]),
+                        1 => spans[0].min(spans[2]),
+                        _ => spans[0].min(spans[1]),
+                    };
+                if cross_r > 1e-3 {
+                    for &(pos_end, sign) in &[(blo[main_ax], -1.0f32), (bhi[main_ax], 1.0f32)] {
+                        let mut c = part_center;
+                        c[main_ax] = pos_end;
+                        let mut n = [0.0f32; 3];
+                        n[main_ax] = sign;
+                        let index = ports.len();
+                        ports.push(DetectedCadPort {
+                            index,
+                            part_id: part.id,
+                            part_name: part.name.clone(),
+                            center: c,
+                            normal: n,
+                            radius_m: cross_r,
+                            area_m2: std::f32::consts::PI * cross_r * cross_r,
+                        });
+                    }
+                }
+                part_ports_before = ports.len();
+                let _ = part_ports_before;
+            }
+        }
+        ports
+    }
+
+    /// Snaps a 3D Cylindrical Port Cap (`SupplyFan` inlet or `ExhaustVent` outlet) directly onto a
+    /// detected CAD opening and configures the outer domain as a sealed internal-flow enclosure!
+    pub fn snap_cad_port_boundary(
+        &mut self,
+        port: &DetectedCadPort,
+        as_inlet: bool,
+        value: f32,
+        flow_unit: Option<FlowRateUnit>,
+    ) -> u64 {
+        let fluid = self.domain.fluid();
+        let inward = [-port.normal[0], -port.normal[1], -port.normal[2]];
+        let half_t = (port.radius_m * 0.22).clamp(0.004, 0.06);
+        let center_a = [
+            port.center[0] - port.normal[0] * half_t,
+            port.center[1] - port.normal[1] * half_t,
+            port.center[2] - port.normal[2] * half_t,
+        ];
+        let center_b = [
+            port.center[0] + port.normal[0] * half_t,
+            port.center[1] + port.normal[1] * half_t,
+            port.center[2] + port.normal[2] * half_t,
+        ];
+        let shape = PartShape::Cylinder {
+            center_a,
+            center_b,
+            radius: (port.radius_m * 0.96).max(0.003),
+        };
+        let (name, role) = if as_inlet {
+            let speed = match flow_unit {
+                Some(u) => {
+                    let q_m3s = u.to_m3_s(value, fluid.density);
+                    (q_m3s / port.area_m2.max(1e-6)).clamp(0.05, 80.0)
+                }
+                None => value.clamp(0.05, 80.0),
+            };
+            (
+                format!("입구 포트 #{} ({})", port.index + 1, port.part_name),
+                PartRole::SupplyFan {
+                    velocity: [inward[0] * speed, inward[1] * speed, inward[2] * speed],
+                },
+            )
+        } else {
+            (
+                format!("출구 포트 #{} ({})", port.index + 1, port.part_name),
+                PartRole::ExhaustVent { gauge_pa: 0.0 },
+            )
+        };
+
+        // Switch project into enclosed internal-duct mode tightly fitted around parts
+        self.category = ScenarioCategory::InternalDuct;
+        self.fit_domain_around_parts(0.15, 0.15, 0.15);
+        self.domain.boundaries = DomainBoundaries {
+            min_x: FaceBoundary::NoSlipWall,
+            max_x: FaceBoundary::NoSlipWall,
+            min_y: FaceBoundary::NoSlipWall,
+            max_y: FaceBoundary::NoSlipWall,
+            min_z: FaceBoundary::NoSlipWall,
+            max_z: FaceBoundary::NoSlipWall,
+        };
+        self.add_part(name, shape, role)
     }
 
     /// Pre-flight CAD scale, thin-feature grid resolution, blockage ratio, and mass-balance diagnostics.
@@ -1002,12 +1564,12 @@ impl Project {
             out.push(SetupWarning {
                 severity: WarningSeverity::Info,
                 message_ko: format!(
-                    "격자 간격(Δx = {:.2} mm)보다 얇은 부품 {}개({sample} 등)가 있습니다. '정밀' 격자를 권장합니다.",
+                    "격자 간격(Δx = {:.2} mm)보다 얇은 부품 {}개({sample} 등)가 있습니다. '정밀' 격자 또는 자동 정밀 집중(Auto-Focus)을 권장합니다.",
                     dx * 1000.0,
                     thin_names.len()
                 ),
                 message_en: format!(
-                    "{} part(s) ({sample}) are thinner than cell size Δx = {:.2} mm; consider Fine grid.",
+                    "{} part(s) ({sample}) are thinner than cell size Δx = {:.2} mm; consider Fine grid or Auto-Focus ROI.",
                     thin_names.len(),
                     dx * 1000.0
                 ),
@@ -1040,17 +1602,13 @@ impl Project {
         // Check if an inflow exists without any pressure outlet / exhaust vent
         let b = &self.domain.boundaries;
         let faces = [&b.min_x, &b.max_x, &b.min_y, &b.max_y, &b.min_z, &b.max_z];
-        let has_inflow = faces
-            .iter()
-            .any(|f| matches!(f, FaceBoundary::VelocityInlet { .. }))
+        let has_inflow = faces.iter().any(|f| f.is_inflow())
             || self
                 .parts
                 .iter()
                 .filter(|p| p.visible)
                 .any(|p| matches!(p.role, PartRole::SupplyFan { .. }));
-        let has_outlet = faces
-            .iter()
-            .any(|f| matches!(f, FaceBoundary::PressureOutlet { .. } | FaceBoundary::OpenVent))
+        let has_outlet = faces.iter().any(|f| f.is_outlet())
             || self
                 .parts
                 .iter()

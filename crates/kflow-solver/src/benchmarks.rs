@@ -257,6 +257,9 @@ pub fn benchmark_cylinder_bouzidi() -> BenchmarkResult {
         role: PartRole::SolidObstacle {
             color_rgb: [0.68, 0.72, 0.78],
         },
+        thermal: kflow_model::PartThermal::DefaultRole,
+        fan_curve_pts: Vec::new(),
+        porous_inertial_c2: [0.0; 3],
         shape: PartShape::Cylinder {
             center_a: [0.20, 0.0, 0.0],
             center_b: [0.20, 0.0, 0.07],
@@ -370,6 +373,9 @@ pub fn benchmark_backward_facing_step() -> BenchmarkResult {
         role: PartRole::SolidObstacle {
             color_rgb: [0.55, 0.60, 0.68],
         },
+        thermal: kflow_model::PartThermal::DefaultRole,
+        fan_curve_pts: Vec::new(),
+        porous_inertial_c2: [0.0; 3],
         shape: PartShape::Box {
             min: [0.0, 0.0, 0.0],
             max: [0.16, 0.11, 0.09],

@@ -314,6 +314,7 @@ pub fn execute_on_parts(
                     "fast" => GridPreset::Fast,
                     "fine" => GridPreset::Fine,
                     "ultra" => GridPreset::Ultra,
+                    "contract" => GridPreset::Contract,
                     _ => GridPreset::Standard,
                 };
             }
@@ -369,6 +370,40 @@ pub fn execute_on_parts(
                     let v = parse_vec3(params.get("velocity"), [5.0, 0.0, 0.0]);
                     FaceBoundary::VelocityInlet { velocity: v }
                 }
+                "volume_flow_inlet" => {
+                    let rho = project.domain.fluid().density;
+                    let (unit, val) = if let Some(cmh) = params.get("cmh").and_then(Value::as_f64) {
+                        (kflow_model::FlowRateUnit::Cmh, cmh as f32)
+                    } else if let Some(cfm) = params.get("cfm").and_then(Value::as_f64) {
+                        (kflow_model::FlowRateUnit::Cfm, cfm as f32)
+                    } else if let Some(lpm) = params.get("lpm").and_then(Value::as_f64) {
+                        (kflow_model::FlowRateUnit::Lpm, lpm as f32)
+                    } else {
+                        let m3s = params
+                            .get("flow_m3_s")
+                            .and_then(Value::as_f64)
+                            .unwrap_or(0.05) as f32;
+                        (kflow_model::FlowRateUnit::M3s, m3s)
+                    };
+                    FaceBoundary::VolumeFlowInlet {
+                        flow_m3_s: unit.to_m3_s(val, rho),
+                        unit,
+                    }
+                }
+                "abl_wind_inlet" => FaceBoundary::AblWindInlet {
+                    ref_speed_m_s: params
+                        .get("ref_speed_m_s")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(10.0) as f32,
+                    ref_height_m: params
+                        .get("ref_height_m")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(10.0) as f32,
+                    terrain: kflow_model::AblTerrain::Urban,
+                },
+                "moving_wall" => FaceBoundary::MovingWall {
+                    velocity: parse_vec3(params.get("velocity"), [5.0, 0.0, 0.0]),
+                },
                 "pressure_outlet" => FaceBoundary::PressureOutlet {
                     gauge_pa: params
                         .get("gauge_pa")

@@ -1,7 +1,10 @@
-//! GPU (`wgpu` WGSL Compute) Pure 3D Lattice Boltzmann Fluid Dynamics Accelerator.
+//! GPU (`wgpu` WGSL Compute) Contract-Grade 3D Lattice Boltzmann & CHT Thermal Accelerator.
 //!
-//! Shares an existing `wgpu::Device` & `wgpu::Queue` (from the interactive viewport) or
-//! initializes a headless GPU adapter on demand for CLI/batch runs.
+//! - Uses `FP16S` shifted half-precision distribution packing (`10 * u32 / cell`, 47.4% VRAM reduction)
+//!   via core WGSL 1.0 `pack2x16float` / `unpack2x16float` with zero optional extension requirements.
+//! - Runs 3rd-order Recursive-Regularized LBM (`RR-LBM`), WALE LES, Bouzidi curved walls, CBC outlets,
+//!   multi-point datasheet Fan P-Q + swirl, anisotropic Forchheimer porous media, and full 3D Thermal
+//!   Boussinesq Buoyancy + Conjugate Heat Transfer (`CHT`) natively on the GPU.
 
 use std::sync::Arc;
 
@@ -10,10 +13,61 @@ use kflow_model::{FaceBoundary, Project};
 use wgpu::util::DeviceExt;
 
 use crate::lbm_cpu::{
-    feq, inlet_ramp_factor, step_species_field, step_vof_field, LatticeScaling, MacroFields,
-    INLET_RAMP_STEPS, Q,
+    feq, inlet_ramp_factor, step_species_field, step_vof_field, werner_wengle_tau_over_rho,
+    LatticeScaling, MacroFields, INLET_RAMP_STEPS, Q, WEIGHTS,
 };
-use crate::voxel::{VoxelGrid, CELL_FAN_DISK, CELL_INLET, CELL_SOLID};
+use crate::voxel::{
+    VoxelGrid, CELL_FAN_DISK, CELL_INLET, CELL_MOVING_WALL, CELL_OUTLET, CELL_POROUS, CELL_SOLID,
+    THERMAL_MODE_FIXED_T,
+};
+
+const WORDS_PER_CELL: usize = 10;
+
+/// Pure-Rust IEEE-754 binary32 -> binary16 bit conversion matching WGSL `pack2x16float`.
+#[inline]
+pub fn f32_to_f16_bits(val: f32) -> u16 {
+    let b = val.to_bits();
+    let sign = ((b >> 16) & 0x8000) as u16;
+    let exp = ((b >> 23) & 0xff) as i32;
+    let mant = b & 0x007f_ffff;
+    if exp == 255 {
+        return sign | 0x7c00 | if mant != 0 { 0x0200 } else { 0 };
+    }
+    let new_exp = exp - 127 + 15;
+    if new_exp >= 31 {
+        return sign | 0x7c00;
+    }
+    if new_exp <= 0 {
+        if new_exp < -10 {
+            return sign;
+        }
+        let m = mant | 0x0080_0000;
+        let shift = (14 - new_exp) as u32;
+        let half_m = (m >> shift) as u16;
+        let round_bit = ((m >> (shift - 1)) & 1) as u16;
+        return sign | (half_m + round_bit);
+    }
+    let half_m = (mant >> 13) as u16;
+    let round_bit = ((mant >> 12) & 1) as u16;
+    sign | (((new_exp as u16) << 10) + half_m + round_bit)
+}
+
+#[inline]
+pub fn pack2x16_u32(a: f32, b: f32) -> u32 {
+    u32::from(f32_to_f16_bits(a)) | (u32::from(f32_to_f16_bits(b)) << 16)
+}
+
+#[inline]
+fn pack_fp16s_eq_cell(dst_10: &mut [u32], rho: f32, u_lb: [f32; 3]) {
+    for w in 0..9 {
+        let k0 = w * 2;
+        let k1 = k0 + 1;
+        let df0 = feq(k0, rho, u_lb) - WEIGHTS[k0];
+        let df1 = feq(k1, rho, u_lb) - WEIGHTS[k1];
+        dst_10[w] = pack2x16_u32(df0, df1);
+    }
+    dst_10[9] = pack2x16_u32(feq(18, rho, u_lb) - WEIGHTS[18], 0.0);
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -41,7 +95,12 @@ struct GpuParams {
     inlet_ramp: f32,
     nu_phys: f32,
     wall_func_on: f32,
-    _pad: f32,
+    ambient_temp_c: f32,
+
+    heat_source_temp_c: f32,
+    thermal_beta: f32,
+    cp_fluid: f32,
+    k_fluid: f32,
 }
 
 pub struct GpuSolver {
@@ -52,12 +111,17 @@ pub struct GpuSolver {
     pub scaling: LatticeScaling,
     wale_pipeline: wgpu::ComputePipeline,
     lbm_pipeline: wgpu::ComputePipeline,
+    thermal_pipeline: wgpu::ComputePipeline,
     bind_group_ab: wgpu::BindGroup,
     bind_group_ba: wgpu::BindGroup,
+    thermal_bg_ab: wgpu::BindGroup,
+    thermal_bg_ba: wgpu::BindGroup,
     params_buf: wgpu::Buffer,
     gpu_params: GpuParams,
     f_a_buf: wgpu::Buffer,
     f_b_buf: wgpu::Buffer,
+    temp_a_buf: wgpu::Buffer,
+    temp_b_buf: wgpu::Buffer,
     macro_vel_p_buf: wgpu::Buffer,
     nut_buf: wgpu::Buffer,
     fan_swirl_alpha_buf: wgpu::Buffer,
@@ -105,8 +169,10 @@ impl GpuSolver {
         let scaling = LatticeScaling::from_project(project, &grid);
         let [nx, ny, nz] = grid.dims;
         let total = nx * ny * nz;
-        let f_bytes = (total * Q * std::mem::size_of::<f32>()) as u64;
-        if f_bytes > device.limits().max_storage_buffer_binding_size {
+        let f_bytes = (total * WORDS_PER_CELL * std::mem::size_of::<u32>()) as u64;
+        let static_bytes = (total * 2 * std::mem::size_of::<[f32; 4]>()) as u64;
+        let max_bind = device.limits().max_storage_buffer_binding_size;
+        if f_bytes > max_bind || static_bytes > max_bind {
             return Err("grid exceeds GPU max_storage_buffer_binding_size".into());
         }
 
@@ -131,7 +197,10 @@ impl GpuSolver {
             sym_mask |= 32;
         }
 
-        let flags = u32::from(scaling.multiphase_vof) | (u32::from(scaling.wale_les) << 1);
+        let flags = u32::from(scaling.multiphase_vof)
+            | (u32::from(scaling.wale_les) << 1)
+            | (u32::from(scaling.non_reflecting_outlet) << 2)
+            | (u32::from(scaling.thermal_enabled) << 3);
         let ramp0 = inlet_ramp_factor(0);
         let wall_func_on = if scaling.wale_les || scaling.cs_les > 0.0 {
             1.0
@@ -159,49 +228,81 @@ impl GpuSolver {
             inlet_ramp: ramp0,
             nu_phys: scaling.nu_phys,
             wall_func_on,
-            _pad: 0.0,
+            ambient_temp_c: scaling.ambient_temp_c,
+            heat_source_temp_c: scaling.heat_source_temp_c,
+            thermal_beta: scaling.thermal_expansion_beta,
+            cp_fluid: scaling.cp_fluid,
+            k_fluid: scaling.k_fluid,
         };
 
-        let mut cell_info = vec![0u32; total];
-        let mut cell_props = vec![[0.0f32; 4]; total];
-        let mut presc_vel = vec![[0.0f32; 4]; total];
+        let mut cell_info = vec![[0u32; 4]; total];
+        let mut static_cells = vec![[0.0f32; 4]; total * 2];
         let mut fan_swirl_alpha_host = vec![[0.0f32; 4]; total];
-        let mut f_init = vec![0.0f32; total * Q];
+        let mut f_init = vec![0u32; total * WORDS_PER_CELL];
         let mut macro_init = vec![[0.0f32; 4]; total];
+        let mut temperature_c = vec![scaling.ambient_temp_c; total];
         let inv_vs = 1.0 / scaling.vel_scale;
 
         for i in 0..total {
             let ct = grid.cell_type[i];
+            let tm = grid.thermal_mode[i];
             let sdf_dx = grid.solid_sdf_dx[i];
-            cell_info[i] = u32::from(ct) | (u32::from(grid.part_index[i]) << 16);
-            if ct == CELL_FAN_DISK {
-                cell_props[i] = [grid.fan_pq[i][1], grid.fan_pq[i][0], sdf_dx, 0.0];
+            let info0 = u32::from(ct) | (u32::from(tm) << 8) | (u32::from(grid.part_index[i]) << 16);
+            let (extra_y, extra_z) = if ct == CELL_FAN_DISK {
+                let lut = grid.fan_pq_lut[i];
+                (pack2x16_u32(lut[0], lut[1]), pack2x16_u32(lut[2], lut[3]))
+            } else if ct == CELL_POROUS {
+                let c2 = grid.porous_c2[i];
+                (pack2x16_u32(c2[0], c2[1]), pack2x16_u32(c2[2], 0.0))
             } else {
-                cell_props[i] = [grid.porous_loss[i], 0.0, sdf_dx, 0.0];
+                (0, 0)
+            };
+            cell_info[i] = [info0, extra_y, extra_z, 0];
+
+            let k_th = grid.thermal_k_w_mk[i];
+            let p_or_t = grid.thermal_power_or_temp[i];
+            if scaling.thermal_enabled && tm == THERMAL_MODE_FIXED_T {
+                temperature_c[i] = p_or_t;
             }
-            let pv_xyz = if ct == CELL_INLET || ct == CELL_FAN_DISK {
+
+            let props = if ct == CELL_FAN_DISK {
+                [grid.fan_pq[i][1], grid.fan_pq[i][0], sdf_dx, k_th]
+            } else if ct == CELL_OUTLET {
+                [0.0, grid.outlet_gauge_pa[i], sdf_dx, k_th]
+            } else {
+                [grid.porous_loss[i], 0.0, sdf_dx, k_th]
+            };
+            let pv_xyz = if ct == CELL_INLET || ct == CELL_MOVING_WALL || ct == CELL_FAN_DISK {
                 grid.prescribed_vel[i]
             } else {
                 [0.0; 3]
             };
-            presc_vel[i] = [pv_xyz[0], pv_xyz[1], pv_xyz[2], 0.0];
+            static_cells[i * 2] = props;
+            static_cells[i * 2 + 1] = [pv_xyz[0], pv_xyz[1], pv_xyz[2], p_or_t];
+
             let sw = grid.fan_swirl_vel[i];
             fan_swirl_alpha_host[i] = [sw[0], sw[1], sw[2], grid.initial_alpha[i]];
 
             let vp = if ct == CELL_INLET {
                 let raw = grid.prescribed_vel[i];
                 [raw[0] * ramp0, raw[1] * ramp0, raw[2] * ramp0]
+            } else if ct == CELL_MOVING_WALL {
+                grid.prescribed_vel[i]
             } else {
                 [0.0; 3]
             };
             macro_init[i] = [vp[0], vp[1], vp[2], 0.0];
-            let u_lb = [
-                (vp[0] * inv_vs).clamp(-0.18, 0.18),
-                (vp[1] * inv_vs).clamp(-0.18, 0.18),
-                (vp[2] * inv_vs).clamp(-0.18, 0.18),
-            ];
-            for k in 0..Q {
-                f_init[i * Q + k] = feq(k, 1.0, u_lb);
+            if ct != CELL_SOLID && ct != CELL_MOVING_WALL {
+                let u_lb = [
+                    (vp[0] * inv_vs).clamp(-0.18, 0.18),
+                    (vp[1] * inv_vs).clamp(-0.18, 0.18),
+                    (vp[2] * inv_vs).clamp(-0.18, 0.18),
+                ];
+                pack_fp16s_eq_cell(
+                    &mut f_init[i * WORDS_PER_CELL..(i + 1) * WORDS_PER_CELL],
+                    1.0,
+                    u_lb,
+                );
             }
         }
 
@@ -215,25 +316,34 @@ impl GpuSolver {
             contents: bytemuck::cast_slice(&cell_info),
             usage: wgpu::BufferUsages::STORAGE,
         });
-        let props_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("kflow cell_props"),
-            contents: bytemuck::cast_slice(&cell_props),
-            usage: wgpu::BufferUsages::STORAGE,
-        });
-        let pvel_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("kflow presc_vel"),
-            contents: bytemuck::cast_slice(&presc_vel),
+        let static_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("kflow static_cells"),
+            contents: bytemuck::cast_slice(&static_cells),
             usage: wgpu::BufferUsages::STORAGE,
         });
         let f_a_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("kflow f_a"),
+            label: Some("kflow f_a_fp16s"),
             contents: bytemuck::cast_slice(&f_init),
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
         let f_b_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("kflow f_b"),
+            label: Some("kflow f_b_fp16s"),
             contents: bytemuck::cast_slice(&f_init),
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        });
+        let temp_a_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("kflow temp_a"),
+            contents: bytemuck::cast_slice(&temperature_c),
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+        });
+        let temp_b_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("kflow temp_b"),
+            contents: bytemuck::cast_slice(&temperature_c),
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
         });
         let macro_vel_p_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("kflow macro_vel_p"),
@@ -259,7 +369,21 @@ impl GpuSolver {
             label: Some("kflow lbm_fluid shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shader.wgsl").into()),
         });
+        let thermal_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("kflow thermal_cht shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("thermal_shader.wgsl").into()),
+        });
 
+        let entry_u = |binding: u32| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
         let entry_s_ro = |binding: u32| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::COMPUTE,
@@ -281,19 +405,11 @@ impl GpuSolver {
             count: None,
         };
 
+        // 8 storage buffers max — compatible with strict mobile & desktop WebGPU/Vulkan limits
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("kflow bgl"),
+            label: Some("kflow lbm bgl"),
             entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
+                entry_u(0),
                 entry_s_ro(1),
                 entry_s_ro(2),
                 entry_s_ro(3),
@@ -305,9 +421,28 @@ impl GpuSolver {
             ],
         });
 
+        // 6 storage buffers max for CHT thermal substeps
+        let thermal_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("kflow thermal bgl"),
+            entries: &[
+                entry_u(0),
+                entry_s_ro(1),
+                entry_s_ro(2),
+                entry_s_ro(3),
+                entry_s_ro(4),
+                entry_s_ro(5),
+                entry_s_rw(6),
+            ],
+        });
+
         let pl_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("kflow compute pl"),
             bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
+        });
+        let thermal_pl_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("kflow thermal pl"),
+            bind_group_layouts: &[Some(&thermal_bgl)],
             immediate_size: 0,
         });
 
@@ -327,10 +462,18 @@ impl GpuSolver {
             compilation_options: Default::default(),
             cache: None,
         });
+        let thermal_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("kflow thermal_cht_step"),
+            layout: Some(&thermal_pl_layout),
+            module: &thermal_shader,
+            entry_point: Some("thermal_cht_step"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
 
         let make_bg = |f_in: &wgpu::Buffer, f_out: &wgpu::Buffer| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("kflow bg"),
+                label: Some("kflow lbm bg"),
                 layout: &bgl,
                 entries: &[
                     wgpu::BindGroupEntry {
@@ -343,11 +486,11 @@ impl GpuSolver {
                     },
                     wgpu::BindGroupEntry {
                         binding: 2,
-                        resource: props_buf.as_entire_binding(),
+                        resource: static_buf.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 3,
-                        resource: pvel_buf.as_entire_binding(),
+                        resource: temp_a_buf.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 4,
@@ -373,14 +516,52 @@ impl GpuSolver {
             })
         };
 
+        let make_thermal_bg = |t_in: &wgpu::Buffer, t_out: &wgpu::Buffer| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("kflow thermal bg"),
+                layout: &thermal_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: params_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: info_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: static_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: macro_vel_p_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: nut_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: t_in.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: t_out.as_entire_binding(),
+                    },
+                ],
+            })
+        };
+
         let bind_group_ab = make_bg(&f_a_buf, &f_b_buf);
         let bind_group_ba = make_bg(&f_b_buf, &f_a_buf);
+        let thermal_bg_ab = make_thermal_bg(&temp_a_buf, &temp_b_buf);
+        let thermal_bg_ba = make_thermal_bg(&temp_b_buf, &temp_a_buf);
 
         let velocity: Vec<[f32; 3]> = macro_init.iter().map(|v| [v[0], v[1], v[2]]).collect();
         let mean_velocity = velocity.clone();
         let liquid_alpha = grid.initial_alpha.clone();
         let species_ppm = vec![scaling.species_ambient_ppm; total];
-        let temperature_c = vec![scaling.ambient_temp_c; total];
         Ok(Self {
             device,
             queue,
@@ -408,12 +589,17 @@ impl GpuSolver {
             scaling,
             wale_pipeline,
             lbm_pipeline,
+            thermal_pipeline,
             bind_group_ab,
             bind_group_ba,
+            thermal_bg_ab,
+            thermal_bg_ba,
             params_buf,
             gpu_params,
             f_a_buf,
             f_b_buf,
+            temp_a_buf,
+            temp_b_buf,
             macro_vel_p_buf,
             nut_buf,
             fan_swirl_alpha_buf,
@@ -428,7 +614,7 @@ impl GpuSolver {
         &self.adapter_name
     }
 
-    /// Uploads full 3D checkpoint fields and equilibrium LBM populations back to GPU buffers.
+    /// Uploads full 3D checkpoint fields and FP16S equilibrium LBM populations back to GPU buffers.
     pub fn restore_state(&mut self, mut fields: MacroFields, step_count: u64) {
         let total = self.grid.dims[0] * self.grid.dims[1] * self.grid.dims[2];
         if fields.dims != self.grid.dims || fields.velocity.len() != total {
@@ -440,26 +626,36 @@ impl GpuSolver {
         let inv_vs = 1.0 / self.scaling.vel_scale;
         let inv_rho_cs2 =
             3.0 / (self.scaling.rho_phys * self.scaling.vel_scale * self.scaling.vel_scale);
-        let mut f_buf = vec![0.0f32; total * Q];
+        let mut f_buf = vec![0u32; total * WORDS_PER_CELL];
         let mut macro_buf = vec![[0.0f32; 4]; total];
         for i in 0..total {
             let v = fields.velocity[i];
             macro_buf[i] = [v[0], v[1], v[2], fields.pressure_pa[i]];
-            let u_lb = [
-                (v[0] * inv_vs).clamp(-0.18, 0.18),
-                (v[1] * inv_vs).clamp(-0.18, 0.18),
-                (v[2] * inv_vs).clamp(-0.18, 0.18),
-            ];
-            let rho_lb = (1.0 + fields.pressure_pa[i] * inv_rho_cs2).clamp(0.85, 1.15);
-            for k in 0..Q {
-                f_buf[i * Q + k] = feq(k, rho_lb, u_lb);
+            let ct = self.grid.cell_type[i];
+            if ct != CELL_SOLID && ct != CELL_MOVING_WALL {
+                let u_lb = [
+                    (v[0] * inv_vs).clamp(-0.18, 0.18),
+                    (v[1] * inv_vs).clamp(-0.18, 0.18),
+                    (v[2] * inv_vs).clamp(-0.18, 0.18),
+                ];
+                let rho_lb = (1.0 + fields.pressure_pa[i] * inv_rho_cs2).clamp(0.85, 1.15);
+                pack_fp16s_eq_cell(
+                    &mut f_buf[i * WORDS_PER_CELL..(i + 1) * WORDS_PER_CELL],
+                    rho_lb,
+                    u_lb,
+                );
             }
             self.fan_swirl_alpha_host[i][3] = fields.liquid_alpha[i];
         }
+        let _ = Q;
         self.queue
             .write_buffer(&self.f_a_buf, 0, bytemuck::cast_slice(&f_buf));
         self.queue
             .write_buffer(&self.f_b_buf, 0, bytemuck::cast_slice(&f_buf));
+        self.queue
+            .write_buffer(&self.temp_a_buf, 0, bytemuck::cast_slice(&fields.temperature_c));
+        self.queue
+            .write_buffer(&self.temp_b_buf, 0, bytemuck::cast_slice(&fields.temperature_c));
         self.queue
             .write_buffer(&self.macro_vel_p_buf, 0, bytemuck::cast_slice(&macro_buf));
         self.queue
@@ -483,7 +679,7 @@ impl GpuSolver {
     }
 
     /// Executes `n_steps` on GPU; when `readback == false` (and VOF is off), skips CPU `map_async`
-    /// stall so interactive rendering stays smooth while the solver runs GPU-resident.
+    /// stall so interactive rendering stays smooth while fluid & CHT thermal run 100% GPU-resident.
     pub fn step_n_throttled(&mut self, n_steps: usize, readback: bool) -> Option<f32> {
         let total_steps = n_steps.max(1);
         let force_sync = self.scaling.multiphase_vof;
@@ -553,6 +749,23 @@ impl GpuSolver {
                 cpass.set_bind_group(0, bg, &[]);
                 cpass.dispatch_workgroups(wx, wy, wz);
             }
+            // 6 GPU-resident Heavy-Ball CHT + Fluid thermal substeps (even count -> latest T stays in temp_a_buf!)
+            if self.scaling.thermal_enabled {
+                for sub in 0..6 {
+                    let t_bg = if sub % 2 == 0 {
+                        &self.thermal_bg_ab
+                    } else {
+                        &self.thermal_bg_ba
+                    };
+                    let mut tpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("thermal_cht_step"),
+                        timestamp_writes: None,
+                    });
+                    tpass.set_pipeline(&self.thermal_pipeline);
+                    tpass.set_bind_group(0, t_bg, &[]);
+                    tpass.dispatch_workgroups(wx, wy, wz);
+                }
+            }
             self.f_parity = !self.f_parity;
             self.fields.sim_time_s += self.scaling.dt;
             self.step_count += 1;
@@ -578,6 +791,16 @@ impl GpuSolver {
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let stage_temp = if self.scaling.thermal_enabled {
+            Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("stage_temp"),
+                size: f32_bytes,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }))
+        } else {
+            None
+        };
 
         let mut enc = self
             .device
@@ -586,12 +809,18 @@ impl GpuSolver {
             });
         enc.copy_buffer_to_buffer(&self.macro_vel_p_buf, 0, &stage_vel, 0, vec4_bytes);
         enc.copy_buffer_to_buffer(&self.nut_buf, 0, &stage_nut, 0, f32_bytes);
+        if let Some(st) = &stage_temp {
+            enc.copy_buffer_to_buffer(&self.temp_a_buf, 0, st, 0, f32_bytes);
+        }
         self.queue.submit(Some(enc.finish()));
 
         let s_vel = stage_vel.slice(..);
         let s_nut = stage_nut.slice(..);
         s_vel.map_async(wgpu::MapMode::Read, |_| {});
         s_nut.map_async(wgpu::MapMode::Read, |_| {});
+        if let Some(st) = &stage_temp {
+            st.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        }
         let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
 
         let mut dv2 = 0.0f64;
@@ -612,6 +841,16 @@ impl GpuSolver {
             let data = s_nut.get_mapped_range();
             let arr: &[f32] = bytemuck::cast_slice(&data);
             self.fields.eddy_viscosity.copy_from_slice(arr);
+        }
+        if let Some(st) = &stage_temp {
+            let s_t = st.slice(..);
+            let data = s_t.get_mapped_range();
+            let arr: &[f32] = bytemuck::cast_slice(&data);
+            if self.fields.temperature_c.len() != total {
+                self.fields.temperature_c = arr.to_vec();
+            } else {
+                self.fields.temperature_c.copy_from_slice(arr);
+            }
         }
 
         if self.scaling.multiphase_vof {
@@ -641,7 +880,8 @@ impl GpuSolver {
             );
         }
 
-        self.fields.aero_force_n = estimate_surface_pressure_force(&self.grid, &self.fields);
+        self.fields.aero_force_n =
+            estimate_surface_aero_force(&self.grid, &self.scaling, &self.fields);
         update_air_age_from_velocity(&self.grid, &self.scaling, &mut self.fields, 3);
 
         if v2 > 1e-18 {
@@ -652,10 +892,26 @@ impl GpuSolver {
     }
 }
 
-fn estimate_surface_pressure_force(grid: &VoxelGrid, fields: &MacroFields) -> [f32; 3] {
+/// Integrates exact Gauss normal pressure force + near-wall Werner-Wengle viscous skin-friction shear
+/// over all interior solid parts (`part_index != u16::MAX`).
+fn estimate_surface_aero_force(
+    grid: &VoxelGrid,
+    scaling: &LatticeScaling,
+    fields: &MacroFields,
+) -> [f32; 3] {
     let [nx, ny, nz] = grid.dims;
-    let area = grid.dx * grid.dx;
+    let dx = grid.dx;
+    let area = (dx * dx) as f64;
     let mut force = [0.0f64; 3];
+    let faces: [(i32, i32, i32, usize, f64); 6] = [
+        (-1, 0, 0, 0, 1.0),
+        (1, 0, 0, 0, -1.0),
+        (0, -1, 0, 1, 1.0),
+        (0, 1, 0, 1, -1.0),
+        (0, 0, -1, 2, 1.0),
+        (0, 0, 1, 2, -1.0),
+    ];
+
     for iz in 1..nz.saturating_sub(1) {
         for iy in 1..ny.saturating_sub(1) {
             for ix in 1..nx.saturating_sub(1) {
@@ -663,32 +919,55 @@ fn estimate_surface_pressure_force(grid: &VoxelGrid, fields: &MacroFields) -> [f
                 if grid.cell_type[idx] != CELL_SOLID || grid.part_index[idx] == u16::MAX {
                     continue;
                 }
-                let faces: [(i32, i32, i32, usize, f64); 6] = [
-                    (-1, 0, 0, 0, 1.0),
-                    (1, 0, 0, 0, -1.0),
-                    (0, -1, 0, 1, 1.0),
-                    (0, 1, 0, 1, -1.0),
-                    (0, 0, -1, 2, 1.0),
-                    (0, 0, 1, 2, -1.0),
-                ];
-                for (ox, oy, oz, axis, push_sign) in faces {
+                let mut exposed_cnt = 0u32;
+                for &(ox, oy, oz, _, _) in &faces {
                     let nb = grid.idx(
                         (ix as i32 + ox) as usize,
                         (iy as i32 + oy) as usize,
                         (iz as i32 + oz) as usize,
                     );
-                    if grid.cell_type[nb] != CELL_SOLID {
-                        force[axis] += (fields.pressure_pa[nb] as f64) * (area as f64) * push_sign;
+                    if grid.cell_type[nb] != CELL_SOLID && grid.cell_type[nb] != CELL_MOVING_WALL {
+                        exposed_cnt += 1;
+                    }
+                }
+                if exposed_cnt == 0 {
+                    continue;
+                }
+                // De-staircase surface area factor for tangential shear (`1/sqrt(k)` on corner voxels)
+                let shear_area = area / (exposed_cnt as f64).sqrt();
+
+                for &(ox, oy, oz, axis, push_sign) in &faces {
+                    let nb = grid.idx(
+                        (ix as i32 + ox) as usize,
+                        (iy as i32 + oy) as usize,
+                        (iz as i32 + oz) as usize,
+                    );
+                    let nb_ct = grid.cell_type[nb];
+                    if nb_ct == CELL_SOLID || nb_ct == CELL_MOVING_WALL {
+                        continue;
+                    }
+                    // 1. Exact normal pressure projection (Gauss divergence theorem on voxel boundary)
+                    force[axis] += (fields.pressure_pa[nb] as f64) * area * push_sign;
+
+                    // 2. Tangential viscous skin-friction shear stress
+                    let mut v_t = fields.velocity[nb];
+                    v_t[axis] = 0.0;
+                    let spd_t = (v_t[0] * v_t[0] + v_t[1] * v_t[1] + v_t[2] * v_t[2]).sqrt();
+                    if spd_t > 1e-5 {
+                        let y_wall = (grid.solid_sdf_dx[nb].clamp(0.10, 1.0) * dx).max(1e-6);
+                        let tau_w = (scaling.rho_phys
+                            * werner_wengle_tau_over_rho(spd_t, y_wall, scaling.nu_phys))
+                            as f64;
+                        let inv_spd = 1.0 / (spd_t as f64);
+                        force[0] += tau_w * shear_area * (v_t[0] as f64 * inv_spd);
+                        force[1] += tau_w * shear_area * (v_t[1] as f64 * inv_spd);
+                        force[2] += tau_w * shear_area * (v_t[2] as f64 * inv_spd);
                     }
                 }
             }
         }
     }
-    [
-        (force[0] * 1.15) as f32,
-        (force[1] * 1.15) as f32,
-        (force[2] * 1.15) as f32,
-    ]
+    [force[0] as f32, force[1] as f32, force[2] as f32]
 }
 
 fn update_air_age_from_velocity(
@@ -708,7 +987,7 @@ fn update_air_age_from_velocity(
     for _ in 0..sweeps {
         for idx in 0..(nx * ny * nz) {
             let ct = grid.cell_type[idx];
-            if ct == CELL_SOLID || ct == CELL_INLET {
+            if ct == CELL_SOLID || ct == CELL_MOVING_WALL || ct == CELL_INLET {
                 next[idx] = 0.0;
                 continue;
             }
@@ -740,7 +1019,7 @@ fn update_air_age_from_velocity(
                     continue;
                 }
                 let nb = (nzi as usize * ny + nyi as usize) * nx + nxi as usize;
-                if grid.cell_type[nb] == CELL_SOLID {
+                if grid.cell_type[nb] == CELL_SOLID || grid.cell_type[nb] == CELL_MOVING_WALL {
                     continue;
                 }
                 let d_face = 0.5 * (d_p + nu0 + fields.eddy_viscosity[nb] / 0.7) * area / dx;

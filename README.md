@@ -6,18 +6,14 @@
 
 ## 핵심 기능
 
-### 1. 전문가 수준의 순수 3D 유체역학(CFD) 솔버 (`crates/kflow-solver`)
-- **유체 운동량 & 난류**: 3D **D3Q19 Regularized Lattice Boltzmann Method (LBM)** + **Smagorinsky SGS LES 난류 모델** + **Guo 외력 정밀 보정**
-- **회전 축류팬 / 임펠러 액추에이터 디스크 (`PartRole::AxialFan`)**: 실제 팬 **2차 P-Q 성능 곡선**(`ΔP_max`, `Q_max`)으로 시스템 저항(다공성 필터·장애물)에 따라 작동 풍량(`CFM`)이 자동 결정되며, 블레이드 회전(RPM)에 따른 **나선형 스월(Helical Swirl `ω × r`)** 부여
-- **다공성 매질 / 필터 저항 (`PartRole::PorousFilter`)**: Darcy-Forchheimer 저항 계수(`K [1/m]`)로 HEPA 필터·메쉬 스크린·라디에이터 코어의 정압 강하(`ΔP`) 계산
-- **자유표면 다상 유동 (3D VOF + CSF)**: MULES 플럭스 제한 보존형 VOF(`α ∈ [0, 1]`, 질량 오차 < 1%)로 물-공기 자유표면 붕괴·슬로싱·표면장력(Brackbill CSF `σ`)을 추적하고 실시간 3D 반투명 수면 메시로 시각화
-- **가스 / CO₂ 확산 & 실내 환기 해석 (Passive Scalar Species)**: 난류 슈미트 수(`Sc_t = 0.7`) 기반 3D 이류-확산 방정식으로 실내 CO₂(ppm)·연기 확산을 해석하고 **공기 연령(Mean Age of Air `τ`)**, **시간당 환기 횟수(ACH)**, **정체 구역(Dead-zone %)**, ASHRAE IAQ 판정 자동 수행
-- **고도별 기체 밀도 보정 (ICAO 표준 대기)**: 해발고도(`0~10,000 m`) 입력 시 대기 밀도 감소를 자동 적용해 고산·항공 공력 및 팬 성능 변화 평가
-- **자동 수렴 정지 & 질량 보존성 감사**: 입·출구 질량 유량 보존 오차(`%`) 실시간 모니터링 및 속도 잔차 기준 충족 시 자동 일시정지
-- **백그라운드 파라메트릭 스윕 & 격자 독립성 검증 (GCI)**: GUI 멈춤 없이 백그라운드 스레드에서 진행률 바·취소 버튼과 함께 A/B 유동 설계 스윕(`inlet_velocity`, `fan_pressure`, `porous_resistance`, `altitude_m`) 및 `Fast → Standard → Fine` 3단계 Roache GCI(%) 격자 독립성 검증 자동 수행 (`kflowc grid-study` · MCP `run_grid_independence`)
-- **`.kflow` 압축 체크포인트 저장 & 즉시 재개**: 3D 계산 결과(`fields.bin`), 수렴·유속 센서 이력을 `.kflow` ZIP 안에 함께 압축 저장하여 재오픈 시 즉시 복원 및 이어서 계산 가능
-- **유체 공학 지표**: 최대/평균 유속 `|u| (m/s)`, 정압 강하 `ΔP (Pa)`, 공력 항력/양력 계수 `Cd / Cl` 및 공력 힘 `(Fx, Fy, Fz) [N]`, 부품별 표면 압력 및 하중, `Reynolds (Re)`, 축류팬 작동 풍량 `CFM`, VOF 액체 체적 `L`, CO₂ 평균/최고 `ppm`, `ACH` & 공기연령 `τ (s)`
-- **GPU & CPU 하이브리드 가속**: Vulkan / Metal / DX12 기반 `wgpu` WGSL Compute Shader를 우선 사용하며, 헤드리스/저사양 환경에서는 멀티스레드 `rayon` CPU 솔버로 자동 폴백
+### 1. 수주 납품급 3D 유체·복합열전달(CFD/CHT) 솔버 (`crates/kflow-solver`, v1.0)
+- **FP16S 반정밀도 GPU 가속 & 3차 RR-LBM**: `pack2x16float` shifted FP16(`10 × u32`/cell, **VRAM 47.4% 절감**) + `Contract` 초고밀도 격자(184셀) + **3차 Recursive-Regularized LBM (`RR-LBM`)** + **WALE SGS LES 난류** + **Bouzidi 2차 곡면 보간** + **Werner-Wengle 벽함수** + **무반사 특성 출구(`CBC`)**
+- **100% GPU 상주형 3D 고체-유체 복합열전달 (`CHT`)**: WGSL GPU & Rayon CPU 양쪽에서 고체 열전도(`k [W/m·K]`: 구리 C1100, Al 6061, 실리콘, FR-4 등) + 발열량(`W`: `65W CPU`, `180W GPU`, `30W 배터리` 원클릭 프리셋) + Robin 대류 경계 + Heavy-Ball 2차 가속 완화를 직접 해석하고 열저항 `R_th [°C/W]` 산출
+- **연성 2:1 국소 정밀 격자 (`ROI Auto-Focus`) & 비방수 CAD 자동 치유**: 전체 유동장을 경계로 삼아 부품·후류 주변만 2배 조밀한 격자로 재해석하며, 미세 CAD 핀홀 자동 치유 및 개방형 배관/덕트 포트 자동 감지 → **2클릭 입·출구 캡 스냅** 지원
+- **실무 경계조건 & 상용 팬 데이터시트**: 현장 유량 단위(`CMH`, `CFM`, `L/min`, `m³/s`, `kg/s`), 대기경계층(`ABL`) 고도별 풍속 프로파일, 이동 지면(`MovingWall`), 다점 스톨 P-Q 팬 데이터시트 + 나선형 스월(`ω × r`), 이방성 Darcy-Forchheimer 다공성 필터(`porous_inertial_c2`)
+- **자유표면 다상 유동 (3D VOF + CSF) & 실내 CO₂ 환기 (IAQ)**: MULES 보존형 VOF(`α ∈ [0, 1]`) 자유표면 추적 및 CO₂(ppm)·공기 연령(`τ`)·환기 횟수(`ACH`)·정체 구역(`Dead-zone %`) 자동 판정
+- **3D 병목 핀 · 자동 설계 최적화 · 원클릭 납품 보고서**: 3D 뷰포트 위 Top-3 병목 진단 핀, 물리 기반 백그라운드 **자동 설계 개선안 탐색(`Auto-Design Optimizer`)**, 부품별 **6자유도 하중·모멘트·CoP**, **다중 토출구 유량 분배율 표**, 밸브 **`Cv`/`Kv`**, **QA 품질 등급(`A`~`C`)**, 4각도 3D 렌더링·인라인 SVG 차트가 내장된 단일 파일 **고객 납품용 HTML5 / A4 인쇄 PDF 보고서**
+- **백그라운드 파라메트릭 스윕 · GCI 격자 독립성 · `.kflow` 체크포인트**: Roache GCI(%) 3단계 격자 독립성 검증 및 압축 체크포인트 즉시 저장/복원
 
 ### 2. 실무·초보자 겸용 6단계 가이드 UI & 스튜디오 3D 시각화 (`apps/kflow`)
 - **원클릭 6종 순수 유체 프리셋**:

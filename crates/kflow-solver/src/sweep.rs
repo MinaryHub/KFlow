@@ -2,10 +2,12 @@
 
 use std::fmt::Write as _;
 
-use kflow_model::{FaceBoundary, GridPreset, PartRole, Project};
+use kflow_model::{
+    FaceBoundary, GridPreset, PartRole, PartShape, PartThermal, Project, ScenarioCategory,
+};
 use serde::{Deserialize, Serialize};
 
-use crate::{SafetyVerdict, SimulationEngine};
+use crate::{SafetyVerdict, SimulationEngine, SimulationSummary};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SweepParam {
@@ -99,17 +101,28 @@ fn apply_sweep_param(base: &Project, param: SweepParam, value: f32) -> Project {
                 &mut proj.domain.boundaries.max_z,
             ];
             for f in faces {
-                if let FaceBoundary::VelocityInlet { velocity } = f {
-                    let cur = (velocity[0].powi(2) + velocity[1].powi(2) + velocity[2].powi(2))
-                        .sqrt();
-                    if cur > 1e-5 {
-                        let s = v_mag / cur;
-                        velocity[0] *= s;
-                        velocity[1] *= s;
-                        velocity[2] *= s;
-                    } else {
-                        velocity[0] = v_mag;
+                match f {
+                    FaceBoundary::VelocityInlet { velocity } => {
+                        let cur =
+                            (velocity[0].powi(2) + velocity[1].powi(2) + velocity[2].powi(2))
+                                .sqrt();
+                        if cur > 1e-5 {
+                            let s = v_mag / cur;
+                            velocity[0] *= s;
+                            velocity[1] *= s;
+                            velocity[2] *= s;
+                        } else {
+                            velocity[0] = v_mag;
+                        }
                     }
+                    FaceBoundary::AblWindInlet { ref_speed_m_s, .. } => {
+                        *ref_speed_m_s = v_mag;
+                    }
+                    FaceBoundary::VolumeFlowInlet { flow_m3_s, .. } => {
+                        let ratio = (v_mag / 5.0).clamp(0.2, 5.0);
+                        *flow_m3_s *= ratio;
+                    }
+                    _ => {}
                 }
             }
             for part in &mut proj.parts {
@@ -397,3 +410,314 @@ pub fn export_sweep_csv(param: SweepParam, rows: &[SweepRow]) -> String {
     }
     out
 }
+
+/// One physics-evaluated design variant produced by `run_auto_design_optimizer`, ready for 1-click UI application.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DesignCandidateRow {
+    pub is_baseline: bool,
+    pub label_ko: String,
+    pub label_en: String,
+    pub pressure_drop_pa: f32,
+    pub max_velocity_m_s: f32,
+    pub drag_coeff_cd: f32,
+    pub dead_zone_pct: f32,
+    pub max_temp_c: f32,
+    pub verdict: SafetyVerdict,
+    /// Composite objective improvement over Baseline (`> 0%` = better engineering performance).
+    pub improvement_pct: f32,
+    /// Full modified `Project` (preserving original `grid_preset`) for instant 1-click application.
+    pub candidate_project: Project,
+}
+
+fn scale_project_airflow(proj: &mut Project, factor: f32) {
+    let faces = [
+        &mut proj.domain.boundaries.min_x,
+        &mut proj.domain.boundaries.max_x,
+        &mut proj.domain.boundaries.min_y,
+        &mut proj.domain.boundaries.max_y,
+        &mut proj.domain.boundaries.min_z,
+        &mut proj.domain.boundaries.max_z,
+    ];
+    for f in faces {
+        match f {
+            FaceBoundary::VelocityInlet { velocity } => {
+                velocity[0] *= factor;
+                velocity[1] *= factor;
+                velocity[2] *= factor;
+            }
+            FaceBoundary::VolumeFlowInlet { flow_m3_s, .. } => {
+                *flow_m3_s *= factor;
+            }
+            FaceBoundary::AblWindInlet { ref_speed_m_s, .. } => {
+                *ref_speed_m_s *= factor;
+            }
+            _ => {}
+        }
+    }
+    for p in &mut proj.parts {
+        match &mut p.role {
+            PartRole::SupplyFan { velocity } => {
+                velocity[0] *= factor;
+                velocity[1] *= factor;
+                velocity[2] *= factor;
+            }
+            PartRole::AxialFan {
+                max_pressure_pa,
+                max_flow_m3s,
+                rpm,
+                ..
+            } => {
+                *max_flow_m3s *= factor;
+                *max_pressure_pa *= factor * factor;
+                *rpm *= factor;
+            }
+            _ => {}
+        }
+    }
+}
+
+fn slim_obstacles_lateral(proj: &mut Project, shrink_yz: f32) {
+    let s = shrink_yz.clamp(0.65, 1.0);
+    for p in &mut proj.parts {
+        if !matches!(p.role, PartRole::SolidObstacle { .. }) {
+            continue;
+        }
+        // Do not shrink power-dissipating chips
+        if matches!(p.thermal, PartThermal::PowerWatts { .. }) {
+            continue;
+        }
+        match &mut p.shape {
+            PartShape::Box { min, max } => {
+                let cy = 0.5 * (min[1] + max[1]);
+                let hy = 0.5 * (max[1] - min[1]) * s;
+                min[1] = cy - hy;
+                max[1] = cy + hy;
+            }
+            PartShape::Sphere { radius, .. } | PartShape::Cylinder { radius, .. } => {
+                *radius *= s.sqrt();
+            }
+            PartShape::TriMesh { vertices, .. } => {
+                if !vertices.is_empty() {
+                    let mut cy = 0.0f32;
+                    for v in vertices.iter() {
+                        cy += v[1];
+                    }
+                    cy /= vertices.len() as f32;
+                    for v in vertices.iter_mut() {
+                        v[1] = cy + (v[1] - cy) * s;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn upgrade_thermal_and_porous(proj: &mut Project, porous_factor: f32) {
+    for p in &mut proj.parts {
+        if let PartRole::PorousFilter { loss_coeff } = &mut p.role {
+            *loss_coeff *= porous_factor;
+            p.porous_inertial_c2[0] *= porous_factor;
+            p.porous_inertial_c2[1] *= porous_factor;
+            p.porous_inertial_c2[2] *= porous_factor;
+        }
+        if proj.domain.thermal_enabled {
+            match &mut p.thermal {
+                PartThermal::ConductingSolid { material_id } => {
+                    *material_id = "copper_c1100".into();
+                }
+                PartThermal::PowerWatts { material_id, .. }
+                    if material_id == "fr4_pcb" || material_id == "al_6061" =>
+                {
+                    *material_id = "copper_c1100".into();
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn candidate_objective_cost(project: &Project, sum: &SimulationSummary) -> f32 {
+    if project.domain.thermal_enabled {
+        let dt = (sum.max_temp_c - project.domain.ambient_temp_c).max(0.5);
+        dt + 0.06 * sum.pressure_drop_pa + 0.15 * sum.dead_zone_pct
+    } else if project.domain.species_enabled
+        || project.category == ScenarioCategory::IndoorVentilation
+    {
+        sum.dead_zone_pct
+            + 0.025 * (sum.mean_species_ppm - project.domain.species_ambient_ppm).max(0.0)
+            + 0.25 * sum.mean_air_age_s
+    } else if project.category == ScenarioCategory::ExternalWindTunnel {
+        sum.aero_force_n[0].abs() * 10.0 + sum.drag_coeff_cd * 25.0
+    } else {
+        sum.pressure_drop_pa.max(0.2) + 0.8 * sum.dead_zone_pct
+    }
+}
+
+/// Evaluates Baseline + 3 physics-guided candidate design improvements on a fast screening grid,
+/// ranking the non-baseline variants by objective improvement (`improvement_pct`).
+pub fn run_auto_design_optimizer(
+    base: &Project,
+    steps_per_case: usize,
+    cancel: &std::sync::atomic::AtomicBool,
+    mut on_progress: impl FnMut(usize, usize),
+) -> Vec<DesignCandidateRow> {
+    use std::sync::atomic::Ordering;
+
+    let n_steps = steps_per_case.clamp(60, 400);
+    let user_preset = base.domain.grid_preset;
+
+    // Synthesize 4 scenario-aware candidates: 0 = Baseline, 1..=3 = Physics-guided improvements
+    let wants_more_flow = base.domain.thermal_enabled
+        || base.domain.species_enabled
+        || matches!(
+            base.category,
+            ScenarioCategory::IndoorVentilation | ScenarioCategory::FanTurbomachinery
+        );
+
+    let mut cand1 = base.clone();
+    let (c1_ko, c1_en) = if base.category == ScenarioCategory::ExternalWindTunnel {
+        slim_obstacles_lateral(&mut cand1, 0.84);
+        (
+            "안 1: 전면 폭 16% 유선형 슬림화".to_string(),
+            "Option 1: -16% Streamlined Frontal Profile".to_string(),
+        )
+    } else if wants_more_flow {
+        scale_project_airflow(&mut cand1, 1.25);
+        (
+            "안 1: 급기/팬 풍량 +25% 증대".to_string(),
+            "Option 1: +25% Supply / Fan Airflow Boost".to_string(),
+        )
+    } else {
+        slim_obstacles_lateral(&mut cand1, 0.76);
+        (
+            "안 1: 내부 배플·장애물 유선화 (통과 단면적 확장)".to_string(),
+            "Option 1: Streamline Internal Baffles (+24% Passage)".to_string(),
+        )
+    };
+
+    let mut cand2 = base.clone();
+    let has_porous = base
+        .parts
+        .iter()
+        .any(|p| matches!(p.role, PartRole::PorousFilter { .. }));
+    let (c2_ko, c2_en) = if base.domain.thermal_enabled {
+        upgrade_thermal_and_porous(&mut cand2, 0.60);
+        (
+            "안 2: 고전도 구리(C1100) 방열판 전환".to_string(),
+            "Option 2: High-k Copper (C1100) CHT Upgrade".to_string(),
+        )
+    } else if has_porous {
+        upgrade_thermal_and_porous(&mut cand2, 0.50);
+        slim_obstacles_lateral(&mut cand2, 0.86);
+        (
+            "안 2: 저차압 필터 여재 (저항 -50%) + 유로 정류".to_string(),
+            "Option 2: Low-ΔP Filter (-50% Loss) + Passage Trim".to_string(),
+        )
+    } else {
+        slim_obstacles_lateral(&mut cand2, 0.82);
+        (
+            "안 2: 내부 유로 간극 18% 확장".to_string(),
+            "Option 2: +18% Internal Passage Clearance".to_string(),
+        )
+    };
+
+    let mut cand3 = base.clone();
+    cand3.domain.non_reflecting_outlet = true;
+    let (c3_ko, c3_en) = if base.category == ScenarioCategory::ExternalWindTunnel {
+        slim_obstacles_lateral(&mut cand3, 0.78);
+        (
+            "안 3: 저항력 유선화 + 무반사 출구 패키지".to_string(),
+            "Option 3: Low-Drag Taper + CBC Outlet Package".to_string(),
+        )
+    } else if wants_more_flow {
+        scale_project_airflow(&mut cand3, 1.22);
+        upgrade_thermal_and_porous(&mut cand3, 0.60);
+        slim_obstacles_lateral(&mut cand3, 0.88);
+        (
+            "안 3: 복합 최적 패키지 (풍량 +22% · 저저항/고방열)".to_string(),
+            "Option 3: Combined Optimal (+22% Flow + Low-Loss/CHT)".to_string(),
+        )
+    } else {
+        upgrade_thermal_and_porous(&mut cand3, 0.45);
+        slim_obstacles_lateral(&mut cand3, 0.72);
+        (
+            "안 3: 동일 유량 저차압 패키지 (필터 -55% + 배플 슬림화)".to_string(),
+            "Option 3: Iso-Flow Low-ΔP Package (-55% Filter + Slim Baffles)".to_string(),
+        )
+    };
+
+    let specs = vec![
+        (
+            true,
+            "현재 설계 (Baseline)".to_string(),
+            "Current Design (Baseline)".to_string(),
+            base.clone(),
+        ),
+        (false, c1_ko, c1_en, cand1),
+        (false, c2_ko, c2_en, cand2),
+        (false, c3_ko, c3_en, cand3),
+    ];
+
+    let total = specs.len();
+    on_progress(0, total);
+    let mut results = Vec::with_capacity(total);
+    let mut base_cost = 1.0f32;
+
+    for (idx, (is_base, l_ko, l_en, mut full_proj)) in specs.into_iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let mut run_proj = full_proj.clone();
+        run_proj.domain.grid_preset = GridPreset::Fast;
+        full_proj.domain.grid_preset = user_preset;
+
+        let mut engine = SimulationEngine::new_cpu(&run_proj);
+        let mut done = 0usize;
+        while done < n_steps {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let chunk = (n_steps - done).min(20);
+            engine.step_n(chunk);
+            done += chunk;
+        }
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let sum = engine.summary(&run_proj);
+        let cost = candidate_objective_cost(&run_proj, &sum).max(1e-4);
+        if is_base {
+            base_cost = cost;
+        }
+        let improvement_pct = if is_base {
+            0.0
+        } else {
+            ((base_cost - cost) / base_cost * 100.0).clamp(-99.0, 99.0)
+        };
+        results.push(DesignCandidateRow {
+            is_baseline: is_base,
+            label_ko: l_ko,
+            label_en: l_en,
+            pressure_drop_pa: sum.pressure_drop_pa,
+            max_velocity_m_s: sum.max_velocity_m_s,
+            drag_coeff_cd: sum.drag_coeff_cd,
+            dead_zone_pct: sum.dead_zone_pct,
+            max_temp_c: sum.max_temp_c,
+            verdict: sum.overall_verdict,
+            improvement_pct,
+            candidate_project: full_proj,
+        });
+        on_progress(idx + 1, total);
+    }
+
+    // Keep Baseline at index 0, sort remaining candidates descending by improvement_pct
+    if results.len() > 2 {
+        results[1..].sort_by(|a, b| {
+            b.improvement_pct
+                .partial_cmp(&a.improvement_pct)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+    }
+    results
+}
+

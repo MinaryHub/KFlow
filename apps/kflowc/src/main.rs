@@ -7,10 +7,10 @@ use kflow_kreate::read_kreate_or_cad_file;
 use kflow_model::{list_presets, preset_by_id, GridPreset, Language, Project, SolverBackendPref};
 use kflow_render::{render_headless_png, OrbitCamera, ViewportSettings};
 use kflow_solver::{
-    export_grid_study_csv, export_markdown_report, export_slice_csv, export_sweep_csv,
-    export_vti_xml, export_vtk, export_vv_markdown_report, load_checkpoint_file,
-    run_grid_independence_study, run_parametric_sweep, run_vv_benchmark_suite,
-    save_checkpoint_file, FieldKind, SimulationEngine, SweepParam,
+    encode_png_base64, export_client_html_report, export_grid_study_csv, export_markdown_report,
+    export_slice_csv, export_sweep_csv, export_vti_xml, export_vtk, export_vv_markdown_report,
+    load_checkpoint_file, run_grid_independence_study, run_parametric_sweep,
+    run_vv_benchmark_suite, save_checkpoint_file, FieldKind, SimulationEngine, SweepParam,
 };
 use kflow_updater::{
     check_for_update, cleanup_previous_update, download_and_install_update, InstallOutcome,
@@ -25,9 +25,9 @@ fn print_help() {
            kflowc presets\n\
            kflowc validate [--report <OUT.md>]\n\
            kflowc update [--check] [--force]\n\
-           kflowc run [--preset <ID> | --file <PATH>] [--steps <N>] [--grid fast|standard|fine|ultra]\n\
-                      [--cpu] [--field velocity|mean_velocity|pressure|vorticity|q_criterion|vel_rms|wss|y_plus|nut|air_age|liquid_alpha|species_ppm]\n\
-                      [--vectors] [--no-contours] [--save <OUT.kflow>] [--vti <OUT.vti>] [--vtk <OUT.vtk>] [--csv <OUT.csv>] [--report <OUT.md>] [--png <OUT.png>]\n\
+           kflowc run [--preset <ID> | --file <PATH>] [--steps <N>] [--grid fast|standard|fine|ultra|contract]\n\
+                      [--cpu] [--field velocity|mean_velocity|pressure|vorticity|q_criterion|vel_rms|wss|y_plus|nut|air_age|liquid_alpha|species_ppm|temperature]\n\
+                      [--vectors] [--no-contours] [--save <OUT.kflow>] [--vti <OUT.vti>] [--vtk <OUT.vtk>] [--csv <OUT.csv>] [--report <OUT.md>] [--html-report <OUT.html>] [--png <OUT.png>]\n\
            kflowc sweep [--preset <ID> | --file <PATH>] --param <inlet_velocity|fan_pressure|porous_resistance|altitude_m>\n\
                         --values <v1,v2,...> [--steps <N>] [--full-grid] [--csv <OUT.csv>]\n\
            kflowc grid-study [--preset <ID> | --file <PATH>] [--steps <N>] [--csv <OUT.csv>]\n",
@@ -102,6 +102,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     let mut out_vtk: Option<String> = None;
     let mut out_csv: Option<String> = None;
     let mut out_report: Option<String> = None;
+    let mut out_html_report: Option<String> = None;
     let mut out_png: Option<String> = None;
     let mut field_str = "auto".to_string();
     let mut show_vectors = false;
@@ -125,6 +126,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
                     "fast" => GridPreset::Fast,
                     "fine" => GridPreset::Fine,
                     "ultra" => GridPreset::Ultra,
+                    "contract" => GridPreset::Contract,
                     _ => GridPreset::Standard,
                 });
             }
@@ -137,6 +139,9 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
             "--vtk" => out_vtk = Some(it.next().ok_or("--vtk needs PATH")?.clone()),
             "--csv" => out_csv = Some(it.next().ok_or("--csv needs PATH")?.clone()),
             "--report" => out_report = Some(it.next().ok_or("--report needs PATH")?.clone()),
+            "--html-report" => {
+                out_html_report = Some(it.next().ok_or("--html-report needs PATH")?.clone())
+            }
             "--png" => out_png = Some(it.next().ok_or("--png needs PATH")?.clone()),
             other => return Err(format!("unknown option `{other}`")),
         }
@@ -254,6 +259,64 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         std::fs::write(&rp, export_markdown_report(&project, &sum, Language::Ko))
             .map_err(|e| e.to_string())?;
         println!("  wrote Report -> {rp}");
+    }
+    if let Some(hp) = out_html_report {
+        let mut shots: Vec<(&str, String)> = Vec::new();
+        let mut cam_iso = OrbitCamera::default();
+        cam_iso.fit_bounds(project.domain.min, project.domain.max);
+        let vs_vel = ViewportSettings::default();
+        if let Ok(png) = render_headless_png(
+            &project,
+            engine.grid(),
+            engine.fields(),
+            &vs_vel,
+            &cam_iso,
+            960,
+            560,
+        ) {
+            shots.push(("1. 3D Isometric Velocity Streamlines", encode_png_base64(&png)));
+        }
+        let mut vs_p = ViewportSettings::default();
+        vs_p.field = if project.domain.thermal_enabled {
+            FieldKind::TemperatureC
+        } else {
+            FieldKind::Pressure
+        };
+        vs_p.colormap = if project.domain.thermal_enabled {
+            kflow_solver::ColormapKind::Inferno
+        } else {
+            kflow_solver::ColormapKind::Coolwarm
+        };
+        let mut cam_side = cam_iso.clone();
+        cam_side.yaw = -std::f32::consts::FRAC_PI_2;
+        cam_side.pitch = 0.08;
+        if let Ok(png) = render_headless_png(
+            &project,
+            engine.grid(),
+            engine.fields(),
+            &vs_p,
+            &cam_side,
+            960,
+            560,
+        ) {
+            let cap = if project.domain.thermal_enabled {
+                "2. Side Section — Temperature & CHT (°C)"
+            } else {
+                "2. Side Section — Static Pressure Δp (Pa)"
+            };
+            shots.push((cap, encode_png_base64(&png)));
+        }
+        let html = export_client_html_report(
+            &project,
+            &sum,
+            &engine.history,
+            &engine.probe_history,
+            None,
+            &shots,
+            Language::Ko,
+        );
+        std::fs::write(&hp, html).map_err(|e| e.to_string())?;
+        println!("  wrote Client HTML/PDF Report -> {hp}");
     }
     if let Some(pp) = out_png {
         let mut vs = ViewportSettings::default();

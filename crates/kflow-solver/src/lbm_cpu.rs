@@ -7,7 +7,8 @@ use kflow_model::{FaceBoundary, Project, TurbulenceModel};
 use rayon::prelude::*;
 
 use crate::voxel::{
-    VoxelGrid, CELL_FAN_DISK, CELL_FLUID, CELL_INLET, CELL_OUTLET, CELL_POROUS, CELL_SOLID,
+    VoxelGrid, CELL_FAN_DISK, CELL_FLUID, CELL_INLET, CELL_MOVING_WALL, CELL_OUTLET, CELL_POROUS,
+    CELL_SOLID, THERMAL_MODE_CHT_SOLID, THERMAL_MODE_FIXED_T,
 };
 
 pub const Q: usize = 19;
@@ -69,6 +70,27 @@ pub fn inlet_ramp_factor(step_count: u64) -> f32 {
     0.25 + 0.75 * 0.5 * (1.0 - (std::f32::consts::PI * t).cos())
 }
 
+/// Evaluates normalized fan P-Q thrust factor from a 4-point LUT `[p(0.25), p(0.50), p(0.75), p(1.00)]`.
+#[inline]
+pub fn eval_fan_lut_factor(ratio: f32, lut: [f32; 4]) -> f32 {
+    if ratio <= 0.0 {
+        return (1.0 - 0.5 * ratio).clamp(0.0, 1.25);
+    }
+    if ratio >= 1.0 {
+        return (lut[3] - (ratio - 1.0)).clamp(-0.5, 1.0);
+    }
+    let scaled = ratio * 4.0;
+    let seg = (scaled.floor() as usize).min(3);
+    let t = scaled - seg as f32;
+    let (y0, y1) = match seg {
+        0 => (1.0, lut[0]),
+        1 => (lut[0], lut[1]),
+        2 => (lut[1], lut[2]),
+        _ => (lut[2], lut[3]),
+    };
+    (y0 + (y1 - y0) * t).clamp(-0.5, 1.2)
+}
+
 /// Analytical explicit Werner-Wengle (1993) 1/7th power-law wall model returning `τ_w / ρ = u_τ²` [m²/s²].
 /// Matches the viscous sublayer continuously at `y+ = 11.81` (`u_c = 139.476 * ν / y`) without Newton iterations.
 #[inline]
@@ -94,8 +116,11 @@ pub struct LatticeScaling {
     pub nu_lb: f32,
     pub cs_les: f32,
     pub wale_les: bool,
+    pub non_reflecting_outlet: bool,
     pub rho_phys: f32,
     pub nu_phys: f32,
+    pub cp_fluid: f32,
+    pub k_fluid: f32,
     pub gravity_phys: [f32; 3],
     pub multiphase_vof: bool,
     pub vof_liquid_density: f32,
@@ -114,15 +139,20 @@ impl LatticeScaling {
         let fluid = project.domain.fluid();
         let dx = grid.dx;
 
-        // Estimate characteristic physical velocity from inlets, rotating axial fans, VOF wave speed, or buoyancy.
+        // Estimate characteristic physical velocity from inlets, moving walls, rotating fans, VOF wave speed, or buoyancy.
         let mut u_max_forced = 0.0f32;
+        let mut any_cht_power = false;
         for (i, &ct) in grid.cell_type.iter().enumerate() {
-            if ct == CELL_INLET {
+            if ct == CELL_INLET || ct == CELL_MOVING_WALL {
                 let v = grid.prescribed_vel[i];
                 let sp = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
                 u_max_forced = u_max_forced.max(sp);
             } else if ct == CELL_FAN_DISK {
                 u_max_forced = u_max_forced.max(grid.fan_pq[i][1] * 0.55);
+            }
+            if grid.thermal_mode[i] == THERMAL_MODE_CHT_SOLID && grid.thermal_power_or_temp[i] > 0.0
+            {
+                any_cht_power = true;
             }
         }
 
@@ -140,11 +170,11 @@ impl LatticeScaling {
             u_max_forced
         } else if project.domain.thermal_enabled {
             let h_est = size[2].max(0.05);
-            let dt_c = (project.domain.heat_source_temp_c - project.domain.ambient_temp_c)
+            let dt_est = (project.domain.heat_source_temp_c - project.domain.ambient_temp_c)
                 .abs()
-                .max(1.0);
+                .max(if any_cht_power { 35.0 } else { 1.0 });
             let beta = project.domain.thermal_expansion_beta.max(1e-5);
-            (g_mag * beta * dt_c * h_est).sqrt().clamp(0.25, 4.0)
+            (g_mag * beta * dt_est * h_est).sqrt().clamp(0.25, 4.0)
         } else {
             1.0
         };
@@ -157,7 +187,8 @@ impl LatticeScaling {
         let vel_scale = (u_char / target_u_lb).max(fluid.kinematic_viscosity / (dx * 0.14));
         let dt = dx / vel_scale;
         let nu_lb = fluid.kinematic_viscosity * dt / (dx * dx);
-        let tau0 = (0.5 + 3.0 * nu_lb).clamp(0.508, 1.45);
+        // 3rd-order Recursive-Regularized LBM (Malaspinas 2015) remains stable down to tau0 = 0.5012
+        let tau0 = (0.5 + 3.0 * nu_lb).clamp(0.5012, 1.45);
 
         let (cs_les, wale_les) = match project.domain.turbulence {
             TurbulenceModel::WaleLes => (0.0, true),
@@ -167,6 +198,10 @@ impl LatticeScaling {
             TurbulenceModel::Laminar => (0.0, false),
         };
 
+        let cp_fluid = if fluid.density > 100.0 { 4182.0 } else { 1006.0 };
+        let pr_fluid = if fluid.density > 100.0 { 6.2 } else { 0.71 };
+        let k_fluid = (fluid.density * cp_fluid * fluid.kinematic_viscosity / pr_fluid).max(0.01);
+
         Self {
             dx,
             dt,
@@ -175,8 +210,11 @@ impl LatticeScaling {
             nu_lb,
             cs_les,
             wale_les,
+            non_reflecting_outlet: project.domain.non_reflecting_outlet,
             rho_phys: fluid.density,
             nu_phys: fluid.kinematic_viscosity,
+            cp_fluid,
+            k_fluid,
             gravity_phys: project.domain.gravity,
             multiphase_vof: project.domain.multiphase_vof,
             vof_liquid_density: project.domain.vof_liquid_density.max(10.0),
@@ -303,13 +341,24 @@ impl MacroFields {
             for iy in 0..dny {
                 for ix in 0..dnx {
                     let i = dst.idx(ix, iy, iz);
-                    if dst.cell_type[i] == CELL_SOLID {
-                        continue;
-                    }
                     let c = dst.cell_center(ix, iy, iz);
                     let fx = ((c[0] - self.origin[0]) * inv_sdx - 0.5).clamp(0.0, (snx - 1) as f32);
                     let fy = ((c[1] - self.origin[1]) * inv_sdx - 0.5).clamp(0.0, (sny - 1) as f32);
                     let fz = ((c[2] - self.origin[2]) * inv_sdx - 0.5).clamp(0.0, (snz - 1) as f32);
+
+                    if dst.thermal_mode[i] == THERMAL_MODE_FIXED_T {
+                        temperature_c[i] = dst.thermal_power_or_temp[i];
+                    } else if has_temp {
+                        temperature_c[i] = sample_f32(&self.temperature_c, fx, fy, fz);
+                    }
+
+                    if dst.cell_type[i] == CELL_SOLID {
+                        continue;
+                    }
+                    if dst.cell_type[i] == CELL_MOVING_WALL {
+                        velocity[i] = dst.prescribed_vel[i];
+                        continue;
+                    }
 
                     velocity[i] = if dst.cell_type[i] == CELL_INLET {
                         dst.prescribed_vel[i]
@@ -321,9 +370,6 @@ impl MacroFields {
                     air_age_s[i] = sample_f32(&self.air_age_s, fx, fy, fz);
                     liquid_alpha[i] = sample_f32(&self.liquid_alpha, fx, fy, fz).clamp(0.0, 1.0);
                     species_ppm[i] = sample_f32(&self.species_ppm, fx, fy, fz);
-                    if has_temp {
-                        temperature_c[i] = sample_f32(&self.temperature_c, fx, fy, fz);
-                    }
                 }
             }
         }
@@ -412,6 +458,7 @@ pub struct CpuSolver {
     f_curr: Vec<[f32; Q]>,
     f_next: Vec<[f32; Q]>,
     age_next: Vec<f32>,
+    temp_prev: Vec<f32>,
     pub fields: MacroFields,
     pub step_count: u64,
 }
@@ -428,11 +475,8 @@ impl CpuSolver {
         let ramp0 = inlet_ramp_factor(0);
 
         for i in 0..total {
-            if scaling.thermal_enabled
-                && grid.cell_type[i] == CELL_SOLID
-                && grid.part_index[i] != u16::MAX
-            {
-                temperature_c[i] = scaling.heat_source_temp_c;
+            if scaling.thermal_enabled && grid.thermal_mode[i] == THERMAL_MODE_FIXED_T {
+                temperature_c[i] = grid.thermal_power_or_temp[i];
             }
             let u_phys = if grid.cell_type[i] == CELL_INLET {
                 let pv = grid.prescribed_vel[i];
@@ -465,11 +509,13 @@ impl CpuSolver {
         let liquid_alpha = grid.initial_alpha.clone();
         let species_ppm = vec![scaling.species_ambient_ppm; total];
         let mean_velocity = velocity.clone();
+        let temp_prev = temperature_c.clone();
 
         Self {
             f_next: f_curr.clone(),
             f_curr,
             age_next: vec![0.0; total],
+            temp_prev,
             fields: MacroFields {
                 dims: grid.dims,
                 origin: grid.origin,
@@ -523,11 +569,12 @@ impl CpuSolver {
             }
         }
         self.age_next.copy_from_slice(&fields.air_age_s);
+        self.temp_prev.copy_from_slice(&fields.temperature_c);
         self.fields = fields;
         self.step_count = step_count;
     }
 
-    /// Advances `n_steps` of coupled D3Q19 fluid LBM + Rotating Fan + VOF + Species + Thermal + Air-Age.
+    /// Advances `n_steps` of coupled D3Q19 fluid RR-LBM + Rotating Fan + VOF + Species + CHT Thermal + Air-Age.
     pub fn step_n(&mut self, n_steps: usize) -> f32 {
         let mut vel_res = 0.0f32;
         for _ in 0..n_steps.max(1) {
@@ -539,7 +586,13 @@ impl CpuSolver {
                 step_species_field(&self.grid, &self.scaling, &mut self.fields, 2);
             }
             if self.scaling.thermal_enabled {
-                step_temperature_field(&self.grid, &self.scaling, &mut self.fields, 2);
+                step_temperature_field_with_prev(
+                    &self.grid,
+                    &self.scaling,
+                    &mut self.fields,
+                    Some(&mut self.temp_prev),
+                    6,
+                );
             }
             self.step_air_age_once(0.80);
             self.fields.sim_time_s += self.scaling.dt;
@@ -585,8 +638,12 @@ impl CpuSolver {
                 let ix = rem - iy * nx;
 
                 let ct = grid.cell_type[idx];
-                if ct == CELL_SOLID {
-                    *v_out = [0.0; 3];
+                if ct == CELL_SOLID || ct == CELL_MOVING_WALL {
+                    *v_out = if ct == CELL_MOVING_WALL {
+                        grid.prescribed_vel[idx]
+                    } else {
+                        [0.0; 3]
+                    };
                     *p_out = 0.0;
                     *nut_out = 0.0;
                     for k in 0..Q {
@@ -595,7 +652,7 @@ impl CpuSolver {
                     return (0.0, 0.0, [0.0; 3]);
                 }
 
-                // 1. Pull-stream from neighbors (Bouzidi curved bounce-back on solids, specular on symmetry)
+                // 1. Pull-stream from neighbors (Bouzidi curved bounce-back on solids, Ladd on MovingWall, specular on symmetry)
                 let mut f_in = [0.0f32; Q];
                 let mut f_aero = [0.0f64; 3];
                 let mut touched_solid = false;
@@ -628,7 +685,18 @@ impl CpuSolver {
                         }
                     } else {
                         let nb = (sz as usize * ny + sy as usize) * nx + sx as usize;
-                        if grid.cell_type[nb] == CELL_SOLID {
+                        let nb_ct = grid.cell_type[nb];
+                        if nb_ct == CELL_MOVING_WALL {
+                            touched_solid = true;
+                            let opp = OPP[k];
+                            let f_out_wall = f_curr[idx][opp];
+                            let uw = grid.prescribed_vel[nb];
+                            let cu_w = (CX[k] as f32 * uw[0]
+                                + CY[k] as f32 * uw[1]
+                                + CZ[k] as f32 * uw[2])
+                                * inv_vs;
+                            f_in[k] = (f_out_wall + 6.0 * WEIGHTS[k] * cu_w).max(0.0);
+                        } else if nb_ct == CELL_SOLID {
                             touched_solid = true;
                             let opp = OPP[k];
                             let f_out_wall = f_curr[idx][opp];
@@ -650,7 +718,9 @@ impl CpuSolver {
                                 {
                                     let nb2 =
                                         (fz2 as usize * ny + fy2 as usize) * nx + fx2 as usize;
-                                    if grid.cell_type[nb2] != CELL_SOLID {
+                                    if grid.cell_type[nb2] != CELL_SOLID
+                                        && grid.cell_type[nb2] != CELL_MOVING_WALL
+                                    {
                                         (2.0 * q * f_out_wall + (1.0 - 2.0 * q) * f_curr[nb2][opp])
                                             .max(0.0)
                                     } else {
@@ -676,7 +746,7 @@ impl CpuSolver {
                     }
                 }
 
-                // 2. Boundary cells: prescribed Velocity Inlet (soft startup ramp) or Pressure Outlet
+                // 2. Boundary cells: prescribed Velocity Inlet (soft startup ramp) or Characteristic Non-Reflecting Outlet
                 if ct == CELL_INLET {
                     let vp_raw = grid.prescribed_vel[idx];
                     let vp = [
@@ -723,7 +793,10 @@ impl CpuSolver {
                 }
 
                 if ct == CELL_OUTLET {
+                    let p_target = grid.outlet_gauge_pa[idx];
+                    let rho_target = (1.0 + p_target / p_scale.max(1e-6)).clamp(0.88, 1.12);
                     let mut u_nb = [0.0f32; 3];
+                    let mut nb_found = None;
                     for k in 1..7 {
                         let nx_i = ix as i32 + CX[k];
                         let ny_i = iy as i32 + CY[k];
@@ -746,19 +819,49 @@ impl CpuSolver {
                                     (old_vel[nb][1] * inv_vs).clamp(-0.18, 0.18),
                                     (old_vel[nb][2] * inv_vs).clamp(-0.18, 0.18),
                                 ];
+                                nb_found = Some(nb);
                                 break;
                             }
                         }
                     }
-                    for k in 0..Q {
-                        f_out[k] = feq(k, 1.0, u_nb);
+                    let u_out_lb = if sc.non_reflecting_outlet {
+                        // Characteristic Convective Outflow (CBC): smooths acoustic waves exiting domain
+                        let prev = [
+                            (old_vel[idx][0] * inv_vs).clamp(-0.18, 0.18),
+                            (old_vel[idx][1] * inv_vs).clamp(-0.18, 0.18),
+                            (old_vel[idx][2] * inv_vs).clamp(-0.18, 0.18),
+                        ];
+                        [
+                            0.35 * prev[0] + 0.65 * u_nb[0],
+                            0.35 * prev[1] + 0.65 * u_nb[1],
+                            0.35 * prev[2] + 0.65 * u_nb[2],
+                        ]
+                    } else {
+                        u_nb
+                    };
+                    if sc.non_reflecting_outlet {
+                        if let Some(nb) = nb_found {
+                            let rho_nb = f_curr[nb].iter().sum::<f32>().clamp(0.85, 1.15);
+                            for k in 0..Q {
+                                let f_neq_nb = f_curr[nb][k] - feq(k, rho_nb, u_nb);
+                                f_out[k] = (feq(k, rho_target, u_out_lb) + 0.45 * f_neq_nb).max(0.0);
+                            }
+                        } else {
+                            for k in 0..Q {
+                                f_out[k] = feq(k, rho_target, u_out_lb);
+                            }
+                        }
+                    } else {
+                        for k in 0..Q {
+                            f_out[k] = feq(k, rho_target, u_out_lb);
+                        }
                     }
                     *v_out = [
-                        u_nb[0] * sc.vel_scale,
-                        u_nb[1] * sc.vel_scale,
-                        u_nb[2] * sc.vel_scale,
+                        u_out_lb[0] * sc.vel_scale,
+                        u_out_lb[1] * sc.vel_scale,
+                        u_out_lb[2] * sc.vel_scale,
                     ];
-                    *p_out = 0.0;
+                    *p_out = p_target;
                     *nut_out = 0.0;
                     return (0.0, 0.0, f_aero);
                 }
@@ -782,7 +885,7 @@ impl CpuSolver {
                 let mut fy = 0.0f32;
                 let mut fz = 0.0f32;
 
-                // Rotating Axial Fan / Impeller Actuator Disk (Quadratic P-Q curve + helical swirl)
+                // Rotating Axial Fan / Impeller Actuator Disk (Multi-point datasheet P-Q LUT + helical swirl)
                 if ct == CELL_FAN_DISK {
                     let ax = grid.prescribed_vel[idx];
                     let [a_max, u_max] = grid.fan_pq[idx];
@@ -794,7 +897,7 @@ impl CpuSolver {
                     ];
                     let u_ax = u_pre[0] * ax[0] + u_pre[1] * ax[1] + u_pre[2] * ax[2];
                     let ratio = u_ax / u_max.max(0.1);
-                    let pq_factor = (1.0 - ratio * ratio.abs()).clamp(-0.5, 1.0);
+                    let pq_factor = eval_fan_lut_factor(ratio, grid.fan_pq_lut[idx]);
                     let a_ax = a_max * pq_factor;
 
                     let u_tx = u_pre[0] - ax[0] * u_ax;
@@ -911,11 +1014,14 @@ impl CpuSolver {
                 let mut uy = (my + 0.5 * fy) * inv_rho;
                 let mut uz = (mz + 0.5 * fz) * inv_rho;
 
+                // Anisotropic Darcy + Forchheimer quadratic porous resistance
                 if ct == CELL_POROUS {
-                    let damp = 1.0 / (1.0 + 0.5 * grid.porous_loss[idx] * sc.dx);
-                    ux *= damp;
-                    uy *= damp;
-                    uz *= damp;
+                    let k_lin = grid.porous_loss[idx];
+                    let c2 = grid.porous_c2[idx];
+                    let spd_phys = (ux * ux + uy * uy + uz * uz).sqrt() * sc.vel_scale;
+                    ux /= 1.0 + 0.5 * (k_lin + 0.5 * c2[0] * spd_phys) * sc.dx;
+                    uy /= 1.0 + 0.5 * (k_lin + 0.5 * c2[1] * spd_phys) * sc.dx;
+                    uz /= 1.0 + 0.5 * (k_lin + 0.5 * c2[2] * spd_phys) * sc.dx;
                 }
 
                 let u_mag2 = ux * ux + uy * uy + uz * uz;
@@ -971,37 +1077,56 @@ impl CpuSolver {
                     if spd_phys > 1e-4 {
                         let y_wall = (grid.solid_sdf_dx[idx].clamp(0.10, 1.0) * sc.dx).max(1e-6);
                         let tau_w_rho = werner_wengle_tau_over_rho(spd_phys, y_wall, sc.nu_phys);
-                        let nu_wall_phys = (tau_w_rho * y_wall / spd_phys - sc.nu_phys).max(0.0);
-                        let nu_wall_lb = (nu_wall_phys / nu_scale).clamp(0.0, 0.18);
-                        tau_eff = tau_eff.max(sc.tau0 + 3.0 * nu_wall_lb);
+                        let y_plus = y_wall * tau_w_rho.max(0.0).sqrt() / sc.nu_phys.max(1e-12);
+                        if y_plus > 35.0 {
+                            let blend = ((y_plus - 35.0) / 55.0).clamp(0.0, 1.0);
+                            let nu_wall_phys =
+                                blend * (tau_w_rho * y_wall / spd_phys - sc.nu_phys).max(0.0);
+                            let nu_wall_lb = (nu_wall_phys / nu_scale).clamp(0.0, 0.18);
+                            tau_eff = tau_eff.max(sc.tau0 + 3.0 * nu_wall_lb);
+                        }
                     }
                 }
                 let nu_t_lb = ((tau_eff - sc.tau0) / 3.0).max(0.0);
                 *nut_out = nu_t_lb * nu_scale;
 
-                // 6. Regularized Hermite projection + Guo exact forcing collision
+                // 6. 3rd-Order Recursive-Regularized Hermite projection (RR-LBM, Malaspinas 2015) + Guo forcing
                 let omega = 1.0 / tau_eff;
                 let one_minus_omega = 1.0 - omega;
                 let force_pref = 1.0 - 0.5 * omega;
 
+                // 3rd-order Hermite coefficients: equilibrium cubic Mach correction + recursive non-equilibrium
+                let a_xxy = rho * ux * ux * uy + one_minus_omega * (2.0 * ux * p_xy + uy * p_xx);
+                let a_xxz = rho * ux * ux * uz + one_minus_omega * (2.0 * ux * p_xz + uz * p_xx);
+                let a_yyx = rho * uy * uy * ux + one_minus_omega * (2.0 * uy * p_xy + ux * p_yy);
+                let a_yyz = rho * uy * uy * uz + one_minus_omega * (2.0 * uy * p_yz + uz * p_yy);
+                let a_zzx = rho * uz * uz * ux + one_minus_omega * (2.0 * uz * p_xz + ux * p_zz);
+                let a_zzy = rho * uz * uz * uy + one_minus_omega * (2.0 * uz * p_yz + uy * p_zz);
+
                 for k in 0..Q {
                     let (cx, cy, cz) = (CX[k] as f32, CY[k] as f32, CZ[k] as f32);
+                    let wk = WEIGHTS[k];
                     let h_xx = cx * cx - (1.0 / 3.0);
                     let h_yy = cy * cy - (1.0 / 3.0);
                     let h_zz = cz * cz - (1.0 / 3.0);
                     let f_reg1 = 4.5
-                        * WEIGHTS[k]
+                        * wk
                         * (h_xx * p_xx
                             + h_yy * p_yy
                             + h_zz * p_zz
                             + 2.0 * (cx * cy * p_xy + cx * cz * p_xz + cy * cz * p_yz));
+                    let f_reg3 = 13.5
+                        * wk
+                        * (h_xx * (cy * a_xxy + cz * a_xxz)
+                            + h_yy * (cx * a_yyx + cz * a_yyz)
+                            + h_zz * (cx * a_zzx + cy * a_zzy));
 
                     let cu = cx * ux + cy * uy + cz * uz;
                     let cf = cx * fx + cy * fy + cz * fz;
                     let c_minus_u_f = (cx - ux) * fx + (cy - uy) * fy + (cz - uz) * fz;
-                    let s_guo = force_pref * WEIGHTS[k] * (3.0 * c_minus_u_f + 9.0 * cu * cf);
+                    let s_guo = force_pref * wk * (3.0 * c_minus_u_f + 9.0 * cu * cf);
 
-                    f_out[k] = feq(k, rho, u) + one_minus_omega * f_reg1 + s_guo;
+                    f_out[k] = feq(k, rho, u) + one_minus_omega * f_reg1 + f_reg3 + s_guo;
                 }
 
                 let vx_p = ux * sc.vel_scale;
@@ -1461,12 +1586,48 @@ fn compute_wale_nut_lb(
     (CW2 * sd2.powf(1.5) / denom).clamp(0.0, 0.25)
 }
 
+/// Convective film heat transfer coefficient `h` [W/(m²·K)] between a solid surface and adjacent fluid cell.
+/// Blends exact local turbulent/molecular half-cell Fourier conduction (`2 * k_eff / dx`) with an empirical
+/// Nusselt correlation for air and liquid coolants so both coarse and fine meshes yield accurate `R_th [°C/W]`.
+#[inline]
+pub fn solid_fluid_h_conv(
+    u_speed: f32,
+    nut_nb: f32,
+    k_fluid: f32,
+    rho_phys: f32,
+    cp_fluid: f32,
+    dx: f32,
+) -> f32 {
+    let k_eff_f = k_fluid + rho_phys * cp_fluid * nut_nb.max(0.0) / 0.85;
+    let h_fourier = 2.0 * k_eff_f / dx.max(1e-6);
+    let spd = u_speed.max(0.0);
+    let h_corr = if rho_phys > 100.0 {
+        180.0 + 950.0 * spd.powf(0.8)
+    } else {
+        5.8 + 14.5 * spd.powf(0.8)
+    };
+    h_corr.max(h_fourier)
+}
+
 /// Conservative 3D upwind advection + turbulent thermal diffusion (`Pr = 0.71`, `Pr_t = 0.85`)
-/// coupled with heated interior solid parts (`heat_source_temp_c`) and ambient inlets (`ambient_temp_c`).
+/// coupled with 3D Conjugate Heat Transfer (`THERMAL_MODE_CHT_SOLID` solid conduction + `Watts` heat generation)
+/// and isothermal parts/boundaries (`THERMAL_MODE_FIXED_T`, ambient inlets).
 pub fn step_temperature_field(
     grid: &VoxelGrid,
     scaling: &LatticeScaling,
     fields: &mut MacroFields,
+    substeps: usize,
+) {
+    step_temperature_field_with_prev(grid, scaling, fields, None, substeps);
+}
+
+/// Internal CHT + Fluid thermal stepper with optional persistent `temp_prev` buffer enabling
+/// Heavy-Ball second-order momentum acceleration (`O(1/sqrt(λ))` convergence) inside high-`k` metal solids.
+pub fn step_temperature_field_with_prev(
+    grid: &VoxelGrid,
+    scaling: &LatticeScaling,
+    fields: &mut MacroFields,
+    temp_prev_opt: Option<&mut Vec<f32>>,
     substeps: usize,
 ) {
     let [nx, ny, nz] = grid.dims;
@@ -1479,19 +1640,34 @@ pub fn step_temperature_field(
     if fields.temperature_c.len() != total {
         fields.temperature_c = vec![t_amb; total];
     }
-    let t_lo = t_amb.min(t_src) - 5.0;
-    let t_hi = t_amb.max(t_src) + 5.0;
+    let t_lo = (t_amb.min(t_src) - 40.0).max(-100.0);
+    let t_hi = t_amb.max(t_src + 15.0).max(380.0);
 
     let slice = nx * ny;
     let dx = scaling.dx.max(1e-6);
+    let area = dx * dx;
+    let vol = area * dx;
+    let rho_cp = (scaling.rho_phys * scaling.cp_fluid).max(1.0);
     let steps = substeps.max(1);
     let dt_sub = scaling.dt / (steps as f32);
     let dt_over_dx = dt_sub / dx;
-    let dt_over_dx2 = dt_sub / (dx * dx);
+    let dt_over_dx2 = dt_sub / area;
     // Physical molecular diffusivity + mesh-scaled subgrid thermal boundary-layer conduction (vanishes as dx -> 0)
-    let alpha_lam = scaling.nu_phys / 0.71 + 0.008 * dx * (scaling.vel_scale * 0.065);
+    let alpha_lam = (scaling.k_fluid / rho_cp) + 0.008 * dx * (scaling.vel_scale * 0.065);
 
-    let mut next = vec![t_amb; total];
+    let mut local_scratch;
+    let next: &mut Vec<f32> = match temp_prev_opt {
+        Some(prev) => {
+            if prev.len() != total {
+                *prev = fields.temperature_c.clone();
+            }
+            prev
+        }
+        None => {
+            local_scratch = fields.temperature_c.clone();
+            &mut local_scratch
+        }
+    };
 
     for _ in 0..steps {
         let vel = &fields.velocity;
@@ -1500,12 +1676,10 @@ pub fn step_temperature_field(
 
         next.par_iter_mut().enumerate().for_each(|(idx, t_out)| {
             let ct = grid.cell_type[idx];
-            if ct == CELL_SOLID {
-                *t_out = if grid.part_index[idx] != u16::MAX {
-                    t_src
-                } else {
-                    t_amb
-                };
+            let tm = grid.thermal_mode[idx];
+
+            if tm == THERMAL_MODE_FIXED_T {
+                *t_out = grid.thermal_power_or_temp[idx];
                 return;
             }
             if ct == CELL_INLET {
@@ -1518,8 +1692,6 @@ pub fn step_temperature_field(
             let iy = rem / nx;
             let ix = rem - iy * nx;
 
-            let tc = t_curr[idx];
-            let alpha_p = alpha_lam + nut[idx].max(0.0) / 0.85;
             let neighbors: [(i32, i32, i32, usize, f32); 6] = [
                 (-1, 0, 0, 0, -1.0),
                 (1, 0, 0, 0, 1.0),
@@ -1529,8 +1701,78 @@ pub fn step_temperature_field(
                 (0, 0, 1, 2, 1.0),
             ];
 
+            let tc = t_curr[idx];
+
+            // Conjugate Heat Transfer (CHT) solid cell: Fourier conduction + volumetric Watts + Robin convection
+            if tm == THERMAL_MODE_CHT_SOLID {
+                let t_prev_i = *t_out; // holds T^{n-1}_i from ping-pong buffer!
+                let k_i = grid.thermal_k_w_mk[idx].max(0.02);
+                let g_cond_i = 2.0 * k_i * dx; // [W/K] half-cell conductance
+                let p_voxel_w = grid.thermal_power_or_temp[idx]; // [W]
+
+                let mut g_sum = 0.0f32;
+                let mut q_net = p_voxel_w;
+
+                for (ox, oy, oz, _, _) in neighbors {
+                    let (nxi, nyi, nzi) = (ix as i32 + ox, iy as i32 + oy, iz as i32 + oz);
+                    if nxi < 0
+                        || nxi >= nx as i32
+                        || nyi < 0
+                        || nyi >= ny as i32
+                        || nzi < 0
+                        || nzi >= nz as i32
+                    {
+                        continue;
+                    }
+                    let nb = (nzi as usize * ny + nyi as usize) * nx + nxi as usize;
+                    let tm_nb = grid.thermal_mode[nb];
+                    let t_nb = if tm_nb == THERMAL_MODE_FIXED_T {
+                        grid.thermal_power_or_temp[nb]
+                    } else {
+                        t_curr[nb]
+                    };
+
+                    let g_face = if tm_nb == THERMAL_MODE_CHT_SOLID || tm_nb == THERMAL_MODE_FIXED_T
+                    {
+                        let k_nb = grid.thermal_k_w_mk[nb].max(0.02);
+                        let g_cond_nb = 2.0 * k_nb * dx;
+                        (g_cond_i * g_cond_nb) / (g_cond_i + g_cond_nb).max(1e-12)
+                    } else {
+                        let v_nb = vel[nb];
+                        let spd = (v_nb[0] * v_nb[0] + v_nb[1] * v_nb[1] + v_nb[2] * v_nb[2]).sqrt();
+                        let h_conv = solid_fluid_h_conv(
+                            spd,
+                            nut[nb],
+                            scaling.k_fluid,
+                            scaling.rho_phys,
+                            scaling.cp_fluid,
+                            dx,
+                        );
+                        let g_conv = h_conv * area;
+                        (g_cond_i * g_conv) / (g_cond_i + g_conv).max(1e-12)
+                    };
+
+                    g_sum += g_face;
+                    q_net += g_face * (t_nb - tc);
+                }
+
+                if g_sum > 1e-12 {
+                    // Jury-stable Heavy-Ball 2nd-order accelerated relaxation (alpha < 1 + mu, 0 <= mu < 1)
+                    const MU_HB: f32 = 0.90;
+                    const ALPHA_HB: f32 = 0.92;
+                    let t_next = tc + MU_HB * (tc - t_prev_i) + ALPHA_HB * (q_net / g_sum);
+                    *t_out = t_next.clamp(t_lo, t_hi);
+                } else {
+                    *t_out = tc.clamp(t_lo, t_hi);
+                }
+                return;
+            }
+
+            // Fluid cell: upwind advection + turbulent thermal diffusion + solid-fluid convective flux
+            let alpha_p = alpha_lam + nut[idx].max(0.0) / 0.85;
+            let v_p = vel[idx];
+            let spd_p = (v_p[0] * v_p[0] + v_p[1] * v_p[1] + v_p[2] * v_p[2]).sqrt();
             let mut delta_t = 0.0f32;
-            let mut touched_heat_source = 0u32;
 
             for (ox, oy, oz, axis, sign) in neighbors {
                 let (nxi, nyi, nzi) = (ix as i32 + ox, iy as i32 + oy, iz as i32 + oz);
@@ -1544,18 +1786,39 @@ pub fn step_temperature_field(
                     continue;
                 }
                 let nb = (nzi as usize * ny + nyi as usize) * nx + nxi as usize;
-                if grid.cell_type[nb] == CELL_SOLID {
+                let tm_nb = grid.thermal_mode[nb];
+                if tm_nb == THERMAL_MODE_FIXED_T {
                     if grid.part_index[nb] != u16::MAX {
-                        touched_heat_source += 1;
+                        let t_s = grid.thermal_power_or_temp[nb];
+                        delta_t += 0.055 * (t_s - tc);
                     }
                     continue;
                 }
+                if tm_nb == THERMAL_MODE_CHT_SOLID {
+                    let t_s = t_curr[nb];
+                    let k_s = grid.thermal_k_w_mk[nb].max(0.02);
+                    let g_cond_s = 2.0 * k_s * dx;
+                    let h_conv = solid_fluid_h_conv(
+                        spd_p,
+                        nut[idx],
+                        scaling.k_fluid,
+                        scaling.rho_phys,
+                        scaling.cp_fluid,
+                        dx,
+                    );
+                    let g_conv = (h_conv * area).max(1e-12);
+                    let g_sf = (g_cond_s * g_conv) / (g_cond_s + g_conv);
+                    let fo_phys = (g_sf * dt_sub) / (rho_cp * vol);
+                    let fo_film = fo_phys.max(0.024 * (g_sf / g_conv)).min(0.11);
+                    delta_t += fo_film * (t_s - tc);
+                    continue;
+                }
+
                 let t_nb = t_curr[nb];
                 // Upwind advection flux
                 let u_f = 0.5 * (vel[idx][axis] + vel[nb][axis]) * sign;
                 let co = (u_f * dt_over_dx).clamp(-0.42, 0.42);
                 if co < 0.0 {
-                    // Inflow from neighbor into cell
                     delta_t += (-co) * (t_nb - tc);
                 }
                 // Effective thermal diffusion (stability-clamped Fourier number)
@@ -1564,16 +1827,11 @@ pub fn step_temperature_field(
                 delta_t += fo * (t_nb - tc);
             }
 
-            // Convective film heat transfer from adjacent heated solid part surface
-            if touched_heat_source > 0 {
-                let h_film = (0.14 * (touched_heat_source as f32)).min(0.45);
-                delta_t += h_film * (t_src - tc);
-            }
-
             *t_out = (tc + delta_t).clamp(t_lo, t_hi);
         });
 
-        std::mem::swap(&mut fields.temperature_c, &mut next);
+        std::mem::swap(&mut fields.temperature_c, next);
     }
 }
+
 
