@@ -272,7 +272,7 @@ fn test_grid_independence_study_gci() {
 #[test]
 fn test_vv_benchmark_suite_passes() {
     let results = kflow_solver::run_vv_benchmark_suite();
-    assert_eq!(results.len(), 4);
+    assert_eq!(results.len(), 8);
     for b in &results {
         assert!(
             b.passed,
@@ -759,5 +759,435 @@ fn test_bottlenecks_auto_optimizer_and_client_html_report() {
     assert!(html.contains(&sum.sign_off.grade));
 }
 
+#[test]
+fn test_d3q27_cumulant_fp32_ultra_high_re_and_gpu_cpu_parity() {
+    let mut proj = preset_by_id("wind_tunnel");
+    proj.domain.grid_preset = GridPreset::Custom;
+    proj.domain.custom_cells = [28, 16, 14];
+    proj.domain.precision_mode = kflow_model::SolverPrecisionMode::HighPrecisionFp32;
+    proj.domain.outlet_sponge_cells = 4;
+    proj.domain.inlet_turbulence_pct = 4.0;
+    proj.domain.boundaries.min_x = kflow_model::FaceBoundary::VelocityInlet {
+        velocity: [55.0, 0.0, 0.0],
+    };
 
+    let grid = VoxelGrid::build(&proj);
+    let mut cpu = CpuSolver::new(&proj, grid.clone());
+    assert!(
+        cpu.scaling.tau0 < 0.5005,
+        "Ultra-high Re should operate near tau -> 0.5000 without artificial clamping, got {}",
+        cpu.scaling.tau0
+    );
+    let res_cpu = cpu.step_n(40);
+    let max_u_cpu = cpu
+        .fields
+        .velocity
+        .iter()
+        .map(|v| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_u_cpu.is_finite() && res_cpu.is_finite() && max_u_cpu > 35.0,
+        "D3Q27 Parametrized Cumulant FP32 must stay stable at ultra-high Re: |u|_max={max_u_cpu}, res={res_cpu}"
+    );
 
+    if let Ok(mut gpu) = GpuSolver::try_new_headless(&proj, grid) {
+        let res_gpu = gpu.step_n(40);
+        let max_u_gpu = gpu
+            .fields
+            .velocity
+            .iter()
+            .map(|v| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_u_gpu.is_finite() && res_gpu.is_finite(),
+            "GPU D3Q27 Cumulant FP32 shader must produce finite fields"
+        );
+        let rel_speed_diff = (max_u_gpu - max_u_cpu).abs() / max_u_cpu.max(1.0);
+        assert!(
+            rel_speed_diff < 0.25,
+            "GPU and CPU D3Q27 Cumulant FP32 solvers should agree closely: gpu={max_u_gpu:.2} vs cpu={max_u_cpu:.2} m/s"
+        );
+    }
+
+    let mut engine = SimulationEngine::new_cpu(&proj);
+    engine.step_n(12);
+    let sum = engine.summary(&proj);
+    assert!(
+        sum.precision_tier_label.contains("D3Q27"),
+        "Summary must report D3Q27 Cumulant precision tier, got `{}`",
+        sum.precision_tier_label
+    );
+}
+
+#[test]
+fn test_flat_bvh_trimesh_link_q_and_zero_bloat_thin_baffle() {
+    // 1. Procedural UV-sphere TriMesh (32 x 16 x 2 = 1024 triangles) validating FlatBvh + directional link_q
+    let n_lon = 32usize;
+    let n_lat = 16usize;
+    let center = [0.16f32, 0.0, 0.0];
+    let rad = 0.045f32;
+    let mut verts: Vec<[f32; 3]> = Vec::new();
+    let mut tris: Vec<[u32; 3]> = Vec::new();
+    for ilat in 0..=n_lat {
+        let theta = std::f32::consts::PI * (ilat as f32 / n_lat as f32);
+        let (st, ct) = theta.sin_cos();
+        for ilon in 0..n_lon {
+            let phi = std::f32::consts::TAU * (ilon as f32 / n_lon as f32);
+            let (sp, cp) = phi.sin_cos();
+            verts.push([
+                center[0] + rad * st * cp,
+                center[1] + rad * st * sp,
+                center[2] + rad * ct,
+            ]);
+        }
+    }
+    for ilat in 0..n_lat {
+        for ilon in 0..n_lon {
+            let next_lon = (ilon + 1) % n_lon;
+            let a = (ilat * n_lon + ilon) as u32;
+            let b = ((ilat + 1) * n_lon + ilon) as u32;
+            let c = ((ilat + 1) * n_lon + next_lon) as u32;
+            let d = (ilat * n_lon + next_lon) as u32;
+            tris.push([a, b, c]);
+            tris.push([a, c, d]);
+        }
+    }
+
+    let mut mesh_proj = kflow_model::Project::default();
+    mesh_proj.domain.min = [0.0, -0.14, -0.14];
+    mesh_proj.domain.max = [0.42, 0.14, 0.14];
+    mesh_proj.domain.grid_preset = GridPreset::Custom;
+    mesh_proj.domain.custom_cells = [30, 20, 20];
+    mesh_proj.domain.precision_mode = kflow_model::SolverPrecisionMode::HighPrecisionFp32;
+    mesh_proj.domain.boundaries.min_x = kflow_model::FaceBoundary::VelocityInlet {
+        velocity: [4.0, 0.0, 0.0],
+    };
+    mesh_proj.domain.boundaries.max_x = kflow_model::FaceBoundary::PressureOutlet { gauge_pa: 0.0 };
+    mesh_proj.parts.clear();
+    mesh_proj.add_part(
+        "High-Poly TriMesh Sphere",
+        kflow_model::PartShape::TriMesh {
+            vertices: verts,
+            indices: tris,
+            source_label: String::new(),
+        },
+        PartRole::SolidObstacle {
+            color_rgb: [0.65, 0.72, 0.80],
+        },
+    );
+
+    let mesh_grid = VoxelGrid::build(&mesh_proj);
+    let curved_rays = mesh_grid
+        .link_q
+        .iter()
+        .flat_map(|q| q.iter())
+        .filter(|&&b| b > 8 && b < 248 && (b as i32 - 128).abs() > 8)
+        .count();
+    assert!(
+        curved_rays > 80 && mesh_grid.aero_patches.len() > 200,
+        "FlatBvh TriMesh must populate exact directional link_q rays ({curved_rays}) and de-staircased patches ({})",
+        mesh_grid.aero_patches.len()
+    );
+    let mut mesh_sim = SimulationEngine::new_cpu(&mesh_proj);
+    mesh_sim.step_n(50);
+    assert!(
+        mesh_sim.fields().aero_force_n[0] > 1e-4,
+        "De-staircased surface quadrature on TriMesh sphere must yield positive drag Fx, got {}",
+        mesh_sim.fields().aero_force_n[0]
+    );
+
+    // 2. Zero-bloat thin_baffle = true (0.3 mm << dx sheet blocks flow via cut_links without adding solid voxels)
+    let mut empty_duct = kflow_model::Project::default();
+    empty_duct.domain.min = [0.0, 0.0, 0.0];
+    empty_duct.domain.max = [0.30, 0.12, 0.12];
+    empty_duct.domain.grid_preset = GridPreset::Custom;
+    empty_duct.domain.custom_cells = [30, 12, 12];
+    empty_duct.domain.boundaries = kflow_model::DomainBoundaries {
+        min_x: kflow_model::FaceBoundary::VelocityInlet {
+            velocity: [3.0, 0.0, 0.0],
+        },
+        max_x: kflow_model::FaceBoundary::PressureOutlet { gauge_pa: 0.0 },
+        min_y: kflow_model::FaceBoundary::NoSlipWall,
+        max_y: kflow_model::FaceBoundary::NoSlipWall,
+        min_z: kflow_model::FaceBoundary::NoSlipWall,
+        max_z: kflow_model::FaceBoundary::NoSlipWall,
+    };
+    empty_duct.parts.clear();
+
+    let mut baffle_duct = empty_duct.clone();
+    let bid = baffle_duct.add_part(
+        "0.3mm Sub-Voxel Thin Baffle",
+        kflow_model::PartShape::Box {
+            min: [0.1450, 0.01, 0.01],
+            max: [0.1453, 0.11, 0.085],
+        },
+        PartRole::SolidObstacle {
+            color_rgb: [0.5, 0.6, 0.7],
+        },
+    );
+    baffle_duct
+        .parts
+        .iter_mut()
+        .find(|p| p.id == bid)
+        .unwrap()
+        .thin_baffle = true;
+
+    let g_empty = VoxelGrid::build(&empty_duct);
+    let g_baffle = VoxelGrid::build(&baffle_duct);
+    let solid_empty = g_empty
+        .cell_type
+        .iter()
+        .filter(|&&c| c == kflow_solver::CELL_SOLID)
+        .count();
+    let solid_baffle = g_baffle
+        .cell_type
+        .iter()
+        .filter(|&&c| c == kflow_solver::CELL_SOLID)
+        .count();
+    let cut_cells = g_baffle.cut_links.iter().filter(|&&m| m != 0).count();
+    assert_eq!(
+        solid_baffle, solid_empty,
+        "Zero-bloat thin_baffle must add 0 bloated CELL_SOLID voxels"
+    );
+    assert!(
+        cut_cells > 30,
+        "Zero-bloat thin_baffle must sever fluid-to-fluid links across the sheet, got {cut_cells}"
+    );
+
+    let mut sim_empty = SimulationEngine::new_cpu(&empty_duct);
+    sim_empty.step_n(90);
+    let dp_empty = sim_empty.summary(&empty_duct).pressure_drop_pa;
+
+    let mut sim_baffle = SimulationEngine::new_cpu(&baffle_duct);
+    sim_baffle.step_n(90);
+    let dp_baffle = sim_baffle.summary(&baffle_duct).pressure_drop_pa;
+    assert!(
+        dp_baffle > dp_empty + 0.5,
+        "Leak-proof cut-link thin baffle must increase duct ΔP: empty={dp_empty:.2} Pa, baffle={dp_baffle:.2} Pa"
+    );
+}
+
+#[test]
+fn test_high_precision_cht_radiation_tim_and_temp_dependent_fluid() {
+    let mut base = kflow_model::Project::default();
+    base.domain.min = [0.0, -0.05, 0.0];
+    base.domain.max = [0.18, 0.05, 0.09];
+    base.domain.grid_preset = GridPreset::Custom;
+    base.domain.custom_cells = [18, 10, 9];
+    base.domain.thermal_enabled = true;
+    base.domain.ambient_temp_c = 22.0;
+    base.domain.thermal_radiation_enabled = false;
+    base.domain.temp_dependent_fluid = true;
+    base.domain.boundaries = kflow_model::DomainBoundaries {
+        min_x: kflow_model::FaceBoundary::VelocityInlet {
+            velocity: [0.6, 0.0, 0.0],
+        },
+        max_x: kflow_model::FaceBoundary::PressureOutlet { gauge_pa: 0.0 },
+        min_y: kflow_model::FaceBoundary::FreeSlipSymmetry,
+        max_y: kflow_model::FaceBoundary::FreeSlipSymmetry,
+        min_z: kflow_model::FaceBoundary::NoSlipWall,
+        max_z: kflow_model::FaceBoundary::FreeSlipSymmetry,
+    };
+    base.parts.clear();
+    let die_id = base.add_part(
+        "Power Die 25W",
+        kflow_model::PartShape::Box {
+            min: [0.06, -0.02, 0.01],
+            max: [0.10, 0.02, 0.02],
+        },
+        PartRole::SolidObstacle {
+            color_rgb: [0.9, 0.3, 0.2],
+        },
+    );
+    {
+        let die = base.parts.iter_mut().find(|p| p.id == die_id).unwrap();
+        die.thermal = kflow_model::PartThermal::PowerWatts {
+            watts: 25.0,
+            material_id: "silicon_die".into(),
+            max_safe_temp_c: 100.0,
+        };
+        die.emissivity = 0.92;
+        die.contact_resistance_cm2_kw = 0.0;
+    }
+    let sink_id = base.add_part(
+        "Al Heatsink",
+        kflow_model::PartShape::Box {
+            min: [0.06, -0.02, 0.02],
+            max: [0.10, 0.02, 0.06],
+        },
+        PartRole::SolidObstacle {
+            color_rgb: [0.7, 0.76, 0.82],
+        },
+    );
+    {
+        let sink = base.parts.iter_mut().find(|p| p.id == sink_id).unwrap();
+        sink.thermal = kflow_model::PartThermal::ConductingSolid {
+            material_id: "al_6061".into(),
+        };
+        sink.emissivity = 0.92;
+    }
+
+    let mut sim_base = SimulationEngine::new_cpu(&base);
+    sim_base.step_n(220);
+    let t_base = sim_base.summary(&base).max_temp_c;
+
+    let mut with_rad = base.clone();
+    with_rad.domain.thermal_radiation_enabled = true;
+    let mut sim_rad = SimulationEngine::new_cpu(&with_rad);
+    sim_rad.step_n(220);
+    let t_rad = sim_rad.summary(&with_rad).max_temp_c;
+
+    let mut with_tim = base.clone();
+    with_tim
+        .parts
+        .iter_mut()
+        .find(|p| p.id == die_id)
+        .unwrap()
+        .contact_resistance_cm2_kw = 12.0;
+    let mut sim_tim = SimulationEngine::new_cpu(&with_tim);
+    sim_tim.step_n(220);
+    let t_tim = sim_tim.summary(&with_tim).max_temp_c;
+
+    assert!(
+        t_rad < t_base - 0.10,
+        "Stefan-Boltzmann radiation (ε=0.92) should reduce peak CHT temperature: rad={t_rad:.2} °C vs no-rad={t_base:.2} °C"
+    );
+    assert!(
+        t_tim > t_base + 0.25,
+        "TIM contact resistance across Die-Heatsink interface must elevate junction T_max: tim={t_tim:.2} °C vs ideal={t_base:.2} °C"
+    );
+}
+
+#[test]
+fn test_rotating_zone_mrf_real_blades_4to1_amr_and_probe_fft() {
+    // 1. RotatingZoneMrf enclosing pitched 3D rotor blade paddles
+    let mut mrf_proj = kflow_model::Project::default();
+    mrf_proj.domain.min = [0.0, -0.10, -0.10];
+    mrf_proj.domain.max = [0.24, 0.10, 0.10];
+    mrf_proj.domain.grid_preset = GridPreset::Custom;
+    mrf_proj.domain.custom_cells = [24, 20, 20];
+    mrf_proj.domain.boundaries = kflow_model::DomainBoundaries {
+        min_x: kflow_model::FaceBoundary::PressureOutlet { gauge_pa: 0.0 },
+        max_x: kflow_model::FaceBoundary::PressureOutlet { gauge_pa: 0.0 },
+        min_y: kflow_model::FaceBoundary::NoSlipWall,
+        max_y: kflow_model::FaceBoundary::NoSlipWall,
+        min_z: kflow_model::FaceBoundary::NoSlipWall,
+        max_z: kflow_model::FaceBoundary::NoSlipWall,
+    };
+    mrf_proj.parts.clear();
+    // Pitched 3D impeller blade (TriMesh with 45-degree blade pitch) inside MRF cylinder
+    let blade_verts = vec![
+        [0.105, 0.012, -0.012],
+        [0.135, 0.012, 0.012],
+        [0.135, 0.072, 0.018],
+        [0.105, 0.072, -0.018],
+        [0.105, -0.012, 0.012],
+        [0.135, -0.012, -0.012],
+        [0.135, -0.072, -0.018],
+        [0.105, -0.072, 0.018],
+    ];
+    let blade_tris = vec![[0, 1, 2], [0, 2, 3], [4, 5, 6], [4, 6, 7]];
+    let bid = mrf_proj.add_part(
+        "Pitched 3D Impeller Blades",
+        kflow_model::PartShape::TriMesh {
+            vertices: blade_verts,
+            indices: blade_tris,
+            source_label: String::new(),
+        },
+        PartRole::SolidObstacle {
+            color_rgb: [0.75, 0.78, 0.84],
+        },
+    );
+    mrf_proj
+        .parts
+        .iter_mut()
+        .find(|p| p.id == bid)
+        .unwrap()
+        .thin_baffle = true;
+    mrf_proj.add_part(
+        "MRF Rotor Shroud (3600 RPM)",
+        kflow_model::PartShape::Cylinder {
+            center_a: [0.09, 0.0, 0.0],
+            center_b: [0.15, 0.0, 0.0],
+            radius: 0.082,
+        },
+        PartRole::RotatingZoneMrf {
+            axis: [1.0, 0.0, 0.0],
+            center: [0.12, 0.0, 0.0],
+            rpm: 3600.0,
+        },
+    );
+    // Solid hub inside MRF zone to verify CELL_MOVING_WALL upgrade
+    mrf_proj.add_part(
+        "Rotor Hub",
+        kflow_model::PartShape::Cylinder {
+            center_a: [0.10, 0.0, 0.0],
+            center_b: [0.14, 0.0, 0.0],
+            radius: 0.022,
+        },
+        PartRole::SolidObstacle {
+            color_rgb: [0.5, 0.55, 0.62],
+        },
+    );
+
+    let mut mrf_sim = SimulationEngine::new_cpu(&mrf_proj);
+    let moving_wall_cells = mrf_sim
+        .grid()
+        .cell_type
+        .iter()
+        .filter(|&&c| c == kflow_solver::CELL_MOVING_WALL)
+        .count();
+    assert!(
+        moving_wall_cells > 5,
+        "Solid rotor parts inside RotatingZoneMrf must be upgraded to CELL_MOVING_WALL, got {moving_wall_cells}"
+    );
+    mrf_sim.step_n(90);
+    let mrf_sum = mrf_sim.summary(&mrf_proj);
+    assert!(
+        mrf_sum.max_velocity_m_s > 0.4
+            && mrf_sum.mrf_torque_nm > 1e-6
+            && mrf_sum.mrf_shaft_power_w > 1e-4,
+        "Spinning 3D MRF blades must induce swirl/flow ({:.2} m/s) and positive shaft torque ({:.6} N*m / {:.4} W)",
+        mrf_sum.max_velocity_m_s,
+        mrf_sum.mrf_torque_nm,
+        mrf_sum.mrf_shaft_power_w
+    );
+
+    // 2. 2-Way 4:1 Multi-Level Lagrava AMR (amr_levels = 2)
+    let mut amr_proj = preset_by_id("wind_tunnel");
+    amr_proj.domain.grid_preset = GridPreset::Custom;
+    amr_proj.domain.custom_cells = [24, 14, 12];
+    amr_proj.domain.amr_levels = 2;
+    let mut amr_sim = SimulationEngine::new_cpu(&amr_proj);
+    amr_sim.step_n(30);
+    let coarse_dx = amr_sim.grid().dx * 1000.0;
+    let roi = amr_sim
+        .run_roi_focus_pass(&amr_proj, 36, None)
+        .expect("4:1 Multi-Level Lagrava AMR should succeed");
+    assert_eq!(roi.amr_levels_used, 2);
+    assert!(
+        roi.fine_dx_mm < coarse_dx * 0.30,
+        "Level-2 (4:1) AMR fine dx ({:.3} mm) must be ~0.25x coarse dx ({:.3} mm)",
+        roi.fine_dx_mm,
+        coarse_dx
+    );
+
+    // 3. Virtual Probe FFT Spectrum & Strouhal Accuracy
+    let f_target = 12.5f32;
+    let dt = 0.004f32;
+    let mut times = Vec::with_capacity(200);
+    let mut vals = Vec::with_capacity(200);
+    for k in 0..200 {
+        let t = k as f32 * dt;
+        times.push(t);
+        vals.push(3.0 + 0.45 * (std::f32::consts::TAU * f_target * t).sin());
+    }
+    let (freq, st, rms, ci95) = kflow_solver::analyze_probe_spectrum(&times, &vals, 0.05, 3.0);
+    assert!(
+        (freq - f_target).abs() < 0.25
+            && (st - (12.5 * 0.05 / 3.0)).abs() < 0.01
+            && rms > 0.25
+            && ci95 > 0.0,
+        "Probe FFT must recover f={f_target} Hz accurately: got f={freq:.3} Hz, St={st:.4}, rms={rms:.3}, ci95={ci95:.4}"
+    );
+}

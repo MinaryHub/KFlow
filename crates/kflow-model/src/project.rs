@@ -81,6 +81,33 @@ pub enum SolverBackendPref {
     Cpu,
 }
 
+/// Numerical discretization & floating-point precision tier for the 3D CFD solver.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum SolverPrecisionMode {
+    /// High-speed exploration & high-VRAM efficiency (`D3Q19 RR-LBM` + `FP16S` GPU).
+    #[default]
+    Balanced,
+    /// Research & final sign-off precision (`D3Q27 Parametrized Cumulant LBM` + `FP32`, unclamped Re > 10⁷).
+    HighPrecisionFp32,
+}
+
+impl SolverPrecisionMode {
+    pub const ALL: [Self; 2] = [Self::Balanced, Self::HighPrecisionFp32];
+
+    pub fn label(self, ko: bool) -> &'static str {
+        match (self, ko) {
+            (Self::Balanced, true) => "고속 균형 (D3Q19 RR-LBM · FP16S)",
+            (Self::Balanced, false) => "Balanced Fast (D3Q19 RR-LBM · FP16S)",
+            (Self::HighPrecisionFp32, true) => "초정밀 검증 (D3Q27 Cumulant · FP32)",
+            (Self::HighPrecisionFp32, false) => "High-Precision (D3Q27 Cumulant · FP32)",
+        }
+    }
+
+    pub fn is_d3q27_cumulant(self) -> bool {
+        matches!(self, Self::HighPrecisionFp32)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TurbulenceModel {
     /// Wall-Adapting Local Eddy-Viscosity LES (Nicoud & Ducros 1999) — natural O(y³) wall decay
@@ -383,6 +410,15 @@ fn default_thermal_beta() -> f32 {
 fn default_true() -> bool {
     true
 }
+fn default_sponge_cells() -> u8 {
+    4
+}
+fn default_inlet_turb_pct() -> f32 {
+    2.0
+}
+fn default_amr_levels() -> u8 {
+    1
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DomainConfig {
@@ -399,6 +435,24 @@ pub struct DomainConfig {
     pub turbulence: TurbulenceModel,
     /// Smagorinsky subgrid constant `C_s` (typical 0.12–0.17).
     pub smagorinsky_cs: f32,
+    /// Numerical discretization & precision tier (`Balanced` D3Q19-FP16S vs `HighPrecisionFp32` D3Q27-Cumulant).
+    #[serde(default)]
+    pub precision_mode: SolverPrecisionMode,
+    /// Absorbing outlet sponge/fringe thickness in cells (`0` = off, `4..=8` = smooth acoustic wave damping).
+    #[serde(default = "default_sponge_cells")]
+    pub outlet_sponge_cells: u8,
+    /// Inlet free-stream turbulence intensity `I` [%] (`0..25%`, active under LES turbulence models).
+    #[serde(default = "default_inlet_turb_pct")]
+    pub inlet_turbulence_pct: f32,
+    /// Enables Stefan-Boltzmann surface-to-ambient thermal radiation `q_rad = ε σ (T_s⁴ - T_amb⁴)` in gas CHT.
+    #[serde(default = "default_true")]
+    pub thermal_radiation_enabled: bool,
+    /// Enables temperature-dependent fluid viscosity `ν(T)` and thermal conductivity `k_f(T)` (Sutherland / Vogel).
+    #[serde(default = "default_true")]
+    pub temp_dependent_fluid: bool,
+    /// Multi-level 2-Way Lagrava AMR refinement depth (`1` = `2:1`, `2` = `4:1` nested surface-wake blocks).
+    #[serde(default = "default_amr_levels")]
+    pub amr_levels: u8,
     /// Enables 3D Volume-of-Fluid (VOF) two-phase free-surface liquid tracking (`α ∈ [0, 1]`).
     #[serde(default)]
     pub multiphase_vof: bool,
@@ -429,7 +483,7 @@ pub struct DomainConfig {
     /// Volumetric thermal expansion coefficient `β` [1/K] (air ≈ 0.0034 1/K).
     #[serde(default = "default_thermal_beta")]
     pub thermal_expansion_beta: f32,
-    /// Enables automatic 2:1 Local ROI Mesh Refinement around CAD bodies & wake (default ON).
+    /// Enables automatic 2:1 / 4:1 Local ROI Mesh Refinement around CAD bodies & wake (default ON).
     #[serde(default = "default_true")]
     pub auto_focus_mesh: bool,
     /// Enables characteristic non-reflecting CBC + acoustic sponge damping at pressure outlets (default ON).
@@ -462,6 +516,12 @@ impl Default for DomainConfig {
             gravity: [0.0, 0.0, -9.81],
             turbulence: TurbulenceModel::WaleLes,
             smagorinsky_cs: 0.14,
+            precision_mode: SolverPrecisionMode::Balanced,
+            outlet_sponge_cells: 4,
+            inlet_turbulence_pct: 2.0,
+            thermal_radiation_enabled: true,
+            temp_dependent_fluid: true,
+            amr_levels: 1,
             multiphase_vof: false,
             vof_liquid_density: 997.0,
             vof_surface_tension: 0.0728,
@@ -505,10 +565,10 @@ impl DomainConfig {
     pub fn resolved_grid(&self) -> ([usize; 3], f32) {
         let size = self.size();
         if self.grid_preset == GridPreset::Custom {
-            let nx = self.custom_cells[0].clamp(12, 360);
+            let nx = self.custom_cells[0].clamp(6, 360);
             let dx = size[0] / nx as f32;
-            let ny = ((size[1] / dx).round() as usize).clamp(12, 360);
-            let nz = ((size[2] / dx).round() as usize).clamp(12, 360);
+            let ny = ((size[1] / dx).round() as usize).clamp(6, 360);
+            let nz = ((size[2] / dx).round() as usize).clamp(6, 360);
             return ([nx, ny, nz], dx);
         }
         let max_len = size[0].max(size[1]).max(size[2]);
@@ -560,6 +620,12 @@ pub enum PartRole {
         /// Impeller rotational speed [RPM] generating helical downstream swirl
         rpm: f32,
     },
+    /// Multiple Reference Frame (`MRF`) 3D rotating zone: spins enclosed real 3D CAD rotor/impeller blades at `rpm` around `center` + `axis`.
+    RotatingZoneMrf {
+        axis: [f32; 3],
+        center: [f32; 3],
+        rpm: f32,
+    },
     /// Internal pressure sink / return exhaust grille.
     ExhaustVent { gauge_pa: f32 },
     /// Porous medium (filter, perforated grill) with Darcy-Forchheimer loss coefficient `loss_coeff` [1/m].
@@ -598,6 +664,13 @@ impl PartRole {
                     format!("회전 축류팬 ({rpm:.0} RPM · ΔPmax {max_pressure_pa:.0} Pa)")
                 } else {
                     format!("Axial Fan ({rpm:.0} RPM · {max_pressure_pa:.0} Pa)")
+                }
+            }
+            Self::RotatingZoneMrf { rpm, .. } => {
+                if ko {
+                    format!("실제 블레이드 MRF 회전영역 ({rpm:.0} RPM)")
+                } else {
+                    format!("3D Rotor MRF Zone ({rpm:.0} RPM)")
                 }
             }
             Self::ExhaustVent { .. } => {
@@ -948,6 +1021,10 @@ pub struct DetectedCadPort {
     pub area_m2: f32,
 }
 
+fn default_part_emissivity() -> f32 {
+    0.85
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ScenePart {
     pub id: u64,
@@ -964,6 +1041,15 @@ pub struct ScenePart {
     /// Optional anisotropic Forchheimer quadratic inertial resistance `[C2_x, C2_y, C2_z]` `[1/m]` for `PorousFilter`.
     #[serde(default)]
     pub porous_inertial_c2: [f32; 3],
+    /// Surface infrared emissivity `ε ∈ [0, 1]` for Stefan-Boltzmann thermal radiation (`q_rad = ε σ (T_s⁴ - T_amb⁴)`).
+    #[serde(default = "default_part_emissivity")]
+    pub emissivity: f32,
+    /// Thermal Interface Material (TIM) contact resistance `[°C·cm²/W]` across dissimilar solid-to-solid interfaces (`0` = ideal bonded).
+    #[serde(default)]
+    pub contact_resistance_cm2_kw: f32,
+    /// Zero-bloat thin-plate baffle / fin sheet mode (`true` = blocks intersecting lattice links directly without inflating voxel volume).
+    #[serde(default)]
+    pub thin_baffle: bool,
 }
 
 impl ScenePart {
@@ -980,6 +1066,7 @@ impl ScenePart {
             (PartRole::SolidObstacle { color_rgb }, _) => *color_rgb,
             (PartRole::SupplyFan { .. }, _) => [0.18, 0.72, 0.82],
             (PartRole::AxialFan { .. }, _) => [0.16, 0.62, 0.90],
+            (PartRole::RotatingZoneMrf { .. }, _) => [0.58, 0.38, 0.92],
             (PartRole::ExhaustVent { .. }, _) => [0.46, 0.76, 0.44],
             (PartRole::PorousFilter { .. }, _) => [0.68, 0.64, 0.46],
             (PartRole::LiquidRegion, _) => [0.14, 0.56, 0.92],
@@ -1157,6 +1244,9 @@ impl Project {
             thermal: PartThermal::DefaultRole,
             fan_curve_pts: Vec::new(),
             porous_inertial_c2: [0.0; 3],
+            emissivity: 0.85,
+            contact_resistance_cm2_kw: 0.0,
+            thin_baffle: false,
         });
         id
     }
@@ -1548,7 +1638,7 @@ impl Project {
         for p in self.parts.iter().filter(|p| p.visible) {
             let (lo, hi) = p.shape.bounds();
             let min_t = (hi[0] - lo[0]).min(hi[1] - lo[1]).min(hi[2] - lo[2]);
-            if min_t > 1e-6 && min_t < dx * 0.65 {
+            if !p.thin_baffle && min_t > 1e-6 && min_t < dx * 0.65 {
                 thin_names.push(p.name.clone());
             }
             if matches!(p.role, PartRole::SolidObstacle { .. }) {

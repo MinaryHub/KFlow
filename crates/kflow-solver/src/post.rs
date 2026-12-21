@@ -10,7 +10,10 @@ use kflow_model::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::lbm_cpu::{werner_wengle_tau_over_rho, MacroFields};
+use crate::checkpoint::ProbeHistoryPoint;
+use crate::lbm_cpu::{
+    integrate_part_aero_6dof, werner_wengle_tau_over_rho, LatticeScaling, MacroFields,
+};
 use crate::voxel::{
     VoxelGrid, CELL_FAN_DISK, CELL_INLET, CELL_MOVING_WALL, CELL_OUTLET, CELL_SOLID,
 };
@@ -1393,6 +1396,18 @@ pub struct ProbeReading {
     pub name: String,
     pub position: [f32; 3],
     pub probe: PointProbe,
+    /// Dominant vortex-shedding / pulsation frequency `[Hz]` from Hann-windowed DFT (`0.0` if steady / `< 8` samples).
+    #[serde(default)]
+    pub dominant_freq_hz: f32,
+    /// Dimensionless Strouhal number `St = f · L_char / U_ref`.
+    #[serde(default)]
+    pub strouhal_number: f32,
+    /// RMS velocity fluctuation amplitude `[m/s]` over the stationary analysis window.
+    #[serde(default)]
+    pub amplitude_rms: f32,
+    /// 95% statistical confidence interval half-width `±1.96 σ / √N` `[m/s]`.
+    #[serde(default)]
+    pub ci95_half_width: f32,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1401,6 +1416,9 @@ pub struct SimulationSummary {
     pub sim_time_s: f32,
     pub converged: bool,
     pub backend_name: String,
+    /// Active discretization & precision tier (`D3Q19 RR-LBM · FP16S` or `D3Q27 Cumulant · FP32`).
+    #[serde(default)]
+    pub precision_tier_label: String,
     pub grid_dims: [usize; 3],
     pub cell_size_mm: f32,
     pub max_velocity_m_s: f32,
@@ -1413,8 +1431,14 @@ pub struct SimulationSummary {
     pub outlet_mass_flow_kg_s: f32,
     /// Relative mass conservation discrepancy `|m_in - m_out| / max(m_in, m_out) * 100` [%]
     pub mass_balance_err_pct: f32,
-    /// Operating volumetric airflow through rotating axial fan disks [CFM]
+    /// Operating volumetric airflow through rotating axial fan disks or MRF rotors [CFM]
     pub fan_flow_cfm: f32,
+    /// Total reaction shaft torque `[N·m]` on real 3D CAD blades inside `PartRole::RotatingZoneMrf`.
+    #[serde(default)]
+    pub mrf_torque_nm: f32,
+    /// Total mechanical shaft power `P = |T · ω|` `[W]` on real 3D CAD blades inside `PartRole::RotatingZoneMrf`.
+    #[serde(default)]
+    pub mrf_shaft_power_w: f32,
     /// Total VOF liquid volume [L] (`sum(alpha * dx³) * 1000`)
     pub liquid_volume_liters: f32,
     /// Peak passive scalar species / CO₂ concentration in fluid [ppm]
@@ -1754,7 +1778,7 @@ pub fn summarize_simulation(
                         let u_ax = (v[0] * ax[0] + v[1] * ax[1] + v[2] * ax[2]) as f64;
                         fan_uax_vol[pi] += u_ax * (dx as f64).powi(3);
                     }
-                    if ct == CELL_SOLID {
+                    if ct == CELL_SOLID || ct == CELL_MOVING_WALL {
                         let cc = grid.cell_center(ix, iy, iz);
                         let pc = part_centers[pi];
                         for (ox, oy, oz, axis, push_sign) in face_dirs {
@@ -1805,8 +1829,56 @@ pub fn summarize_simulation(
         }
     }
 
+    // Override voxel-staircase 6-DOF forces/moments & wetted areas with exact de-staircased surface quadrature patches!
+    let scaling_ref = LatticeScaling::from_project(project, grid);
+    let part_centers_f32: Vec<[f32; 3]> = part_centers
+        .iter()
+        .map(|c| [c[0] as f32, c[1] as f32, c[2] as f32])
+        .collect();
+    let patch_6dof = integrate_part_aero_6dof(
+        grid,
+        &scaling_ref,
+        &fields.velocity,
+        &fields.pressure_pa,
+        &part_centers_f32,
+    );
+    let mut patch_area_by_part = vec![0.0f64; n_parts];
+    let mut patch_p_sum = vec![0.0f64; n_parts];
+    let mut patch_p_cnt = vec![0usize; n_parts];
+    for patch in &grid.aero_patches {
+        let pi = patch.part_idx as usize;
+        if pi < n_parts {
+            patch_area_by_part[pi] += patch.area_m2 as f64;
+            let p_near = probe_at_point(
+                [
+                    patch.pos[0] + patch.normal[0] * 0.85 * dx,
+                    patch.pos[1] + patch.normal[1] * 0.85 * dx,
+                    patch.pos[2] + patch.normal[2] * 0.85 * dx,
+                ],
+                grid,
+                fields,
+            )
+            .pressure_pa;
+            patch_p_sum[pi] += p_near as f64;
+            patch_p_cnt[pi] += 1;
+            part_peak_p[pi] = part_peak_p[pi].max(p_near);
+        }
+    }
+    for pi in 0..n_parts {
+        if patch_area_by_part[pi] > 1e-12 && pi < patch_6dof.len() {
+            part_force[pi] = patch_6dof[pi].0;
+            part_moment[pi] = patch_6dof[pi].1;
+        }
+    }
+
     let mut fan_vol_flow_m3s = 0.0f64;
+    let mut mrf_torque_nm = 0.0f64;
+    let mut mrf_shaft_power_w = 0.0f64;
+
     for (pi, part) in project.parts.iter().enumerate() {
+        if !part.visible {
+            continue;
+        }
         if let PartRole::AxialFan { axis, .. } = &part.role {
             let ax = Vec3::from_array(*axis).normalize_or(Vec3::X);
             let disk_len = match &part.shape {
@@ -1828,6 +1900,57 @@ pub fn summarize_simulation(
                 }
             };
             fan_vol_flow_m3s += (fan_uax_vol[pi] / disk_len).max(0.0);
+        } else if let PartRole::RotatingZoneMrf { axis, center, rpm } = &part.role {
+            let ax = Vec3::from_array(*axis).normalize_or(Vec3::X);
+            let omega_mag = (*rpm as f64) * std::f64::consts::TAU / 60.0;
+            let (mlo, mhi) = part.shape.bounds();
+            let zone_len = ((mhi[0] - mlo[0]) * ax.x.abs()
+                + (mhi[1] - mlo[1]) * ax.y.abs()
+                + (mhi[2] - mlo[2]) * ax.z.abs())
+            .max(dx) as f64;
+            let mut mrf_uax_vol = 0.0f64;
+            for (cid, &om) in grid.mrf_omega.iter().enumerate() {
+                if (om[0] * om[0] + om[1] * om[1] + om[2] * om[2]) > 1e-6 {
+                    let v = fields.velocity[cid];
+                    mrf_uax_vol +=
+                        ((v[0] * ax.x + v[1] * ax.y + v[2] * ax.z) as f64) * (dx as f64).powi(3);
+                }
+            }
+            fan_vol_flow_m3s += (mrf_uax_vol.abs() / zone_len).max(0.0);
+
+            // Sum shaft reaction torque & mechanical power across all SolidObstacle rotor parts overlapping the MRF zone
+            for (bi, bpart) in project.parts.iter().enumerate() {
+                if !bpart.visible || !matches!(bpart.role, PartRole::SolidObstacle { .. }) {
+                    continue;
+                }
+                let bc = part_centers[bi];
+                if bc[0] < mlo[0] as f64 - dx as f64
+                    || bc[0] > mhi[0] as f64 + dx as f64
+                    || bc[1] < mlo[1] as f64 - dx as f64
+                    || bc[1] > mhi[1] as f64 + dx as f64
+                    || bc[2] < mlo[2] as f64 - dx as f64
+                    || bc[2] > mhi[2] as f64 + dx as f64
+                {
+                    continue;
+                }
+                let f_b = part_force[bi];
+                let m_b = part_moment[bi];
+                let r_shift = [
+                    bc[0] - center[0] as f64,
+                    bc[1] - center[1] as f64,
+                    bc[2] - center[2] as f64,
+                ];
+                let m_axis = [
+                    m_b[0] + (r_shift[1] * f_b[2] - r_shift[2] * f_b[1]),
+                    m_b[1] + (r_shift[2] * f_b[0] - r_shift[0] * f_b[2]),
+                    m_b[2] + (r_shift[0] * f_b[1] - r_shift[1] * f_b[0]),
+                ];
+                let t_ax = m_axis[0] * ax.x as f64
+                    + m_axis[1] * ax.y as f64
+                    + m_axis[2] * ax.z as f64;
+                mrf_torque_nm += t_ax.abs();
+                mrf_shaft_power_w += (t_ax * omega_mag).abs();
+            }
         }
     }
     let fan_flow_cfm = (fan_vol_flow_m3s * 2118.88) as f32;
@@ -1902,7 +2025,7 @@ pub fn summarize_simulation(
 
     let mut part_summaries = Vec::new();
     for (pi, part) in project.parts.iter().enumerate() {
-        if !part.visible || part_wet_faces[pi] == 0 {
+        if !part.visible || (part_wet_faces[pi] == 0 && patch_area_by_part[pi] <= 1e-12) {
             continue;
         }
         if !matches!(part.role, PartRole::SolidObstacle { .. }) {
@@ -1935,13 +2058,30 @@ pub fn summarize_simulation(
         } else {
             0.0
         };
+        let wetted_area = if patch_area_by_part[pi] > 1e-12 {
+            patch_area_by_part[pi] as f32
+        } else {
+            (part_wet_faces[pi] as f32) * dx * dx
+        };
+        let mean_p = if part_wet_faces[pi] > 0 {
+            (part_sum_p[pi] / part_wet_faces[pi] as f64) as f32
+        } else if patch_p_cnt[pi] > 0 {
+            (patch_p_sum[pi] / patch_p_cnt[pi] as f64) as f32
+        } else {
+            0.0
+        };
+        let peak_p = if part_peak_p[pi].is_finite() {
+            part_peak_p[pi]
+        } else {
+            0.0
+        };
 
         part_summaries.push(PartFlowSummary {
             part_id: part.id,
             name: part.name.clone(),
-            wetted_area_m2: (part_wet_faces[pi] as f32) * dx * dx,
-            mean_pressure_pa: (part_sum_p[pi] / part_wet_faces[pi] as f64) as f32,
-            peak_pressure_pa: part_peak_p[pi],
+            wetted_area_m2: wetted_area,
+            mean_pressure_pa: mean_p,
+            peak_pressure_pa: peak_p,
             force_n: [
                 part_force[pi][0] as f32,
                 part_force[pi][1] as f32,
@@ -1977,8 +2117,6 @@ pub fn summarize_simulation(
     };
     let dp = (p_in - p_out).abs();
 
-    // Exact projected frontal area A_ref (uses analytic primitive area for single-obstacle wind tunnels,
-    // or sub-voxel SDF `solid_sdf_dx <= 0.0` YZ projection so curved shapes avoid voxel-staircase inflation!)
     let visible_solids: Vec<_> = project
         .parts
         .iter()
@@ -2000,7 +2138,9 @@ pub fn summarize_simulation(
                     std::f32::consts::PI * radius * radius
                 }
             }
-            PartShape::Box { min, max } => ((max[1] - min[1]).abs() * (max[2] - min[2]).abs()).max(dx * dx),
+            PartShape::Box { min, max } => {
+                ((max[1] - min[1]).abs() * (max[2] - min[2]).abs()).max(dx * dx)
+            }
             PartShape::TriMesh { .. } => compute_sdf_projected_yz_area(grid),
         }
     } else {
@@ -2021,7 +2161,6 @@ pub fn summarize_simulation(
     let cd = (fields.aero_force_n[0].abs() / denom_aero).clamp(0.0, 9.99);
     let cl = (fields.aero_force_n[2] / denom_aero).clamp(-9.99, 9.99);
 
-    // Piping / Valve Flow Coefficients Kv [m³/h @ 1 bar] & Cv [US GPM @ 1 psi]
     let q_flow_m3s = inlet_vol_flow.max(outlet_vol_flow) as f32;
     let (flow_coeff_kv, flow_coeff_cv) = if dp > 0.5 && q_flow_m3s > 1e-7 {
         let q_m3h = q_flow_m3s * 3600.0;
@@ -2072,6 +2211,10 @@ pub fn summarize_simulation(
             name: mp.name.clone(),
             position: mp.position,
             probe: probe_at_point(mp.position, grid, fields),
+            dominant_freq_hz: 0.0,
+            strouhal_number: 0.0,
+            amplitude_rms: 0.0,
+            ci95_half_width: 0.0,
         })
         .collect();
 
@@ -2177,12 +2320,18 @@ pub fn summarize_simulation(
         mean_age,
         &part_summaries,
     );
+    let precision_tier_label = if project.domain.precision_mode.is_d3q27_cumulant() {
+        "D3Q27 Cumulant · FP32".to_string()
+    } else {
+        "D3Q19 RR-LBM · FP16S".to_string()
+    };
 
     SimulationSummary {
         steps,
         sim_time_s: fields.sim_time_s,
         converged: false,
         backend_name: backend_name.to_string(),
+        precision_tier_label,
         grid_dims: grid.dims,
         cell_size_mm: dx * 1000.0,
         max_velocity_m_s: max_vel,
@@ -2193,6 +2342,8 @@ pub fn summarize_simulation(
         outlet_mass_flow_kg_s,
         mass_balance_err_pct,
         fan_flow_cfm,
+        mrf_torque_nm: mrf_torque_nm as f32,
+        mrf_shaft_power_w: mrf_shaft_power_w as f32,
         liquid_volume_liters,
         peak_species_ppm: peak_species,
         mean_species_ppm,
@@ -2225,6 +2376,184 @@ pub fn summarize_simulation(
         outlet_splits,
         sign_off,
         bottlenecks,
+    }
+}
+
+/// Extracts dominant oscillation frequency `[Hz]`, dimensionless Strouhal number `St = f · L_char / U_ref`,
+/// RMS fluctuation amplitude, and 95% statistical confidence interval half-width from a probe time series
+/// using linear detrending, Hann windowing, `4×` zero-padded continuous-time DFT, and parabolic peak interpolation.
+pub fn analyze_probe_spectrum(
+    times_s: &[f32],
+    values: &[f32],
+    l_char_m: f32,
+    u_ref_m_s: f32,
+) -> (f32, f32, f32, f32) {
+    let n_all = times_s.len().min(values.len());
+    if n_all < 8 {
+        return (0.0, 0.0, 0.0, 0.0);
+    }
+    let start = if n_all >= 24 { n_all * 3 / 10 } else { 0 };
+    let t_slice = &times_s[start..n_all];
+    let y_slice = &values[start..n_all];
+    let m = t_slice.len();
+    let t0 = t_slice[0] as f64;
+    let span_t = (t_slice[m - 1] as f64 - t0).max(0.0);
+    if span_t <= 1e-7 || m < 8 {
+        return (0.0, 0.0, 0.0, 0.0);
+    }
+
+    // Linear least-squares detrending y(t) - (a + b*(t - t_mean))
+    let t_mean: f64 = t_slice.iter().map(|&t| t as f64 - t0).sum::<f64>() / (m as f64);
+    let y_mean: f64 = y_slice.iter().map(|&y| y as f64).sum::<f64>() / (m as f64);
+    let mut s_tt = 0.0f64;
+    let mut s_ty = 0.0f64;
+    for (&ti, &yi) in t_slice.iter().zip(y_slice.iter()) {
+        let dt = (ti as f64 - t0) - t_mean;
+        let dy = yi as f64 - y_mean;
+        s_tt += dt * dt;
+        s_ty += dt * dy;
+    }
+    let slope = if s_tt > 1e-18 { s_ty / s_tt } else { 0.0 };
+
+    let mut detrended = Vec::with_capacity(m);
+    let mut var_sum = 0.0f64;
+    for (&ti, &yi) in t_slice.iter().zip(y_slice.iter()) {
+        let dt = (ti as f64 - t0) - t_mean;
+        let r = (yi as f64 - y_mean) - slope * dt;
+        var_sum += r * r;
+        detrended.push(r);
+    }
+    let rms = (var_sum / (m as f64)).sqrt();
+    let ci95 = 1.96 * rms / (m as f64).sqrt();
+    if rms <= 1e-6 {
+        return (0.0, 0.0, rms as f32, ci95 as f32);
+    }
+
+    // Hann-windowed 4x oversampled continuous-time DFT up to Nyquist
+    let oversample = 4usize;
+    let df = 1.0 / ((oversample as f64) * span_t);
+    let nyquist_hz = 0.48 * ((m - 1) as f64) / span_t;
+    let max_bin = ((nyquist_hz / df).floor() as usize).min(2048);
+    let min_bin = oversample; // require >= 1.0 full cycle inside window
+    if max_bin <= min_bin + 1 {
+        return (0.0, 0.0, rms as f32, ci95 as f32);
+    }
+
+    let mut powers = vec![0.0f64; max_bin + 1];
+    let mut best_bin = min_bin;
+    let mut best_p = 0.0f64;
+    let denom_hann = (m - 1).max(1) as f64;
+
+    for (bin, p_slot) in powers.iter_mut().enumerate().take(max_bin + 1).skip(min_bin) {
+        let freq = (bin as f64) * df;
+        let omega = std::f64::consts::TAU * freq;
+        let mut re = 0.0f64;
+        let mut im = 0.0f64;
+        for (i, (&ti, &ri)) in t_slice.iter().zip(detrended.iter()).enumerate() {
+            let w = 0.5 * (1.0 - (std::f64::consts::TAU * (i as f64) / denom_hann).cos());
+            let ang = omega * (ti as f64 - t0);
+            let (s, c) = ang.sin_cos();
+            re += w * ri * c;
+            im -= w * ri * s;
+        }
+        let p = re * re + im * im;
+        *p_slot = p;
+        if p > best_p {
+            best_p = p;
+            best_bin = bin;
+        }
+    }
+
+    if best_p <= 1e-18 {
+        return (0.0, 0.0, rms as f32, ci95 as f32);
+    }
+
+    // 3-point parabolic interpolation around peak bin for sub-bin frequency accuracy
+    let mut peak_bin_f = best_bin as f64;
+    if best_bin > min_bin && best_bin < max_bin {
+        let p_m = (powers[best_bin - 1].max(1e-30)).ln();
+        let p_0 = (powers[best_bin].max(1e-30)).ln();
+        let p_p = (powers[best_bin + 1].max(1e-30)).ln();
+        let denom = p_m - 2.0 * p_0 + p_p;
+        if denom.abs() > 1e-12 {
+            let delta = (0.5 * (p_m - p_p) / denom).clamp(-0.5, 0.5);
+            peak_bin_f += delta;
+        }
+    }
+    let freq_hz = (peak_bin_f * df) as f32;
+    let st = if u_ref_m_s > 1e-5 && l_char_m > 1e-6 {
+        freq_hz * l_char_m / u_ref_m_s
+    } else {
+        0.0
+    };
+    (freq_hz, st, rms as f32, ci95 as f32)
+}
+
+/// Populates FFT / DFT spectral metrics (`dominant_freq_hz`, `strouhal_number`, `amplitude_rms`, `ci95_half_width`)
+/// on `ProbeReading`s using recorded `ProbeHistoryPoint` time-series data and obstacle characteristic diameter/width.
+pub fn populate_probe_spectra(
+    readings: &mut [ProbeReading],
+    history: &[ProbeHistoryPoint],
+    project: &Project,
+    fallback_u_ref: f32,
+) {
+    if readings.is_empty() || history.len() < 8 {
+        return;
+    }
+    // Characteristic bluff-body width `L_char` (prefer primary visible SolidObstacle cross-stream diameter/width)
+    let mut l_char = 0.0f32;
+    for p in project.parts.iter().filter(|p| p.visible) {
+        if !matches!(p.role, PartRole::SolidObstacle { .. }) {
+            continue;
+        }
+        let d = match &p.shape {
+            PartShape::Cylinder { radius, .. } | PartShape::Sphere { radius, .. } => 2.0 * *radius,
+            _ => {
+                let (lo, hi) = p.shape.bounds();
+                (hi[1] - lo[1]).min(hi[2] - lo[2]).max(1e-4)
+            }
+        };
+        if d > l_char {
+            l_char = d;
+        }
+    }
+    if l_char <= 1e-5 {
+        let sz = project.domain.size();
+        l_char = sz[1].min(sz[2]).max(0.01);
+    }
+
+    // Characteristic free-stream velocity `U_ref` (prefer prescribed inlet velocity if present)
+    let mut u_ref = 0.0f32;
+    for fid in FaceId::ALL {
+        match project.domain.boundaries.get(fid) {
+            FaceBoundary::VelocityInlet { velocity } => {
+                let sp = (velocity[0].powi(2) + velocity[1].powi(2) + velocity[2].powi(2)).sqrt();
+                u_ref = u_ref.max(sp);
+            }
+            FaceBoundary::AblWindInlet { ref_speed_m_s, .. } => {
+                u_ref = u_ref.max(*ref_speed_m_s);
+            }
+            _ => {}
+        }
+    }
+    if u_ref <= 1e-4 {
+        u_ref = fallback_u_ref.max(0.01);
+    }
+
+    for r in readings.iter_mut() {
+        let mut ts = Vec::with_capacity(history.len());
+        let mut vs = Vec::with_capacity(history.len());
+        for pt in history {
+            if let Some(&(_, val)) = pt.readings.iter().find(|&&(id, _)| id == r.id) {
+                ts.push(pt.sim_time_s);
+                vs.push(val);
+            }
+        }
+        let (f_hz, st, rms, ci95) = analyze_probe_spectrum(&ts, &vs, l_char, u_ref);
+        r.dominant_freq_hz = f_hz;
+        r.strouhal_number = st;
+        r.amplitude_rms = rms;
+        r.ci95_half_width = ci95;
     }
 }
 

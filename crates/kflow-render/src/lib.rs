@@ -871,11 +871,22 @@ pub fn build_scene_geometry(
             push_box_wireframe(&mut line_verts, blo, bhi, col);
             continue;
         }
+        if matches!(part.role, kflow_model::PartRole::RotatingZoneMrf { .. }) {
+            let (blo, bhi) = part.shape.bounds();
+            let col = if selected {
+                [0.98, 0.74, 0.18, 0.95]
+            } else {
+                [0.64, 0.42, 0.96, 0.60]
+            };
+            push_box_wireframe(&mut line_verts, blo, bhi, col);
+        }
 
         let (pos_list, nrm_list, idx_list) = tessellate_part_shape(&part.shape);
         let is_solid = matches!(part.role, kflow_model::PartRole::SolidObstacle { .. });
         let translucent = settings.part_mode == PartShadeMode::TranslucentXray || !is_solid;
-        let alpha = if matches!(part.role, kflow_model::PartRole::AxialFan { .. }) {
+        let alpha = if matches!(part.role, kflow_model::PartRole::RotatingZoneMrf { .. }) {
+            0.16
+        } else if matches!(part.role, kflow_model::PartRole::AxialFan { .. }) {
             0.48
         } else if translucent {
             0.30

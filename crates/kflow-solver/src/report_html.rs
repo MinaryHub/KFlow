@@ -557,7 +557,7 @@ pub fn export_client_html_report(
       <div class="meta-line">{}</div>
     </div>
     <div class="stamp">
-      <div class="stamp-grade">RR-LBM D3Q19</div>
+      <div class="stamp-grade">{}</div>
       <div class="stamp-sub">{}</div>
     </div>
   </div>
@@ -568,15 +568,25 @@ pub fn export_client_html_report(
             format!("Technical CFD Appendix — {}", esc_html(&project.name))
         },
         if ko {
-            "지배 방정식, 경계조건 명세, 수렴 이력 그래프, 6자유도(6-DOF) 하중/열저항 및 다중 출구 유량 분배표"
+            "지배 방정식, 경계조건 명세, 수렴 이력·FFT 스펙트럼, 6자유도(6-DOF) 하중/열저항 및 다중 출구 유량 분배표"
         } else {
-            "Governing equations, boundary specifications, convergence plots, 6-DOF loads/CHT & multi-outlet flow balance"
+            "Governing equations, boundary specifications, convergence & FFT plots, 6-DOF loads/CHT & multi-outlet flow balance"
+        },
+        if sum.precision_tier_label.is_empty() {
+            "RR-LBM D3Q19"
+        } else {
+            &sum.precision_tier_label
         },
         esc_html(&sum.grid_quality_en),
     );
 
     // 1. Governing Physics & Boundary Spec Table
     let d_size = project.domain.size();
+    let solver_desc = if project.domain.precision_mode.is_d3q27_cumulant() {
+        "D3Q27 Parametrized Cumulant LBM (Geier et al. 2015 · FP32)"
+    } else {
+        "D3Q19 3rd-Order Recursive-Regularized LBM (Malaspinas 2015 · FP16S)"
+    };
     let _ = writeln!(
         html,
         "  <h2>{}</h2>\n  <table><tbody>",
@@ -588,22 +598,30 @@ pub fn export_client_html_report(
     );
     let _ = writeln!(
         html,
-        "    <tr><th>{}</th><td>D3Q19 3rd-Order Recursive-Regularized LBM (Malaspinas 2015) · Turbulence: `{:?}` · Wall: Bouzidi Sub-Voxel + Werner-Wengle · CBC Non-Reflecting Outlet: `{}`</td></tr>",
+        "    <tr><th>{}</th><td>{} · Turbulence: `{:?}` · Wall: 2nd-Order Quadratic Bouzidi (`link_q` + `cut_links`) + Werner-Wengle · Latt-Chopard Non-Eq BCs + Sponge (`{} cells`)</td></tr>",
         if ko { "유체 운동량 솔버" } else { "Momentum & LES Solver" },
+        solver_desc,
         project.domain.turbulence,
-        if project.domain.non_reflecting_outlet { "ON" } else { "OFF" }
+        project.domain.outlet_sponge_cells
     );
     let _ = writeln!(
         html,
-        "    <tr><th>{}</th><td>Domain `{:.3} × {:.3} × {:.3} m` · Thermal CHT: `{}` (T_amb = {:.1}°C) · VOF: `{}` · Species/CO₂: `{}`</td></tr>",
+        "    <tr><th>{}</th><td>Domain `{:.3} × {:.3} × {:.3} m` · Thermal CHT: `{}` (T_amb = {:.1}°C, Kader T⁺ + Radiation `{}` + ν(T)/k(T) `{}`) · VOF: `{}` · Species/CO₂: `{}`{}</td></tr>",
         if ko { "해석 영역 및 다중물리" } else { "Domain & Multiphysics" },
         d_size[0],
         d_size[1],
         d_size[2],
-        if project.domain.thermal_enabled { "ON (3D Buoyancy + Solid CHT)" } else { "OFF" },
+        if project.domain.thermal_enabled { "ON (2nd-Order TVD + Solid CHT)" } else { "OFF" },
         project.domain.ambient_temp_c,
-        if project.domain.multiphase_vof { "ON" } else { "OFF" },
-        if project.domain.species_enabled { "ON" } else { "OFF" },
+        if project.domain.thermal_radiation_enabled { "ON" } else { "OFF" },
+        if project.domain.temp_dependent_fluid { "ON" } else { "OFF" },
+        if project.domain.multiphase_vof { "ON (THINC β=2.3)" } else { "OFF" },
+        if project.domain.species_enabled { "ON (TVD)" } else { "OFF" },
+        if sum.mrf_torque_nm > 1e-5 {
+            format!(" · MRF Rotor Torque `{:.4} N·m` (`{:.2} W`)", sum.mrf_torque_nm, sum.mrf_shaft_power_w)
+        } else {
+            String::new()
+        },
     );
     let mut bc_desc = String::new();
     for fid in FaceId::ALL {

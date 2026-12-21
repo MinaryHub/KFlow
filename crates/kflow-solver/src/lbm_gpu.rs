@@ -1,10 +1,10 @@
-//! GPU (`wgpu` WGSL Compute) Contract-Grade 3D Lattice Boltzmann & CHT Thermal Accelerator.
-//!
-//! - Uses `FP16S` shifted half-precision distribution packing (`10 * u32 / cell`, 47.4% VRAM reduction)
-//!   via core WGSL 1.0 `pack2x16float` / `unpack2x16float` with zero optional extension requirements.
-//! - Runs 3rd-order Recursive-Regularized LBM (`RR-LBM`), WALE LES, Bouzidi curved walls, CBC outlets,
-//!   multi-point datasheet Fan P-Q + swirl, anisotropic Forchheimer porous media, and full 3D Thermal
-//!   Boussinesq Buoyancy + Conjugate Heat Transfer (`CHT`) natively on the GPU.
+//! Dual-Precision GPU (`wgpu` WGSL Compute) 3D Lattice Boltzmann & High-Precision CHT Accelerator:
+//! - `Balanced` Tier: `D3Q19 RR-LBM + FP16S` (`10 * u32 / cell`, 47.4% VRAM reduction via core WGSL `pack2x16float`)
+//! - `HighPrecisionFp32` Tier: `D3Q27 Parametrized Cumulant LBM + FP32` (`27 * f32 / cell`, Geier et al. 2015, unclamped `Re > 10⁷`)
+//! - Exact directional `link_q[1..=26]` + 2nd-Order Quadratic Bouzidi + Zero-Bloat `cut_links`
+//! - Latt & Chopard (2008) Regularized Non-Equilibrium Inlet/Outlet BCs + Synthetic Turbulent Inflow + Outlet Viscosity Sponge
+//! - Multiple Reference Frame (`RotatingZoneMrf`) 3D Rotor Blades & Coriolis Wake Turning
+//! - 2nd-Order Van Leer TVD Thermal Advection + Kader (1981) `T⁺` + Stefan-Boltzmann Radiation + TIM Contact Resistance + `ν(T), k_f(T)`
 
 use std::sync::Arc;
 
@@ -13,15 +13,16 @@ use kflow_model::{FaceBoundary, Project};
 use wgpu::util::DeviceExt;
 
 use crate::lbm_cpu::{
-    feq, inlet_ramp_factor, step_species_field, step_vof_field, werner_wengle_tau_over_rho,
-    LatticeScaling, MacroFields, INLET_RAMP_STEPS, Q, WEIGHTS,
+    compute_strain_rate_phys, feq, feq27, inlet_ramp_factor, integrate_aero_surface_forces,
+    step_species_field, step_vof_field, werner_wengle_tau_over_rho, LatticeScaling, MacroFields,
+    CX, CY, CZ, INLET_RAMP_STEPS, Q, WEIGHTS,
 };
 use crate::voxel::{
-    VoxelGrid, CELL_FAN_DISK, CELL_INLET, CELL_MOVING_WALL, CELL_OUTLET, CELL_POROUS, CELL_SOLID,
-    THERMAL_MODE_FIXED_T,
+    VoxelGrid, CELL_FAN_DISK, CELL_FLUID, CELL_INLET, CELL_MOVING_WALL, CELL_OUTLET, CELL_POROUS,
+    CELL_SOLID, D3Q27_C, D3Q27_W, Q27, THERMAL_MODE_FIXED_T,
 };
 
-const WORDS_PER_CELL: usize = 10;
+const WORDS_PER_CELL_FP16S: usize = 10;
 
 /// Pure-Rust IEEE-754 binary32 -> binary16 bit conversion matching WGSL `pack2x16float`.
 #[inline]
@@ -57,16 +58,45 @@ pub fn pack2x16_u32(a: f32, b: f32) -> u32 {
     u32::from(f32_to_f16_bits(a)) | (u32::from(f32_to_f16_bits(b)) << 16)
 }
 
+/// Packs 4 quantized `link_q` bytes into an IEEE-754 `f32` guaranteed never to have exponent `0xff` (`NaN`/`Inf`),
+/// avoiding any driver NaN-payload canonicalization when uploaded inside `array<vec4<f32>>`!
 #[inline]
-fn pack_fp16s_eq_cell(dst_10: &mut [u32], rho: f32, u_lb: [f32; 3]) {
+fn pack_4_link_q_f32(b0: u8, b1: u8, b2: u8, mut b3: u8) -> f32 {
+    if (b3 & 0x7f) == 0x7f {
+        b3 = b3.wrapping_add(1);
+    }
+    let word = u32::from(b0)
+        | (u32::from(b1) << 8)
+        | (u32::from(b2) << 16)
+        | (u32::from(b3) << 24);
+    f32::from_bits(word)
+}
+
+#[inline]
+fn pack_eps_tim_f32(emissivity: f32, tim_cm2_kw: f32) -> f32 {
+    let word = pack2x16_u32(emissivity.clamp(0.0, 1.0), tim_cm2_kw.clamp(0.0, 100.0));
+    f32::from_bits(word)
+}
+
+#[inline]
+fn pack_fp16s_cell(dst_10: &mut [u32], f_vals: &[f32; Q]) {
     for w in 0..9 {
         let k0 = w * 2;
         let k1 = k0 + 1;
-        let df0 = feq(k0, rho, u_lb) - WEIGHTS[k0];
-        let df1 = feq(k1, rho, u_lb) - WEIGHTS[k1];
+        let df0 = f_vals[k0] - WEIGHTS[k0];
+        let df1 = f_vals[k1] - WEIGHTS[k1];
         dst_10[w] = pack2x16_u32(df0, df1);
     }
-    dst_10[9] = pack2x16_u32(feq(18, rho, u_lb) - WEIGHTS[18], 0.0);
+    dst_10[9] = pack2x16_u32(f_vals[18] - WEIGHTS[18], 0.0);
+}
+
+#[inline]
+fn pack_fp16s_eq_cell(dst_10: &mut [u32], rho: f32, u_lb: [f32; 3]) {
+    let mut f_vals = [0.0f32; Q];
+    for k in 0..Q {
+        f_vals[k] = feq(k, rho, u_lb);
+    }
+    pack_fp16s_cell(dst_10, &f_vals);
 }
 
 #[repr(C)]
@@ -101,6 +131,11 @@ struct GpuParams {
     thermal_beta: f32,
     cp_fluid: f32,
     k_fluid: f32,
+
+    sim_time_s: f32,
+    inlet_turb_pct: f32,
+    nu_lb: f32,
+    _pad0: f32,
 }
 
 pub struct GpuSolver {
@@ -109,6 +144,7 @@ pub struct GpuSolver {
     adapter_name: String,
     pub grid: VoxelGrid,
     pub scaling: LatticeScaling,
+    use_d3q27_fp32: bool,
     wale_pipeline: wgpu::ComputePipeline,
     lbm_pipeline: wgpu::ComputePipeline,
     thermal_pipeline: wgpu::ComputePipeline,
@@ -117,6 +153,10 @@ pub struct GpuSolver {
     thermal_bg_ab: wgpu::BindGroup,
     thermal_bg_ba: wgpu::BindGroup,
     params_buf: wgpu::Buffer,
+    info_buf: wgpu::Buffer,
+    static_buf: wgpu::Buffer,
+    cell_info_host: Vec<[u32; 4]>,
+    static_cells_host: Vec<[f32; 4]>,
     gpu_params: GpuParams,
     f_a_buf: wgpu::Buffer,
     f_b_buf: wgpu::Buffer,
@@ -167,10 +207,15 @@ impl GpuSolver {
         grid: VoxelGrid,
     ) -> Result<Self, String> {
         let scaling = LatticeScaling::from_project(project, &grid);
+        let use_d3q27_fp32 = scaling.precision_mode.is_d3q27_cumulant();
         let [nx, ny, nz] = grid.dims;
         let total = nx * ny * nz;
-        let f_bytes = (total * WORDS_PER_CELL * std::mem::size_of::<u32>()) as u64;
-        let static_bytes = (total * 2 * std::mem::size_of::<[f32; 4]>()) as u64;
+        let f_bytes = if use_d3q27_fp32 {
+            (total * Q27 * std::mem::size_of::<f32>()) as u64
+        } else {
+            (total * WORDS_PER_CELL_FP16S * std::mem::size_of::<u32>()) as u64
+        };
+        let static_bytes = (total * 4 * std::mem::size_of::<[f32; 4]>()) as u64;
         let max_bind = device.limits().max_storage_buffer_binding_size;
         if f_bytes > max_bind || static_bytes > max_bind {
             return Err("grid exceeds GPU max_storage_buffer_binding_size".into());
@@ -200,7 +245,10 @@ impl GpuSolver {
         let flags = u32::from(scaling.multiphase_vof)
             | (u32::from(scaling.wale_les) << 1)
             | (u32::from(scaling.non_reflecting_outlet) << 2)
-            | (u32::from(scaling.thermal_enabled) << 3);
+            | (u32::from(scaling.thermal_enabled) << 3)
+            | (u32::from(scaling.thermal_radiation_enabled) << 4)
+            | (u32::from(scaling.temp_dependent_fluid) << 5)
+            | (u32::from(scaling.outlet_sponge_on) << 6);
         let ramp0 = inlet_ramp_factor(0);
         let wall_func_on = if scaling.wale_les || scaling.cs_les > 0.0 {
             1.0
@@ -233,31 +281,58 @@ impl GpuSolver {
             thermal_beta: scaling.thermal_expansion_beta,
             cp_fluid: scaling.cp_fluid,
             k_fluid: scaling.k_fluid,
+            sim_time_s: 0.0,
+            inlet_turb_pct: scaling.inlet_turbulence_pct,
+            nu_lb: scaling.nu_lb,
+            _pad0: 0.0,
         };
 
-        let mut cell_info = vec![[0u32; 4]; total];
-        let mut static_cells = vec![[0.0f32; 4]; total * 2];
+        let mut cell_info_host = vec![[0u32; 4]; total];
+        let mut static_cells_host = vec![[0.0f32; 4]; total * 4];
         let mut fan_swirl_alpha_host = vec![[0.0f32; 4]; total];
-        let mut f_init = vec![0u32; total * WORDS_PER_CELL];
         let mut macro_init = vec![[0.0f32; 4]; total];
         let mut temperature_c = vec![scaling.ambient_temp_c; total];
         let inv_vs = 1.0 / scaling.vel_scale;
+
+        let mut f19_init = if use_d3q27_fp32 {
+            Vec::new()
+        } else {
+            vec![0u32; total * WORDS_PER_CELL_FP16S]
+        };
+        let mut f27_init = if use_d3q27_fp32 {
+            vec![0.0f32; total * Q27]
+        } else {
+            Vec::new()
+        };
 
         for i in 0..total {
             let ct = grid.cell_type[i];
             let tm = grid.thermal_mode[i];
             let sdf_dx = grid.solid_sdf_dx[i];
-            let info0 = u32::from(ct) | (u32::from(tm) << 8) | (u32::from(grid.part_index[i]) << 16);
+            let info0 =
+                u32::from(ct) | (u32::from(tm) << 8) | (u32::from(grid.part_index[i]) << 16);
+
+            let om = grid.mrf_omega[i];
+            let mrf_active =
+                ct == CELL_FLUID && (om[0] * om[0] + om[1] * om[1] + om[2] * om[2]) > 1e-6;
+
             let (extra_y, extra_z) = if ct == CELL_FAN_DISK {
                 let lut = grid.fan_pq_lut[i];
                 (pack2x16_u32(lut[0], lut[1]), pack2x16_u32(lut[2], lut[3]))
             } else if ct == CELL_POROUS {
                 let c2 = grid.porous_c2[i];
                 (pack2x16_u32(c2[0], c2[1]), pack2x16_u32(c2[2], 0.0))
+            } else if mrf_active {
+                (pack2x16_u32(om[0], om[1]), pack2x16_u32(om[2], 0.0))
             } else {
                 (0, 0)
             };
-            cell_info[i] = [info0, extra_y, extra_z, 0];
+
+            let sponge_q = ((grid.sponge_sigma[i].clamp(0.0, 1.0) * 31.0).round() as u32).min(31);
+            let info3 = u32::from(mrf_active)
+                | (grid.cut_links[i] & 0x07ff_fffe)
+                | (sponge_q << 27);
+            cell_info_host[i] = [info0, extra_y, extra_z, info3];
 
             let k_th = grid.thermal_k_w_mk[i];
             let p_or_t = grid.thermal_power_or_temp[i];
@@ -277,10 +352,27 @@ impl GpuSolver {
             } else {
                 [0.0; 3]
             };
-            static_cells[i * 2] = props;
-            static_cells[i * 2 + 1] = [pv_xyz[0], pv_xyz[1], pv_xyz[2], p_or_t];
+            let lq = grid.link_q[i];
+            static_cells_host[i * 4] = props;
+            static_cells_host[i * 4 + 1] = [pv_xyz[0], pv_xyz[1], pv_xyz[2], p_or_t];
+            static_cells_host[i * 4 + 2] = [
+                pack_4_link_q_f32(lq[0], lq[1], lq[2], lq[3]),
+                pack_4_link_q_f32(lq[4], lq[5], lq[6], lq[7]),
+                pack_4_link_q_f32(lq[8], lq[9], lq[10], lq[11]),
+                pack_4_link_q_f32(lq[12], lq[13], lq[14], lq[15]),
+            ];
+            static_cells_host[i * 4 + 3] = [
+                pack_4_link_q_f32(lq[16], lq[17], lq[18], lq[19]),
+                pack_4_link_q_f32(lq[20], lq[21], lq[22], lq[23]),
+                pack_4_link_q_f32(lq[24], lq[25], 0, 0),
+                pack_eps_tim_f32(grid.part_emissivity[i], grid.part_tim_cm2_kw[i]),
+            ];
 
-            let sw = grid.fan_swirl_vel[i];
+            let sw = if mrf_active {
+                grid.mrf_vel[i]
+            } else {
+                grid.fan_swirl_vel[i]
+            };
             fan_swirl_alpha_host[i] = [sw[0], sw[1], sw[2], grid.initial_alpha[i]];
 
             let vp = if ct == CELL_INLET {
@@ -292,14 +384,23 @@ impl GpuSolver {
                 [0.0; 3]
             };
             macro_init[i] = [vp[0], vp[1], vp[2], 0.0];
-            if ct != CELL_SOLID && ct != CELL_MOVING_WALL {
-                let u_lb = [
+            let u_lb = if ct != CELL_SOLID && ct != CELL_MOVING_WALL {
+                [
                     (vp[0] * inv_vs).clamp(-0.18, 0.18),
                     (vp[1] * inv_vs).clamp(-0.18, 0.18),
                     (vp[2] * inv_vs).clamp(-0.18, 0.18),
-                ];
+                ]
+            } else {
+                [0.0; 3]
+            };
+            if use_d3q27_fp32 {
+                let base = i * Q27;
+                for k in 0..Q27 {
+                    f27_init[base + k] = feq27(k, 1.0, u_lb);
+                }
+            } else if ct != CELL_SOLID && ct != CELL_MOVING_WALL {
                 pack_fp16s_eq_cell(
-                    &mut f_init[i * WORDS_PER_CELL..(i + 1) * WORDS_PER_CELL],
+                    &mut f19_init[i * WORDS_PER_CELL_FP16S..(i + 1) * WORDS_PER_CELL_FP16S],
                     1.0,
                     u_lb,
                 );
@@ -313,22 +414,27 @@ impl GpuSolver {
         });
         let info_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("kflow cell_info"),
-            contents: bytemuck::cast_slice(&cell_info),
-            usage: wgpu::BufferUsages::STORAGE,
+            contents: bytemuck::cast_slice(&cell_info_host),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
         let static_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("kflow static_cells"),
-            contents: bytemuck::cast_slice(&static_cells),
-            usage: wgpu::BufferUsages::STORAGE,
+            contents: bytemuck::cast_slice(&static_cells_host),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
+        let f_init_bytes: &[u8] = if use_d3q27_fp32 {
+            bytemuck::cast_slice(&f27_init)
+        } else {
+            bytemuck::cast_slice(&f19_init)
+        };
         let f_a_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("kflow f_a_fp16s"),
-            contents: bytemuck::cast_slice(&f_init),
+            label: Some("kflow f_a"),
+            contents: f_init_bytes,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
         let f_b_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("kflow f_b_fp16s"),
-            contents: bytemuck::cast_slice(&f_init),
+            label: Some("kflow f_b"),
+            contents: f_init_bytes,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
         let temp_a_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -365,9 +471,14 @@ impl GpuSolver {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
 
+        let shader_src = if use_d3q27_fp32 {
+            include_str!("d3q27_shader.wgsl")
+        } else {
+            include_str!("shader.wgsl")
+        };
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("kflow lbm_fluid shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shader.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(shader_src.into()),
         });
         let thermal_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("kflow thermal_cht shader"),
@@ -587,6 +698,7 @@ impl GpuSolver {
             },
             grid,
             scaling,
+            use_d3q27_fp32,
             wale_pipeline,
             lbm_pipeline,
             thermal_pipeline,
@@ -595,6 +707,10 @@ impl GpuSolver {
             thermal_bg_ab,
             thermal_bg_ba,
             params_buf,
+            info_buf,
+            static_buf,
+            cell_info_host,
+            static_cells_host,
             gpu_params,
             f_a_buf,
             f_b_buf,
@@ -614,9 +730,11 @@ impl GpuSolver {
         &self.adapter_name
     }
 
-    /// Uploads full 3D checkpoint fields and FP16S equilibrium LBM populations back to GPU buffers.
+    /// Uploads full 3D checkpoint / prolonged AMR fields and Lagrava stress-consistent
+    /// `f = f^eq(ρ, u) + f^(1)(Π^(1))` populations back to GPU buffers (`FP16S` or `D3Q27 FP32`).
     pub fn restore_state(&mut self, mut fields: MacroFields, step_count: u64) {
-        let total = self.grid.dims[0] * self.grid.dims[1] * self.grid.dims[2];
+        let [nx, ny, nz] = self.grid.dims;
+        let total = nx * ny * nz;
         if fields.dims != self.grid.dims || fields.velocity.len() != total {
             return;
         }
@@ -626,32 +744,123 @@ impl GpuSolver {
         let inv_vs = 1.0 / self.scaling.vel_scale;
         let inv_rho_cs2 =
             3.0 / (self.scaling.rho_phys * self.scaling.vel_scale * self.scaling.vel_scale);
-        let mut f_buf = vec![0u32; total * WORDS_PER_CELL];
+        let nu_scale = self.scaling.dx * self.scaling.vel_scale;
         let mut macro_buf = vec![[0.0f32; 4]; total];
-        for i in 0..total {
-            let v = fields.velocity[i];
-            macro_buf[i] = [v[0], v[1], v[2], fields.pressure_pa[i]];
-            let ct = self.grid.cell_type[i];
-            if ct != CELL_SOLID && ct != CELL_MOVING_WALL {
-                let u_lb = [
-                    (v[0] * inv_vs).clamp(-0.18, 0.18),
-                    (v[1] * inv_vs).clamp(-0.18, 0.18),
-                    (v[2] * inv_vs).clamp(-0.18, 0.18),
-                ];
-                let rho_lb = (1.0 + fields.pressure_pa[i] * inv_rho_cs2).clamp(0.85, 1.15);
-                pack_fp16s_eq_cell(
-                    &mut f_buf[i * WORDS_PER_CELL..(i + 1) * WORDS_PER_CELL],
-                    rho_lb,
-                    u_lb,
-                );
+
+        if self.use_d3q27_fp32 {
+            let mut f27_buf = vec![0.0f32; total * Q27];
+            for iz in 0..nz {
+                for iy in 0..ny {
+                    for ix in 0..nx {
+                        let i = self.grid.idx(ix, iy, iz);
+                        let v = fields.velocity[i];
+                        macro_buf[i] = [v[0], v[1], v[2], fields.pressure_pa[i]];
+                        let ct = self.grid.cell_type[i];
+                        let base = i * Q27;
+                        if ct != CELL_SOLID && ct != CELL_MOVING_WALL {
+                            let u_lb = [
+                                (v[0] * inv_vs).clamp(-0.18, 0.18),
+                                (v[1] * inv_vs).clamp(-0.18, 0.18),
+                                (v[2] * inv_vs).clamp(-0.18, 0.18),
+                            ];
+                            let rho_lb =
+                                (1.0 + fields.pressure_pa[i] * inv_rho_cs2).clamp(0.85, 1.15);
+                            let nut_lb =
+                                (fields.eddy_viscosity[i] / nu_scale.max(1e-9)).clamp(0.0, 0.25);
+                            let tau_eff = self.scaling.tau0 + 3.0 * nut_lb;
+                            let s_p =
+                                compute_strain_rate_phys(&fields.velocity, &self.grid, ix, iy, iz);
+                            let pref = -2.0 * (1.0 / 3.0) * rho_lb * tau_eff * self.scaling.dt;
+                            let (p_xx, p_yy, p_zz, p_xy, p_xz, p_yz) = (
+                                pref * s_p[0],
+                                pref * s_p[1],
+                                pref * s_p[2],
+                                pref * s_p[3],
+                                pref * s_p[4],
+                                pref * s_p[5],
+                            );
+                            for k in 0..Q27 {
+                                let c = D3Q27_C[k];
+                                let (cx, cy, cz) = (c[0] as f32, c[1] as f32, c[2] as f32);
+                                let f_neq = 4.5
+                                    * D3Q27_W[k]
+                                    * ((cx * cx - 1.0 / 3.0) * p_xx
+                                        + (cy * cy - 1.0 / 3.0) * p_yy
+                                        + (cz * cz - 1.0 / 3.0) * p_zz
+                                        + 2.0 * (cx * cy * p_xy + cx * cz * p_xz + cy * cz * p_yz));
+                                f27_buf[base + k] = (feq27(k, rho_lb, u_lb) + f_neq).max(0.0);
+                            }
+                        } else {
+                            for k in 0..Q27 {
+                                f27_buf[base + k] = D3Q27_W[k];
+                            }
+                        }
+                        self.fan_swirl_alpha_host[i][3] = fields.liquid_alpha[i];
+                    }
+                }
             }
-            self.fan_swirl_alpha_host[i][3] = fields.liquid_alpha[i];
+            self.queue
+                .write_buffer(&self.f_a_buf, 0, bytemuck::cast_slice(&f27_buf));
+            self.queue
+                .write_buffer(&self.f_b_buf, 0, bytemuck::cast_slice(&f27_buf));
+        } else {
+            let mut f_buf = vec![0u32; total * WORDS_PER_CELL_FP16S];
+            for iz in 0..nz {
+                for iy in 0..ny {
+                    for ix in 0..nx {
+                        let i = self.grid.idx(ix, iy, iz);
+                        let v = fields.velocity[i];
+                        macro_buf[i] = [v[0], v[1], v[2], fields.pressure_pa[i]];
+                        let ct = self.grid.cell_type[i];
+                        if ct != CELL_SOLID && ct != CELL_MOVING_WALL {
+                            let u_lb = [
+                                (v[0] * inv_vs).clamp(-0.18, 0.18),
+                                (v[1] * inv_vs).clamp(-0.18, 0.18),
+                                (v[2] * inv_vs).clamp(-0.18, 0.18),
+                            ];
+                            let rho_lb =
+                                (1.0 + fields.pressure_pa[i] * inv_rho_cs2).clamp(0.85, 1.15);
+                            let nut_lb =
+                                (fields.eddy_viscosity[i] / nu_scale.max(1e-9)).clamp(0.0, 0.25);
+                            let tau_eff = self.scaling.tau0 + 3.0 * nut_lb;
+                            let s_p =
+                                compute_strain_rate_phys(&fields.velocity, &self.grid, ix, iy, iz);
+                            let pref = -2.0 * (1.0 / 3.0) * rho_lb * tau_eff * self.scaling.dt;
+                            let (p_xx, p_yy, p_zz, p_xy, p_xz, p_yz) = (
+                                pref * s_p[0],
+                                pref * s_p[1],
+                                pref * s_p[2],
+                                pref * s_p[3],
+                                pref * s_p[4],
+                                pref * s_p[5],
+                            );
+                            let mut f_vals = [0.0f32; Q];
+                            for k in 0..Q {
+                                let (cx, cy, cz) = (CX[k] as f32, CY[k] as f32, CZ[k] as f32);
+                                let f_neq = 4.5
+                                    * WEIGHTS[k]
+                                    * ((cx * cx - 1.0 / 3.0) * p_xx
+                                        + (cy * cy - 1.0 / 3.0) * p_yy
+                                        + (cz * cz - 1.0 / 3.0) * p_zz
+                                        + 2.0 * (cx * cy * p_xy + cx * cz * p_xz + cy * cz * p_yz));
+                                f_vals[k] = (feq(k, rho_lb, u_lb) + f_neq).max(0.0);
+                            }
+                            pack_fp16s_cell(
+                                &mut f_buf
+                                    [i * WORDS_PER_CELL_FP16S..(i + 1) * WORDS_PER_CELL_FP16S],
+                                &f_vals,
+                            );
+                        }
+                        self.fan_swirl_alpha_host[i][3] = fields.liquid_alpha[i];
+                    }
+                }
+            }
+            self.queue
+                .write_buffer(&self.f_a_buf, 0, bytemuck::cast_slice(&f_buf));
+            self.queue
+                .write_buffer(&self.f_b_buf, 0, bytemuck::cast_slice(&f_buf));
         }
-        let _ = Q;
-        self.queue
-            .write_buffer(&self.f_a_buf, 0, bytemuck::cast_slice(&f_buf));
-        self.queue
-            .write_buffer(&self.f_b_buf, 0, bytemuck::cast_slice(&f_buf));
+
         self.queue
             .write_buffer(&self.temp_a_buf, 0, bytemuck::cast_slice(&fields.temperature_c));
         self.queue
@@ -666,12 +875,83 @@ impl GpuSolver {
             bytemuck::cast_slice(&self.fan_swirl_alpha_host),
         );
         self.gpu_params.inlet_ramp = inlet_ramp_factor(step_count);
+        self.gpu_params.sim_time_s = fields.sim_time_s;
         self.queue
             .write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&self.gpu_params));
         self.f_parity = false;
         self.pending_gpu_steps = 0;
         self.fields = fields;
         self.step_count = step_count;
+    }
+
+    /// Updates cut-plane Dirichlet/Neumann boundary cells on a fine GPU AMR block directly from a live coarse `MacroFields`
+    /// during synchronized 2-Way Lagrava AMR stepping without resetting interior GPU populations!
+    pub fn update_amr_interface_from_coarse(
+        &mut self,
+        coarse: &MacroFields,
+        cut_faces: [bool; 6],
+        default_temp_c: f32,
+    ) {
+        let prolonged = coarse.prolong_to_grid(&self.grid, default_temp_c);
+        let [rnx, rny, rnz] = self.grid.dims;
+        let mut dirty = false;
+        for iz in 0..rnz {
+            for iy in 0..rny {
+                for ix in 0..rnx {
+                    let mut inward: Option<[f32; 3]> = None;
+                    if ix == 0 && cut_faces[0] {
+                        inward = Some([1.0, 0.0, 0.0]);
+                    } else if ix + 1 == rnx && cut_faces[1] {
+                        inward = Some([-1.0, 0.0, 0.0]);
+                    } else if iy == 0 && cut_faces[2] {
+                        inward = Some([0.0, 1.0, 0.0]);
+                    } else if iy + 1 == rny && cut_faces[3] {
+                        inward = Some([0.0, -1.0, 0.0]);
+                    } else if iz == 0 && cut_faces[4] {
+                        inward = Some([0.0, 0.0, 1.0]);
+                    } else if iz + 1 == rnz && cut_faces[5] {
+                        inward = Some([0.0, 0.0, -1.0]);
+                    }
+                    let Some(n_in) = inward else {
+                        continue;
+                    };
+                    let idx = self.grid.idx(ix, iy, iz);
+                    if self.grid.part_index[idx] != u16::MAX {
+                        continue;
+                    }
+                    let vc = prolonged.velocity[idx];
+                    let vn = vc[0] * n_in[0] + vc[1] * n_in[1] + vc[2] * n_in[2];
+                    if vn >= -0.02 {
+                        self.grid.cell_type[idx] = CELL_INLET;
+                        self.grid.prescribed_vel[idx] = vc;
+                        self.cell_info_host[idx][0] =
+                            (self.cell_info_host[idx][0] & !0xffu32) | u32::from(CELL_INLET);
+                        self.static_cells_host[idx * 4 + 1][0] = vc[0];
+                        self.static_cells_host[idx * 4 + 1][1] = vc[1];
+                        self.static_cells_host[idx * 4 + 1][2] = vc[2];
+                    } else {
+                        self.grid.cell_type[idx] = CELL_OUTLET;
+                        self.grid.outlet_gauge_pa[idx] = prolonged.pressure_pa[idx];
+                        self.cell_info_host[idx][0] =
+                            (self.cell_info_host[idx][0] & !0xffu32) | u32::from(CELL_OUTLET);
+                        self.static_cells_host[idx * 4][1] = prolonged.pressure_pa[idx];
+                    }
+                    dirty = true;
+                }
+            }
+        }
+        if dirty {
+            self.queue.write_buffer(
+                &self.info_buf,
+                0,
+                bytemuck::cast_slice(&self.cell_info_host),
+            );
+            self.queue.write_buffer(
+                &self.static_buf,
+                0,
+                bytemuck::cast_slice(&self.static_cells_host),
+            );
+        }
     }
 
     pub fn step_n(&mut self, n_steps: usize) -> f32 {
@@ -683,7 +963,14 @@ impl GpuSolver {
     pub fn step_n_throttled(&mut self, n_steps: usize, readback: bool) -> Option<f32> {
         let total_steps = n_steps.max(1);
         let force_sync = self.scaling.multiphase_vof;
-        let chunk = if force_sync { 2 } else { total_steps };
+        let synth_turb = self.gpu_params.wall_func_on > 0.5 && self.scaling.inlet_turbulence_pct > 0.05;
+        let chunk = if force_sync {
+            2
+        } else if synth_turb {
+            4
+        } else {
+            total_steps
+        };
         let mut remaining = total_steps;
         let mut last_res = None;
 
@@ -694,8 +981,12 @@ impl GpuSolver {
                 remaining.min(chunk)
             };
             let target_ramp = inlet_ramp_factor(self.step_count);
-            if (self.gpu_params.inlet_ramp - target_ramp).abs() > 1e-6 {
+            let target_time = self.fields.sim_time_s;
+            if (self.gpu_params.inlet_ramp - target_ramp).abs() > 1e-6
+                || (synth_turb && (self.gpu_params.sim_time_s - target_time).abs() > 1e-7)
+            {
                 self.gpu_params.inlet_ramp = target_ramp;
+                self.gpu_params.sim_time_s = target_time;
                 self.queue
                     .write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&self.gpu_params));
             }
@@ -749,7 +1040,6 @@ impl GpuSolver {
                 cpass.set_bind_group(0, bg, &[]);
                 cpass.dispatch_workgroups(wx, wy, wz);
             }
-            // 6 GPU-resident Heavy-Ball CHT + Fluid thermal substeps (even count -> latest T stays in temp_a_buf!)
             if self.scaling.thermal_enabled {
                 for sub in 0..6 {
                     let t_bg = if sub % 2 == 0 {
@@ -880,8 +1170,13 @@ impl GpuSolver {
             );
         }
 
-        self.fields.aero_force_n =
-            estimate_surface_aero_force(&self.grid, &self.scaling, &self.fields);
+        self.fields.aero_force_n = integrate_aero_surface_forces(
+            &self.grid,
+            &self.scaling,
+            &self.fields.velocity,
+            &self.fields.pressure_pa,
+        )
+        .unwrap_or_else(|| estimate_surface_aero_force(&self.grid, &self.scaling, &self.fields));
         update_air_age_from_velocity(&self.grid, &self.scaling, &mut self.fields, 3);
 
         if v2 > 1e-18 {
@@ -892,8 +1187,7 @@ impl GpuSolver {
     }
 }
 
-/// Integrates exact Gauss normal pressure force + near-wall Werner-Wengle viscous skin-friction shear
-/// over all interior solid parts (`part_index != u16::MAX`).
+/// Fallback voxel-boundary force integrator used only when `grid.aero_patches` is empty.
 fn estimate_surface_aero_force(
     grid: &VoxelGrid,
     scaling: &LatticeScaling,
@@ -916,7 +1210,9 @@ fn estimate_surface_aero_force(
         for iy in 1..ny.saturating_sub(1) {
             for ix in 1..nx.saturating_sub(1) {
                 let idx = grid.idx(ix, iy, iz);
-                if grid.cell_type[idx] != CELL_SOLID || grid.part_index[idx] == u16::MAX {
+                if (grid.cell_type[idx] != CELL_SOLID && grid.cell_type[idx] != CELL_MOVING_WALL)
+                    || grid.part_index[idx] == u16::MAX
+                {
                     continue;
                 }
                 let mut exposed_cnt = 0u32;
@@ -933,7 +1229,6 @@ fn estimate_surface_aero_force(
                 if exposed_cnt == 0 {
                     continue;
                 }
-                // De-staircase surface area factor for tangential shear (`1/sqrt(k)` on corner voxels)
                 let shear_area = area / (exposed_cnt as f64).sqrt();
 
                 for &(ox, oy, oz, axis, push_sign) in &faces {
@@ -946,10 +1241,8 @@ fn estimate_surface_aero_force(
                     if nb_ct == CELL_SOLID || nb_ct == CELL_MOVING_WALL {
                         continue;
                     }
-                    // 1. Exact normal pressure projection (Gauss divergence theorem on voxel boundary)
                     force[axis] += (fields.pressure_pa[nb] as f64) * area * push_sign;
 
-                    // 2. Tangential viscous skin-friction shear stress
                     let mut v_t = fields.velocity[nb];
                     v_t[axis] = 0.0;
                     let spd_t = (v_t[0] * v_t[0] + v_t[1] * v_t[1] + v_t[2] * v_t[2]).sqrt();

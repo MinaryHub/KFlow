@@ -1439,14 +1439,15 @@ impl KFlowApp {
             self.refresh_line_rake();
         }
         self.geom_dirty = true;
+        let ratio = if res.amr_levels_used >= 2 { "4:1" } else { "2:1" };
         let info = if ko {
             format!(
-                "✓ 2:1 국소 정밀 격자 반영됨 ({}×{}×{}, Δx = {:.2} mm, |u|_max = {:.2} m/s)",
+                "✓ {ratio} Lagrava 국소 정밀 격자 반영됨 ({}×{}×{}, Δx = {:.2} mm, |u|_max = {:.2} m/s)",
                 res.fine_dims[0], res.fine_dims[1], res.fine_dims[2], res.fine_dx_mm, res.fine_max_speed_m_s
             )
         } else {
             format!(
-                "✓ 2:1 ROI Focus applied ({}×{}×{}, Δx = {:.2} mm, |u|_max = {:.2} m/s)",
+                "✓ {ratio} Lagrava ROI Focus applied ({}×{}×{}, Δx = {:.2} mm, |u|_max = {:.2} m/s)",
                 res.fine_dims[0], res.fine_dims[1], res.fine_dims[2], res.fine_dx_mm, res.fine_max_speed_m_s
             )
         };

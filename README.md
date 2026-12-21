@@ -6,14 +6,22 @@
 
 ## 핵심 기능
 
-### 1. 수주 납품급 3D 유체·복합열전달(CFD/CHT) 솔버 (`crates/kflow-solver`, v1.0)
-- **FP16S 반정밀도 GPU 가속 & 3차 RR-LBM**: `pack2x16float` shifted FP16(`10 × u32`/cell, **VRAM 47.4% 절감**) + `Contract` 초고밀도 격자(184셀) + **3차 Recursive-Regularized LBM (`RR-LBM`)** + **WALE SGS LES 난류** + **Bouzidi 2차 곡면 보간** + **Werner-Wengle 벽함수** + **무반사 특성 출구(`CBC`)**
-- **100% GPU 상주형 3D 고체-유체 복합열전달 (`CHT`)**: WGSL GPU & Rayon CPU 양쪽에서 고체 열전도(`k [W/m·K]`: 구리 C1100, Al 6061, 실리콘, FR-4 등) + 발열량(`W`: `65W CPU`, `180W GPU`, `30W 배터리` 원클릭 프리셋) + Robin 대류 경계 + Heavy-Ball 2차 가속 완화를 직접 해석하고 열저항 `R_th [°C/W]` 산출
-- **연성 2:1 국소 정밀 격자 (`ROI Auto-Focus`) & 비방수 CAD 자동 치유**: 전체 유동장을 경계로 삼아 부품·후류 주변만 2배 조밀한 격자로 재해석하며, 미세 CAD 핀홀 자동 치유 및 개방형 배관/덕트 포트 자동 감지 → **2클릭 입·출구 캡 스냅** 지원
-- **실무 경계조건 & 상용 팬 데이터시트**: 현장 유량 단위(`CMH`, `CFM`, `L/min`, `m³/s`, `kg/s`), 대기경계층(`ABL`) 고도별 풍속 프로파일, 이동 지면(`MovingWall`), 다점 스톨 P-Q 팬 데이터시트 + 나선형 스월(`ω × r`), 이방성 Darcy-Forchheimer 다공성 필터(`porous_inertial_c2`)
-- **자유표면 다상 유동 (3D VOF + CSF) & 실내 CO₂ 환기 (IAQ)**: MULES 보존형 VOF(`α ∈ [0, 1]`) 자유표면 추적 및 CO₂(ppm)·공기 연령(`τ`)·환기 횟수(`ACH`)·정체 구역(`Dead-zone %`) 자동 판정
-- **3D 병목 핀 · 자동 설계 최적화 · 원클릭 납품 보고서**: 3D 뷰포트 위 Top-3 병목 진단 핀, 물리 기반 백그라운드 **자동 설계 개선안 탐색(`Auto-Design Optimizer`)**, 부품별 **6자유도 하중·모멘트·CoP**, **다중 토출구 유량 분배율 표**, 밸브 **`Cv`/`Kv`**, **QA 품질 등급(`A`~`C`)**, 4각도 3D 렌더링·인라인 SVG 차트가 내장된 단일 파일 **고객 납품용 HTML5 / A4 인쇄 PDF 보고서**
-- **백그라운드 파라메트릭 스윕 · GCI 격자 독립성 · `.kflow` 체크포인트**: Roache GCI(%) 3단계 격자 독립성 검증 및 압축 체크포인트 즉시 저장/복원
+### 1. 초정밀 이중 엔진 3D 유체·복합열전달(CFD/CHT) 솔버 (`crates/kflow-solver`)
+- **이중 정밀도 GPU/CPU 엔진 (`D3Q19 FP16S` 고속 모드 & `D3Q27 Cumulant FP32` 초정밀 모드)**:
+  - **균형 고속 모드(`Balanced`)**: `pack2x16float` shifted FP16(`10 × u32`/cell, **VRAM 47.4% 절감**) + **3차 Recursive-Regularized LBM (`RR-LBM`)**
+  - **학술·수주 검증 초정밀 모드(`HighPrecisionFp32`)**: **27방향 분리형 1D Chimera `D3Q27 Parametrized Cumulant LBM` (Geier et al. 2015) + 단정밀도 `FP32`** — 비클램프 분자 점성($\tau_0 \ge 0.5000005$, **$Re > 10^7$** 무발산), 100% 갈릴레이 불변성·격자 등방성 달성 (WGSL GPU & Rayon CPU 완전 동기화)
+- **서브복셀 곡면 기하 & 무비대화 박판(`Cut-Link`) & 탈계단화 표면적분**:
+  - **`FlatBvh` (`O(N log N)`) + 26방향 정확 광선 교차(`link_q`) + 2차 Quadratic Bouzidi (`O(Δx²)`)**: 50만+ 폴리곤 CAD 메쉬도 계단화 폴백 없이 곡면 경계층을 2차 정확도로 복원
+  - **두께 비대화 0% 박판 배플/핀(`thin_baffle`, `cut_links`)**: 격자 크기(`Δx`)보다 얇은 0.2mm 방열핀·가이드 베인도 유로를 막지 않고 100% 무누설 링크 차단으로 해석
+  - **탈계단화(`De-Staircased`) 실제 CAD 표면 6자유도 공력 적분**: 복셀 계단 면적 오차(`4/π ≈ +27.3%`)를 원천 제거하여 원기둥·구·3D 메쉬 항력(`Cd`)·양력(`Cl`)·토크(`N·m`) 정밀 산출
+- **2차 정확도 TVD 스칼라 수송 & 고정밀 3D 복합열전달 (`CHT`)**:
+  - **2차 Van Leer TVD 이류** + **Kader (1981) 보편 열벽함수 $T^+(y^+, Pr)$** + **스테판-볼츠만 표면 복사($\varepsilon \sigma (T_s^4 - T_{\text{amb}}^4)$)** + **이종 부품 간 접촉 열저항(`TIM` `[°C·cm²/W]`)** + **온도 의존 유체 물성 $\nu(T), k_f(T)$ (Sutherland / NIST)**
+- **양방향 응력 보존 다단계 `2:1` / `4:1` Lagrava AMR & 실형상 3D 블레이드 회전(`RotatingZoneMrf`)**:
+  - **Lagrava et al. (2012) 비평형 응력 텐서($\Pi^{(1)}$) 복원 + `2×2×2` 체적 제한 양방향 커플링**으로 관심 영역(ROI)을 `2:1` 또는 `4:1` 다단계 중첩 격자로 정밀 해석
+  - **`RotatingZoneMrf` 다중 회전 좌표계**: 회전 영역 내부의 실제 3D CAD 임펠러/팬 블레이드를 지정 `RPM`으로 회전($\mathbf{u}_w = \boldsymbol{\omega}\times\mathbf{r}$ + 코리올리 선회력)시키고 **로터 축 토크(`N·m`) 및 축동력(`W`)** 산출
+- **계면 압축형 `THINC/SW` VOF 자유표면 · 합성 난류 유입 · 프로브 FFT 주파수(`St`) · 8종 정량 V&V 벤치마크**:
+  - 다차원 대수적 계면 압축 **`THINC/SW` ($\beta = 1.35$) VOF** + `3×3×3` 평활 CSF 곡률 표면장력, Kraichnan 무발산 합성 난류 유입(`Tu %`), 출구 무반사 점성 스펀지 + LODI 특성 경계, 가상 센서 **FFT 와류 방출 주파수(`Hz`)·스트로할 수(`St`)·`±95% CI`**, **8종 학술·문헌 정량 V&V 벤치마크(`kflowc validate`) 100% 자동 통과**
+- **3D 병목 핀 · 자동 설계 최적화 · 원클릭 납품 보고서 · `.kflow` 체크포인트**: 3D 뷰포트 Top-3 병목 진단 핀, **자동 설계 개선안 탐색(`Auto-Design Optimizer`)**, Roache GCI(%) 3단계 격자 독립성 검증, 단일 파일 **고객 납품용 HTML5 / A4 PDF 보고서**
 
 ### 2. 실무·초보자 겸용 6단계 가이드 UI & 스튜디오 3D 시각화 (`apps/kflow`)
 - **원클릭 6종 순수 유체 프리셋**:
