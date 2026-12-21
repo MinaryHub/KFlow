@@ -4,7 +4,10 @@
 use std::path::Path;
 
 use kflow_kreate::read_kreate_or_cad_file;
-use kflow_model::{list_presets, preset_by_id, GridPreset, Language, Project, SolverBackendPref};
+use kflow_model::{
+    list_presets, preset_by_id, GridPreset, Language, Project, SolverBackendPref,
+    SolverPrecisionMode,
+};
 use kflow_render::{render_headless_png, OrbitCamera, ViewportSettings};
 use kflow_solver::{
     encode_png_base64, export_client_html_report, export_grid_study_csv, export_markdown_report,
@@ -26,7 +29,7 @@ fn print_help() {
            kflowc validate [--report <OUT.md>]\n\
            kflowc update [--check] [--force]\n\
            kflowc run [--preset <ID> | --file <PATH>] [--steps <N>] [--grid fast|standard|fine|ultra|contract]\n\
-                      [--cpu] [--field velocity|mean_velocity|pressure|vorticity|q_criterion|vel_rms|wss|y_plus|nut|air_age|liquid_alpha|species_ppm|temperature]\n\
+                      [--precision balanced|high] [--cpu] [--field velocity|mean_velocity|pressure|vorticity|q_criterion|vel_rms|wss|y_plus|nut|air_age|liquid_alpha|species_ppm|temperature]\n\
                       [--vectors] [--no-contours] [--save <OUT.kflow>] [--vti <OUT.vti>] [--vtk <OUT.vtk>] [--csv <OUT.csv>] [--report <OUT.md>] [--html-report <OUT.html>] [--png <OUT.png>]\n\
            kflowc sweep [--preset <ID> | --file <PATH>] --param <inlet_velocity|fan_pressure|porous_resistance|altitude_m>\n\
                         --values <v1,v2,...> [--steps <N>] [--full-grid] [--csv <OUT.csv>]\n\
@@ -96,6 +99,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     let mut file_path: Option<String> = None;
     let mut steps = 160usize;
     let mut grid_override: Option<GridPreset> = None;
+    let mut precision_override: Option<SolverPrecisionMode> = None;
     let mut force_cpu = false;
     let mut out_save: Option<String> = None;
     let mut out_vti: Option<String> = None;
@@ -128,6 +132,16 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
                     "ultra" => GridPreset::Ultra,
                     "contract" => GridPreset::Contract,
                     _ => GridPreset::Standard,
+                });
+            }
+            "--precision" => {
+                let pm = it.next().ok_or("--precision needs balanced|high")?;
+                precision_override = Some(match pm.to_ascii_lowercase().as_str() {
+                    "high" | "fp32" | "d3q27" | "cumulant" => {
+                        SolverPrecisionMode::HighPrecisionFp32
+                    }
+                    "balanced" | "fp16" | "d3q19" => SolverPrecisionMode::Balanced,
+                    other => return Err(format!("unknown --precision `{other}` (expected balanced|high)")),
                 });
             }
             "--cpu" => force_cpu = true,
@@ -178,6 +192,9 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         project.domain.grid_preset = gp;
         restored_ckpt = None;
     }
+    if let Some(pm) = precision_override {
+        project.domain.precision_mode = pm;
+    }
     if force_cpu {
         project.domain.backend_pref = SolverBackendPref::Cpu;
     }
@@ -189,11 +206,12 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         println!("[KFlow] Restored checkpoint at step {step0}");
     }
     println!(
-        "[KFlow] Project: {} | Grid: {:?} ({:.2} mm) | Backend: {} | Turb: {:?}",
+        "[KFlow] Project: {} | Grid: {:?} ({:.2} mm) | Backend: {} | Tier: {} | Turb: {:?}",
         project.name,
         engine.grid().dims,
         engine.grid().dx * 1000.0,
         engine.backend_label(),
+        project.domain.precision_mode.label(false),
         project.domain.turbulence
     );
 
@@ -225,6 +243,12 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         sum.peak_species_ppm,
         sum.liquid_volume_liters,
     );
+    if sum.mrf_torque_nm > 1e-5 {
+        println!(
+            "  [MRF Rotor] Torque: {:.4} N*m | Shaft Power: {:.2} W",
+            sum.mrf_torque_nm, sum.mrf_shaft_power_w
+        );
+    }
 
     if let Some(sp) = out_save {
         save_checkpoint_file(Path::new(&sp), &project, &engine)?;

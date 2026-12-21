@@ -65,8 +65,28 @@ pub fn parts_from_document(
             .map(|c| [c[0], c[1], c[2]])
             .collect();
 
-        let role = infer_role_from_name(&obj.name);
+        let mut role = infer_role_from_name(&obj.name);
+        if let PartRole::RotatingZoneMrf { axis, center, rpm } = &mut role {
+            let lo_hi = PartShape::TriMesh {
+                vertices: vertices.clone(),
+                indices: indices.clone(),
+                source_label: String::new(),
+            }
+            .bounds();
+            *center = [
+                0.5 * (lo_hi.0[0] + lo_hi.1[0]),
+                0.5 * (lo_hi.0[1] + lo_hi.1[1]),
+                0.5 * (lo_hi.0[2] + lo_hi.1[2]),
+            ];
+            let _ = (axis, rpm);
+        }
         let thermal = infer_thermal_from_name(&obj.name);
+        let lower_name = obj.name.to_ascii_lowercase();
+        let thin_baffle = lower_name.contains("baffle")
+            || lower_name.contains("vane")
+            || lower_name.contains("fin_sheet")
+            || obj.name.contains("배플")
+            || obj.name.contains("박판");
         parts.push(ScenePart {
             id: next_id,
             name: obj.name.clone(),
@@ -80,6 +100,9 @@ pub fn parts_from_document(
             thermal,
             fan_curve_pts: Vec::new(),
             porous_inertial_c2: [0.0; 3],
+            emissivity: 0.85,
+            contact_resistance_cm2_kw: 0.0,
+            thin_baffle,
         });
         next_id += 1;
     }
@@ -91,11 +114,18 @@ pub fn parts_from_document(
 }
 
 /// Smart-infers fluid CFD role from Kreate object naming conventions
-/// (e.g. `"Axial_Fan"`, `"Supply_Inlet"`, `"Exhaust_Vent"`, `"Porous_Filter"`, `"Water_Tank"`, `"CO2_Source"`),
+/// (e.g. `"Axial_Fan"`, `"MRF_Zone"`, `"Supply_Inlet"`, `"Exhaust_Vent"`, `"Porous_Filter"`, `"Water_Tank"`, `"CO2_Source"`),
 /// defaulting to an impermeable `SolidObstacle`.
 fn infer_role_from_name(name: &str) -> PartRole {
     let lower = name.to_ascii_lowercase();
 
+    if lower.contains("mrf") || lower.contains("rotor_zone") || name.contains("회전영역") {
+        return PartRole::RotatingZoneMrf {
+            axis: [1.0, 0.0, 0.0],
+            center: [0.0, 0.0, 0.0],
+            rpm: 3000.0,
+        };
+    }
     if lower.contains("exhaust") || lower.contains("outlet") || name.contains("배기") {
         return PartRole::ExhaustVent { gauge_pa: 0.0 };
     }

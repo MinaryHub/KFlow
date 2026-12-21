@@ -7,8 +7,8 @@ use kflow_model::{
     altitude_density_factor, builtin_fan_datasheets, builtin_fluids, builtin_solids,
     builtin_thermal_presets, find_solid, help_topic, list_presets, parse_quantity, AblTerrain,
     FaceBoundary, FaceId, FlowDirection, FlowRateUnit, GridPreset, Language, PartRole, PartShape,
-    PartThermal, Project, QuantityKind, SimulationGoal, SolverBackendPref, TurbulenceModel,
-    WarningSeverity,
+    PartThermal, Project, QuantityKind, SimulationGoal, SolverBackendPref, SolverPrecisionMode,
+    TurbulenceModel, WarningSeverity,
 };
 use kflow_render::{OrbitCamera, PartShadeMode, SliceAxis, ViewportSettings};
 use kflow_solver::{
@@ -2187,10 +2187,21 @@ fn draw_viewport_3d_labels(
             if let Some(uv) = camera.project_to_uv(pr.probe.position, aspect) {
                 let px = rect.left() + uv[0] * rect.width();
                 let py = rect.top() + uv[1] * rect.height() - 18.0;
-                let text = format!(
-                    "{}: {:.2} m/s ({:.1} Pa)",
-                    pr.name, pr.probe.speed, pr.probe.pressure_pa
-                );
+                let text = if pr.dominant_freq_hz > 0.0 {
+                    format!(
+                        "{}: {:.2} m/s ({:.1} Pa · {:.1}Hz St={:.3})",
+                        pr.name,
+                        pr.probe.speed,
+                        pr.probe.pressure_pa,
+                        pr.dominant_freq_hz,
+                        pr.strouhal_number
+                    )
+                } else {
+                    format!(
+                        "{}: {:.2} m/s ({:.1} Pa)",
+                        pr.name, pr.probe.speed, pr.probe.pressure_pa
+                    )
+                };
                 let galley = painter.layout_no_wrap(
                     text,
                     egui::FontId::monospace(11.0),
@@ -3926,16 +3937,19 @@ fn draw_step_model_kreate(
             if ui.button(if ko { "+ 가이드 배플" } else { "+ Guide Baffle" }).clicked() {
                 let c = project.domain.center();
                 let s = (project.domain.size()[0] * 0.12).max(0.01);
-                project.add_part(
+                let bid = project.add_part(
                     if ko { "유동 가이드 배플" } else { "Flow Guide Baffle" },
                     PartShape::Box {
-                        min: [c[0] - s * 0.15, c[1] - s, c[2] - s * 0.5],
-                        max: [c[0] + s * 0.15, c[1] + s, c[2] + s * 0.5],
+                        min: [c[0] - s * 0.03, c[1] - s, c[2] - s * 0.5],
+                        max: [c[0] + s * 0.03, c[1] + s, c[2] + s * 0.5],
                     },
                     PartRole::SolidObstacle {
                         color_rgb: [0.45, 0.54, 0.66],
                     },
                 );
+                if let Some(bp) = project.parts.iter_mut().find(|p| p.id == bid) {
+                    bp.thin_baffle = true;
+                }
                 actions.push(UiAction::RebuildSolver);
             }
             if ui.button(if ko { "+ 축류팬 (P-Q)" } else { "+ Axial Fan" }).clicked() {
@@ -3959,6 +3973,26 @@ fn draw_step_model_kreate(
                         max_pressure_pa: 85.0,
                         max_flow_m3s: 0.035,
                         rpm: 3600.0,
+                    },
+                );
+                actions.push(UiAction::RebuildSolver);
+            }
+            if ui.button(if ko { "+ MRF 회전영역" } else { "+ MRF Rotor Zone" }).clicked() {
+                let sz = project.domain.size();
+                let c = project.domain.center();
+                let rad = (sz[1].min(sz[2]) * 0.34).max(0.015);
+                let thick = (sz[0] * 0.16).max(0.012);
+                project.add_part(
+                    if ko { "MRF 실형상 블레이드 회전영역" } else { "MRF Real-Blade Rotating Zone" },
+                    PartShape::Cylinder {
+                        center_a: [c[0] - 0.5 * thick, c[1], c[2]],
+                        center_b: [c[0] + 0.5 * thick, c[1], c[2]],
+                        radius: rad,
+                    },
+                    PartRole::RotatingZoneMrf {
+                        axis: [1.0, 0.0, 0.0],
+                        center: c,
+                        rpm: 2400.0,
                     },
                 );
                 actions.push(UiAction::RebuildSolver);
@@ -4069,7 +4103,7 @@ fn draw_step_fluid_domain(
     });
 
     ui.add_space(6.0);
-    card(ui, pal, if ko { "📐 계산 격자 & GPU 가속 (FP16 고해상도)" } else { "📐 Grid Resolution & FP16 GPU" }, None, state, |ui, _| {
+    card(ui, pal, if ko { "📐 계산 격자 & 초정밀 물리 엔진 (FP16 / D3Q27 FP32)" } else { "📐 Grid Resolution & Dual-Precision Solver" }, None, state, |ui, _| {
         for gp in [
             GridPreset::Fast,
             GridPreset::Standard,
@@ -4100,17 +4134,52 @@ fn draw_step_fluid_domain(
             .color(pal.accent),
         );
 
+        ui.add_space(5.0);
+        ui.label(
+            RichText::new(if ko {
+                "솔버 수치 정밀도 등급 (Precision Tier)"
+            } else {
+                "Solver Numerical Precision Tier"
+            })
+            .strong()
+            .size(11.5),
+        );
+        for pm in [
+            SolverPrecisionMode::Balanced,
+            SolverPrecisionMode::HighPrecisionFp32,
+        ] {
+            if ui
+                .radio_value(&mut project.domain.precision_mode, pm, pm.label(ko))
+                .changed()
+            {
+                dirty = true;
+            }
+        }
+
         ui.add_space(4.0);
         dirty |= ui
             .checkbox(
                 &mut project.domain.auto_focus_mesh,
                 if ko {
-                    "🔍 주요 부품/후류 2:1 국소 정밀 격자 자동 적용"
+                    "🔍 주요 부품/후류 국소 정밀 격자 자동 적용"
                 } else {
-                    "🔍 2:1 Local ROI Auto-Focus Mesh around CAD & Wake"
+                    "🔍 Local ROI Auto-Focus Mesh around CAD & Wake"
                 },
             )
             .changed();
+        ui.horizontal(|ui| {
+            ui.label(if ko { "국소 AMR 배율:" } else { "Local AMR Ratio:" });
+            dirty |= ui
+                .selectable_value(&mut project.domain.amr_levels, 1, "2:1 (1-Level)")
+                .changed();
+            dirty |= ui
+                .selectable_value(
+                    &mut project.domain.amr_levels,
+                    2,
+                    if ko { "4:1 (2-Level Lagrava)" } else { "4:1 (2-Level)" },
+                )
+                .changed();
+        });
         dirty |= ui
             .checkbox(
                 &mut project.domain.auto_heal_cad,
@@ -4122,6 +4191,28 @@ fn draw_step_fluid_domain(
             )
             .changed();
 
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(if ko { "출구 무반사 스펀지:" } else { "Outlet Sponge:" });
+            dirty |= ui
+                .add(
+                    egui::DragValue::new(&mut project.domain.outlet_sponge_cells)
+                        .speed(0.2)
+                        .range(0..=10)
+                        .suffix(if ko { " 셀" } else { " cells" }),
+                )
+                .changed();
+            ui.label(if ko { "유입 난류강도 Tu:" } else { "Inlet Tu:" });
+            dirty |= ui
+                .add(
+                    egui::DragValue::new(&mut project.domain.inlet_turbulence_pct)
+                        .speed(0.2)
+                        .range(0.0..=25.0)
+                        .suffix(" %"),
+                )
+                .changed();
+        });
+
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             ui.label(if ko { "연산 백엔드" } else { "Backend" });
@@ -4129,7 +4220,11 @@ fn draw_step_fluid_domain(
                 .radio_value(
                     &mut project.domain.backend_pref,
                     SolverBackendPref::AutoGpu,
-                    "GPU (FP16S wgpu)",
+                    if project.domain.precision_mode == SolverPrecisionMode::HighPrecisionFp32 {
+                        "GPU (D3Q27 FP32 wgpu)"
+                    } else {
+                        "GPU (D3Q19 FP16S wgpu)"
+                    },
                 )
                 .changed()
             {
@@ -4513,6 +4608,7 @@ fn draw_step_boundary_flow(
                             let cur_is_solid = matches!(part.role, PartRole::SolidObstacle { .. });
                             let cur_is_fan = matches!(part.role, PartRole::SupplyFan { .. });
                             let cur_is_axial = matches!(part.role, PartRole::AxialFan { .. });
+                            let cur_is_mrf = matches!(part.role, PartRole::RotatingZoneMrf { .. });
                             let cur_is_exhaust = matches!(part.role, PartRole::ExhaustVent { .. });
                             let cur_is_porous = matches!(part.role, PartRole::PorousFilter { .. });
                             let cur_is_liquid = matches!(part.role, PartRole::LiquidRegion);
@@ -4545,6 +4641,28 @@ fn draw_step_boundary_flow(
                                     max_pressure_pa: 85.0,
                                     max_flow_m3s: 0.035,
                                     rpm: 3600.0,
+                                };
+                                dirty = true;
+                            }
+                            if ui
+                                .selectable_label(cur_is_mrf, if ko { "MRF회전" } else { "MRF" })
+                                .on_hover_text(if ko {
+                                    "내부에 포함된 실형상 3D 블레이드(고체)를 지정 RPM으로 실제 회전시켜 후류 선회와 토크(N·m)를 해석합니다"
+                                } else {
+                                    "Spins enclosed real 3D CAD rotor blades at RPM with Coriolis frame turning and shaft torque output"
+                                })
+                                .clicked()
+                            {
+                                let (blo, bhi) = part.shape.bounds();
+                                let c = [
+                                    0.5 * (blo[0] + bhi[0]),
+                                    0.5 * (blo[1] + bhi[1]),
+                                    0.5 * (blo[2] + bhi[2]),
+                                ];
+                                part.role = PartRole::RotatingZoneMrf {
+                                    axis: [1.0, 0.0, 0.0],
+                                    center: c,
+                                    rpm: 2400.0,
                                 };
                                 dirty = true;
                             }
@@ -4602,6 +4720,16 @@ fn draw_step_boundary_flow(
                                         }
                                     }
                                 });
+                                dirty |= ui
+                                    .checkbox(
+                                        &mut part.thin_baffle,
+                                        if ko {
+                                            "박판 배플·핀 (두께 비대화 0% Cut-Link 무누설 벽)"
+                                        } else {
+                                            "Zero-Bloat Thin Baffle / Fin Sheet (Cut-Link Wall)"
+                                        },
+                                    )
+                                    .changed();
 
                                 // Beginner & Expert 1-Click CHT Thermal Component & Solid Material Selector
                                 ui.add_space(4.0);
@@ -4656,6 +4784,8 @@ fn draw_step_boundary_flow(
                                                 );
                                                 if ui.selectable_label(false, lbl).clicked() {
                                                     project.domain.thermal_enabled = true;
+                                                    let m = find_solid(tp.material_id);
+                                                    part.emissivity = m.default_emissivity;
                                                     part.thermal = PartThermal::PowerWatts {
                                                         watts: tp.watts,
                                                         material_id: tp.material_id.to_string(),
@@ -4672,6 +4802,7 @@ fn draw_step_boundary_flow(
                                                 );
                                                 if ui.selectable_label(false, lbl).clicked() {
                                                     project.domain.thermal_enabled = true;
+                                                    part.emissivity = sm.default_emissivity;
                                                     part.thermal = PartThermal::ConductingSolid {
                                                         material_id: sm.id.to_string(),
                                                     };
@@ -4724,6 +4855,7 @@ fn draw_step_boundary_flow(
                                                             .clicked()
                                                         {
                                                             *material_id = sm.id.to_string();
+                                                            part.emissivity = sm.default_emissivity;
                                                             dirty = true;
                                                         }
                                                     }
@@ -4744,6 +4876,31 @@ fn draw_step_boundary_flow(
                                         });
                                     }
                                     _ => {}
+                                }
+                                if project.domain.thermal_enabled
+                                    || !matches!(part.thermal, PartThermal::DefaultRole)
+                                {
+                                    ui.horizontal(|ui| {
+                                        ui.label(if ko { "방사율 ε:" } else { "Emissivity ε:" });
+                                        dirty |= ui
+                                            .add(
+                                                egui::DragValue::new(&mut part.emissivity)
+                                                    .speed(0.01)
+                                                    .range(0.0..=1.0),
+                                            )
+                                            .changed();
+                                        ui.label(if ko { "접촉저항 TIM:" } else { "TIM R_c:" });
+                                        dirty |= ui
+                                            .add(
+                                                egui::DragValue::new(
+                                                    &mut part.contact_resistance_cm2_kw,
+                                                )
+                                                .speed(0.1)
+                                                .range(0.0..=50.0)
+                                                .suffix(" °C·cm²/W"),
+                                            )
+                                            .changed();
+                                    });
                                 }
                             }
                             PartRole::SupplyFan { velocity } => {
@@ -4823,6 +4980,54 @@ fn draw_step_boundary_flow(
                                         dirty = true;
                                     }
                                 });
+                            }
+                            PartRole::RotatingZoneMrf { axis, center, rpm } => {
+                                ui.horizontal(|ui| {
+                                    ui.label("RPM:");
+                                    dirty |= ui
+                                        .add(
+                                            egui::DragValue::new(rpm)
+                                                .speed(50.0)
+                                                .range(-60_000.0..=60_000.0),
+                                        )
+                                        .changed();
+                                    ui.label(if ko { "회전축:" } else { "Axis:" });
+                                    for (lbl, ax) in [
+                                        ("+X", [1.0f32, 0.0, 0.0]),
+                                        ("+Y", [0.0, 1.0, 0.0]),
+                                        ("+Z", [0.0, 0.0, 1.0]),
+                                    ] {
+                                        if ui.small_button(lbl).clicked() {
+                                            *axis = ax;
+                                            dirty = true;
+                                        }
+                                    }
+                                });
+                                let mut rc_mm = [
+                                    center[0] * 1000.0,
+                                    center[1] * 1000.0,
+                                    center[2] * 1000.0,
+                                ];
+                                let mut c_ch = false;
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(if ko { "축 중심(mm)" } else { "Hub(mm)" })
+                                            .size(11.0),
+                                    );
+                                    c_ch |= ui
+                                        .add(egui::DragValue::new(&mut rc_mm[0]).speed(0.5).prefix("X:"))
+                                        .changed();
+                                    c_ch |= ui
+                                        .add(egui::DragValue::new(&mut rc_mm[1]).speed(0.5).prefix("Y:"))
+                                        .changed();
+                                    c_ch |= ui
+                                        .add(egui::DragValue::new(&mut rc_mm[2]).speed(0.5).prefix("Z:"))
+                                        .changed();
+                                });
+                                if c_ch {
+                                    *center = [rc_mm[0] * 1e-3, rc_mm[1] * 1e-3, rc_mm[2] * 1e-3];
+                                    dirty = true;
+                                }
                             }
                             PartRole::ExhaustVent { gauge_pa } => {
                                 ui.horizontal(|ui| {
@@ -5126,6 +5331,26 @@ fn draw_step_physics(
                     )
                     .changed();
             });
+            dirty |= ui
+                .checkbox(
+                    &mut project.domain.thermal_radiation_enabled,
+                    if ko {
+                        "☀ 표면-주위 스테판·볼츠만 복사 열전달 켜기 (εσ(T⁴−T_amb⁴))"
+                    } else {
+                        "☀ Stefan-Boltzmann Surface-to-Ambient Thermal Radiation"
+                    },
+                )
+                .changed();
+            dirty |= ui
+                .checkbox(
+                    &mut project.domain.temp_dependent_fluid,
+                    if ko {
+                        "🌡 온도 의존 유체 점성·열전도도 ν(T), k(T) (Sutherland / NIST)"
+                    } else {
+                        "🌡 Temperature-Dependent Fluid ν(T), k(T) (Sutherland / NIST)"
+                    },
+                )
+                .changed();
         }
     });
 
@@ -5169,14 +5394,21 @@ fn draw_step_run_monitor(
     draw_warm_start_widget(ui, pal, project, summary, actions, ko);
     if !project.domain.multiphase_vof && summary.steps >= 10 {
         ui.add_space(4.0);
+        let is_l2 = project.domain.amr_levels >= 2;
         if ui
             .add_sized(
                 [ui.available_width(), 28.0],
                 egui::Button::new(
-                    RichText::new(if ko {
-                        "🔍 2:1 국소 격자 정밀 집중 실행 (ROI Auto-Focus)"
+                    RichText::new(if is_l2 {
+                        if ko {
+                            "🔍 4:1 다단계 국소 격자 정밀 집중 실행 (Lagrava AMR)"
+                        } else {
+                            "🔍 Run 4:1 Multi-Level Lagrava AMR Refinement"
+                        }
+                    } else if ko {
+                        "🔍 2:1 국소 격자 정밀 집중 실행 (Lagrava AMR)"
                     } else {
-                        "🔍 Run 2:1 Local ROI Auto-Focus Refinement"
+                        "🔍 Run 2:1 Local Lagrava AMR Refinement"
                     })
                     .strong()
                     .color(pal.accent),
@@ -5185,9 +5417,9 @@ fn draw_step_run_monitor(
                 .stroke(Stroke::new(1.0, pal.accent)),
             )
             .on_hover_text(if ko {
-                "전체 도메인 유동장을 경계조건으로 삼아, 부품 근방·후류 관심영역(ROI)만 2배 조밀한 격자로 재해석합니다"
+                "응력 보존형 Lagrava 양방향 커플링으로 부품 근방·후류 관심영역(ROI)을 2:1 또는 4:1 초고밀도 중첩 격자로 정밀 재해석합니다"
             } else {
-                "Couples the coarse outer flow into a 2× finer nested sub-grid around parts & wake"
+                "Stress-conserving Lagrava 2-way nested sub-grid refinement (2:1 or 4:1) around CAD surfaces & wake"
             })
             .clicked()
         {
@@ -5306,7 +5538,7 @@ fn draw_step_run_monitor(
     });
 
     ui.add_space(6.0);
-    card(ui, pal, if ko { "📍 가상 유동 센서 (풍속·압력계)" } else { "📍 Virtual Flow Probes" }, Some("probes"), state, |ui, state| {
+    card(ui, pal, if ko { "📍 가상 유동 센서 (풍속·압력·FFT 주파수)" } else { "📍 Virtual Flow Probes & FFT Spectrum" }, Some("probes"), state, |ui, state| {
         ui.horizontal_wrapped(|ui| {
             if ui
                 .selectable_label(
@@ -5362,6 +5594,20 @@ fn draw_step_run_monitor(
                         );
                     });
                 });
+                if pr.dominant_freq_hz > 0.0 || pr.ci95_half_width > 0.0 {
+                    ui.label(
+                        RichText::new(format!(
+                            "   ↳ FFT f = {:.2} Hz (St = {:.3}) · RMS = {:.3} m/s · ±95%CI {:.3}",
+                            pr.dominant_freq_hz,
+                            pr.strouhal_number,
+                            pr.amplitude_rms,
+                            pr.ci95_half_width
+                        ))
+                        .monospace()
+                        .size(10.5)
+                        .color(pal.accent),
+                    );
+                }
             }
             if probe_history.len() >= 2 {
                 ui.add_space(6.0);
@@ -5576,6 +5822,12 @@ fn draw_step_results(
                 if summary.fan_flow_cfm > 0.05 {
                     row(if ko { "축류팬 작동 풍량" } else { "Axial Fan Flow" }, format!("{:.1} CFM", summary.fan_flow_cfm));
                 }
+                if summary.mrf_torque_nm > 1e-5 {
+                    row(
+                        if ko { "MRF 로터 토크 / 축동력" } else { "MRF Rotor Torque / Power" },
+                        format!("{:.4} N·m / {:.2} W", summary.mrf_torque_nm, summary.mrf_shaft_power_w),
+                    );
+                }
                 if project.domain.multiphase_vof {
                     row(if ko { "VOF 액체 체적" } else { "VOF Liquid Vol" }, format!("{:.3} L", summary.liquid_volume_liters));
                 }
@@ -5594,6 +5846,12 @@ fn draw_step_results(
                 row(if ko { "환기 ACH / 공기연령" } else { "ACH / Air Age" }, format!("{:.1} / {:.1} s", summary.air_changes_per_hour, summary.mean_air_age_s));
                 row(if ko { "정체 구역 (Dead-zone)" } else { "Dead-zone %" }, format!("{:.1} %", summary.dead_zone_pct));
                 row(if ko { "벽면 y+ / 최대 τ_w" } else { "Wall y+ / Max WSS" }, format!("{:.1} / {:.3} Pa", summary.mean_y_plus, summary.max_wss_pa));
+                if !summary.precision_tier_label.is_empty() {
+                    row(
+                        if ko { "솔버 수치 정밀도" } else { "Solver Precision Tier" },
+                        summary.precision_tier_label.clone(),
+                    );
+                }
                 row(if ko { "격자 품질 평가" } else { "Grid Quality" }, if ko { summary.grid_quality_ko.clone() } else { summary.grid_quality_en.clone() });
                 row(if ko { "질량 보존 오차" } else { "Mass Bal. Err" }, format!("{:.1} %", summary.mass_balance_err_pct));
             });
@@ -7609,6 +7867,32 @@ fn draw_easy_sidebar(
                             );
                         });
                         ui.add_space(3.0);
+                    }
+                    ui.add_space(4.0);
+                    let mut hi_prec =
+                        project.domain.precision_mode == SolverPrecisionMode::HighPrecisionFp32;
+                    if ui
+                        .checkbox(
+                            &mut hi_prec,
+                            if ko {
+                                "🎯 학술·수주 검증용 초정밀 물리 엔진 켜기 (D3Q27 Cumulant · FP32)"
+                            } else {
+                                "🎯 High-Precision Verification Engine (D3Q27 Cumulant · FP32)"
+                            },
+                        )
+                        .on_hover_text(if ko {
+                            "27방향 완전 등방성 Cumulant 충돌자 + 단정밀도(FP32) + 2차 곡면 Bouzidi를 활성화해 초고레이놀즈수(Re > 10⁷) 및 항력·박리 오차를 최소화합니다."
+                        } else {
+                            "Enables 27-velocity Parametrized Cumulant LBM + FP32 + Quadratic Bouzidi for ultra-high Re and benchmark-grade accuracy."
+                        })
+                        .changed()
+                    {
+                        project.domain.precision_mode = if hi_prec {
+                            SolverPrecisionMode::HighPrecisionFp32
+                        } else {
+                            SolverPrecisionMode::Balanced
+                        };
+                        dirty = true;
                     }
                 },
             );

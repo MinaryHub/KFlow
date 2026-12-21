@@ -25,6 +25,50 @@ impl FluidMaterial {
     pub fn dynamic_viscosity(&self) -> f32 {
         self.density * self.kinematic_viscosity
     }
+
+    /// Kinematic viscosity ν(T) [m²/s] evaluated at local temperature `temp_c` [°C].
+    pub fn kinematic_viscosity_at_temp(&self, temp_c: f32, ref_temp_c: f32) -> f32 {
+        self.kinematic_viscosity
+            * fluid_viscosity_temp_multiplier(self.density, temp_c, ref_temp_c)
+    }
+}
+
+/// Temperature-dependent kinematic viscosity multiplier `ν(T) / ν(T_ref)`:
+/// - Gases (`ρ < 50 kg/m³`): Isobaric Sutherland's Law `(T/T0)^(5/2) * (T0 + 110.4) / (T + 110.4)`
+/// - Liquids (`ρ ≥ 50 kg/m³`): NIST Vogel-Fulcher-Tammann law `10^(247.8/(T - 140) - 247.8/(T0 - 140))`
+#[inline]
+pub fn fluid_viscosity_temp_multiplier(density: f32, temp_c: f32, ref_temp_c: f32) -> f32 {
+    let t_k = (temp_c + 273.15).clamp(210.0, 900.0);
+    let t0_k = (ref_temp_c + 273.15).clamp(210.0, 900.0);
+    if (t_k - t0_k).abs() < 0.05 {
+        return 1.0;
+    }
+    if density < 50.0 {
+        let s = 110.4f32;
+        let ratio = t_k / t0_k;
+        (ratio * ratio * ratio.sqrt() * (t0_k + s) / (t_k + s)).clamp(0.35, 3.5)
+    } else {
+        let exp_t = 247.8 / (t_k - 140.0).max(45.0);
+        let exp_0 = 247.8 / (t0_k - 140.0).max(45.0);
+        10.0f32.powf(exp_t - exp_0).clamp(0.18, 4.5)
+    }
+}
+
+/// Temperature-dependent fluid molecular thermal conductivity multiplier `k_f(T) / k_f(T_ref)`.
+#[inline]
+pub fn fluid_thermal_cond_temp_multiplier(density: f32, temp_c: f32, ref_temp_c: f32) -> f32 {
+    let t_k = (temp_c + 273.15).clamp(210.0, 900.0);
+    let t0_k = (ref_temp_c + 273.15).clamp(210.0, 900.0);
+    if (t_k - t0_k).abs() < 0.05 {
+        return 1.0;
+    }
+    if density < 50.0 {
+        // Gas thermal conductivity ~ (T / T0)^0.81
+        (t_k / t0_k).powf(0.81).clamp(0.5, 2.5)
+    } else {
+        // Water thermal conductivity rises ~0.19%/K between 10°C and 90°C
+        (1.0 + 0.0019 * (t_k - t0_k)).clamp(0.75, 1.35)
+    }
 }
 
 /// ICAO Standard Atmosphere gas density ratio `ρ(h) / ρ(0)` at altitude `altitude_m` [m].
@@ -99,7 +143,11 @@ pub fn find_fluid(id: &str) -> FluidMaterial {
         .unwrap_or_else(|| builtin_fluids().remove(0))
 }
 
-/// Solid material properties for 3D Conjugate Heat Transfer (CHT) conduction inside solid CAD parts.
+fn default_solid_emissivity() -> f32 {
+    0.82
+}
+
+/// Solid material properties for 3D Conjugate Heat Transfer (CHT) conduction & surface radiation inside solid CAD parts.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SolidMaterial {
     pub id: String,
@@ -111,6 +159,9 @@ pub struct SolidMaterial {
     pub density: f32,
     /// Specific heat capacity `c_p` [J/(kg·K)]
     pub specific_heat_j_kgk: f32,
+    /// Default infrared thermal surface emissivity `ε ∈ [0, 1]` for Stefan-Boltzmann radiation.
+    #[serde(default = "default_solid_emissivity")]
+    pub default_emissivity: f32,
 }
 
 impl SolidMaterial {
@@ -124,67 +175,81 @@ pub fn builtin_solids() -> Vec<SolidMaterial> {
     vec![
         SolidMaterial {
             id: "al_6061".into(),
-            name_ko: "알루미늄 6061 (방열판/하우징, 167 W/m·K)".into(),
-            name_en: "Aluminum 6061 (Heatsink/Chassis, 167 W/m·K)".into(),
+            name_ko: "알루미늄 6061 (양극산화 방열판, 167 W/m·K · ε=0.82)".into(),
+            name_en: "Aluminum 6061 (Anodized Heatsink, 167 W/m·K · ε=0.82)".into(),
             thermal_conductivity_w_mk: 167.0,
             density: 2700.0,
             specific_heat_j_kgk: 896.0,
+            default_emissivity: 0.82,
         },
         SolidMaterial {
             id: "copper".into(),
-            name_ko: "구리 C1100 (히트스프레더/냉각판, 398 W/m·K)".into(),
-            name_en: "Copper C1100 (Coldplate/Spreader, 398 W/m·K)".into(),
+            name_ko: "구리 C1100 (히트스프레더/냉각판, 398 W/m·K · ε=0.15)".into(),
+            name_en: "Copper C1100 (Coldplate/Spreader, 398 W/m·K · ε=0.15)".into(),
             thermal_conductivity_w_mk: 398.0,
             density: 8960.0,
             specific_heat_j_kgk: 385.0,
+            default_emissivity: 0.15,
         },
         SolidMaterial {
             id: "silicon_die".into(),
-            name_ko: "실리콘 반도체 패키지 (CPU/GPU 다이, 130 W/m·K)".into(),
-            name_en: "Silicon Semiconductor Die (130 W/m·K)".into(),
+            name_ko: "실리콘 반도체 패키지 (CPU/GPU 다이, 130 W/m·K · ε=0.70)".into(),
+            name_en: "Silicon Semiconductor Die (130 W/m·K · ε=0.70)".into(),
             thermal_conductivity_w_mk: 130.0,
             density: 2330.0,
             specific_heat_j_kgk: 700.0,
+            default_emissivity: 0.70,
         },
         SolidMaterial {
             id: "steel_304".into(),
-            name_ko: "스테인리스 SUS304 (배관/덕트, 16.2 W/m·K)".into(),
-            name_en: "Stainless Steel 304 (16.2 W/m·K)".into(),
+            name_ko: "스테인리스 SUS304 (배관/덕트, 16.2 W/m·K · ε=0.45)".into(),
+            name_en: "Stainless Steel 304 (16.2 W/m·K · ε=0.45)".into(),
             thermal_conductivity_w_mk: 16.2,
             density: 8000.0,
             specific_heat_j_kgk: 500.0,
+            default_emissivity: 0.45,
         },
         SolidMaterial {
             id: "pcb_fr4".into(),
-            name_ko: "FR-4 PCB 기판 (0.35 W/m·K)".into(),
-            name_en: "FR-4 PCB Substrate (0.35 W/m·K)".into(),
+            name_ko: "FR-4 PCB 기판 (0.35 W/m·K · ε=0.90)".into(),
+            name_en: "FR-4 PCB Substrate (0.35 W/m·K · ε=0.90)".into(),
             thermal_conductivity_w_mk: 0.35,
             density: 1850.0,
             specific_heat_j_kgk: 1100.0,
+            default_emissivity: 0.90,
         },
         SolidMaterial {
             id: "plastic_abs".into(),
-            name_ko: "ABS / 폴리카보네이트 외함 (0.22 W/m·K)".into(),
-            name_en: "ABS / Polycarbonate Enclosure (0.22 W/m·K)".into(),
+            name_ko: "ABS / 폴리카보네이트 외함 (0.22 W/m·K · ε=0.92)".into(),
+            name_en: "ABS / Polycarbonate Enclosure (0.22 W/m·K · ε=0.92)".into(),
             thermal_conductivity_w_mk: 0.22,
             density: 1050.0,
             specific_heat_j_kgk: 1400.0,
+            default_emissivity: 0.92,
         },
         SolidMaterial {
             id: "concrete".into(),
-            name_ko: "건축 콘크리트 / 벽체 (1.4 W/m·K)".into(),
-            name_en: "Architectural Concrete (1.4 W/m·K)".into(),
+            name_ko: "건축 콘크리트 / 벽체 (1.4 W/m·K · ε=0.91)".into(),
+            name_en: "Architectural Concrete (1.4 W/m·K · ε=0.91)".into(),
             thermal_conductivity_w_mk: 1.4,
             density: 2300.0,
             specific_heat_j_kgk: 880.0,
+            default_emissivity: 0.91,
         },
     ]
 }
 
 pub fn find_solid(id: &str) -> SolidMaterial {
+    let canonical = match id {
+        "copper_c1100" | "cu" => "copper",
+        "fr4_pcb" | "fr4" => "pcb_fr4",
+        "silicon" => "silicon_die",
+        "aluminum" | "al" => "al_6061",
+        other => other,
+    };
     builtin_solids()
         .into_iter()
-        .find(|s| s.id == id)
+        .find(|s| s.id == canonical)
         .unwrap_or_else(|| builtin_solids().remove(0))
 }
 

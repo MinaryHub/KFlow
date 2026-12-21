@@ -331,6 +331,29 @@ pub fn execute_on_parts(
                     _ => SolverBackendPref::AutoGpu,
                 };
             }
+            if let Some(pm) = params.get("precision_mode").and_then(Value::as_str) {
+                project.domain.precision_mode = match pm.to_ascii_lowercase().as_str() {
+                    "high" | "high_precision" | "fp32" | "d3q27" | "cumulant" => {
+                        kflow_model::SolverPrecisionMode::HighPrecisionFp32
+                    }
+                    _ => kflow_model::SolverPrecisionMode::Balanced,
+                };
+            }
+            if let Some(sc) = params.get("outlet_sponge_cells").and_then(Value::as_u64) {
+                project.domain.outlet_sponge_cells = (sc as u8).min(12);
+            }
+            if let Some(it) = params.get("inlet_turbulence_pct").and_then(Value::as_f64) {
+                project.domain.inlet_turbulence_pct = (it as f32).clamp(0.0, 25.0);
+            }
+            if let Some(rad) = params.get("thermal_radiation_enabled").and_then(Value::as_bool) {
+                project.domain.thermal_radiation_enabled = rad;
+            }
+            if let Some(tdf) = params.get("temp_dependent_fluid").and_then(Value::as_bool) {
+                project.domain.temp_dependent_fluid = tdf;
+            }
+            if let Some(al) = params.get("amr_levels").and_then(Value::as_u64) {
+                project.domain.amr_levels = (al as u8).clamp(1, 2);
+            }
             if params
                 .get("auto_fit_bounds")
                 .and_then(Value::as_bool)
@@ -344,6 +367,7 @@ pub fn execute_on_parts(
                 "grid_dims": engine.grid().dims,
                 "cell_size_mm": engine.grid().dx * 1000.0,
                 "backend": engine.backend_label(),
+                "precision_mode": format!("{:?}", project.domain.precision_mode),
                 "fluid_density_kg_m3": project.domain.fluid().density,
             }))
         }
@@ -445,6 +469,15 @@ pub fn execute_on_parts(
             if let Some(vis) = params.get("visible").and_then(Value::as_bool) {
                 part.visible = vis;
             }
+            if let Some(eps) = params.get("emissivity").and_then(Value::as_f64) {
+                part.emissivity = (eps as f32).clamp(0.0, 1.0);
+            }
+            if let Some(tim) = params.get("contact_resistance_cm2_kw").and_then(Value::as_f64) {
+                part.contact_resistance_cm2_kw = (tim as f32).clamp(0.0, 50.0);
+            }
+            if let Some(tb) = params.get("thin_baffle").and_then(Value::as_bool) {
+                part.thin_baffle = tb;
+            }
             if params.get("translate").is_some() {
                 let d = parse_vec3(params.get("translate"), [0.0; 3]);
                 part.shape.translate(d);
@@ -462,6 +495,12 @@ pub fn execute_on_parts(
             }
 
             if let Some(role_kind) = params.get("role").and_then(Value::as_str) {
+                let (blo, bhi) = part.shape.bounds();
+                let default_center = [
+                    0.5 * (blo[0] + bhi[0]),
+                    0.5 * (blo[1] + bhi[1]),
+                    0.5 * (blo[2] + bhi[2]),
+                ];
                 part.role = match role_kind {
                     "supply_fan" => PartRole::SupplyFan {
                         velocity: parse_vec3(params.get("velocity"), [2.0, 0.0, 0.0]),
@@ -477,6 +516,11 @@ pub fn execute_on_parts(
                             .and_then(Value::as_f64)
                             .unwrap_or(0.035) as f32,
                         rpm: params.get("rpm").and_then(Value::as_f64).unwrap_or(3600.0) as f32,
+                    },
+                    "rotating_zone_mrf" | "mrf" => PartRole::RotatingZoneMrf {
+                        axis: parse_vec3(params.get("axis"), [1.0, 0.0, 0.0]),
+                        center: parse_vec3(params.get("center"), default_center),
+                        rpm: params.get("rpm").and_then(Value::as_f64).unwrap_or(3000.0) as f32,
                     },
                     "exhaust_vent" => PartRole::ExhaustVent { gauge_pa: 0.0 },
                     "porous_filter" => PartRole::PorousFilter {
