@@ -16,10 +16,11 @@ use glam::{Mat4, Vec3, Vec4};
 use image::{ImageBuffer, Rgba};
 use kflow_model::{FaceBoundary, PartShape, Project};
 use kflow_solver::{
-    compute_scalar_field_full, extract_isosurface_mesh,
+    compute_scalar_field_full, extract_isosurface_mesh, finite_range,
     streamlines_to_tube_mesh, trace_streamlines, ColormapKind, ColoredMesh, FieldKind, MacroFields,
-    StreamlinePoint, VoxelGrid, CELL_SOLID,
+    StreamlinePoint, VoxelGrid, CELL_MOVING_WALL, CELL_SOLID,
 };
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use wgpu::util::DeviceExt;
 
@@ -618,9 +619,40 @@ fn build_particle_layer(
     if !(spacing.is_finite() && spacing > 0.0) {
         return 0;
     }
+    // Streamlines are independent: build groups of them in parallel, then splice the meshes.
+    const GROUP: usize = 12;
+    let groups: Vec<(Vec<GpuVertex>, Vec<u32>, usize)> = layer
+        .lines
+        .par_chunks(GROUP)
+        .enumerate()
+        .map(|(g, lines)| {
+            let (mut verts, mut indices) = (Vec::new(), Vec::new());
+            let n = build_tracers(&mut verts, &mut indices, layer, g * GROUP, lines);
+            (verts, indices, n)
+        })
+        .collect();
     let mut emitted = 0usize;
+    for (v, i, n) in groups {
+        let base = verts.len() as u32;
+        verts.extend_from_slice(&v);
+        indices.extend(i.iter().map(|i| base + i));
+        emitted += n;
+    }
+    emitted
+}
+
+/// Tracer comets of `lines`, which start at streamline number `first` of the layer.
+fn build_tracers(
+    verts: &mut Vec<GpuVertex>,
+    indices: &mut Vec<u32>,
+    layer: &ParticleLayer,
+    first: usize,
+    lines: &[Vec<StreamlinePoint>],
+) -> usize {
+    let spacing = layer.spacing_s;
     let head_r = layer.head_r;
-    for (li, line) in layer.lines.iter().enumerate() {
+    let mut emitted = 0usize;
+    for (li, line) in (first..).zip(lines) {
         if line.len() < 6 {
             continue;
         }
@@ -688,38 +720,34 @@ fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
+fn is_wall(ct: u8) -> bool {
+    ct == CELL_SOLID || ct == CELL_MOVING_WALL
+}
+
 /// Minimum/maximum of `|u|` over fluid cells without allocating a full scalar field.
 fn fluid_speed_range(grid: &VoxelGrid, fields: &MacroFields) -> (f32, f32) {
-    let mut lo = f32::INFINITY;
-    let mut hi = f32::NEG_INFINITY;
-    for (i, &ct) in grid.cell_type.iter().enumerate() {
-        if ct == CELL_SOLID {
-            continue;
-        }
-        let v = fields.velocity[i];
-        let s = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-        if s.is_finite() {
-            lo = lo.min(s);
-            hi = hi.max(s);
-        }
-    }
-    sanitize_range(lo, hi)
+    let (lo, hi) = grid
+        .cell_type
+        .par_iter()
+        .zip(&fields.velocity)
+        .with_min_len(16 * 1024)
+        .filter(|(&ct, _)| !is_wall(ct))
+        .map(|(_, v)| v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+        .filter(|s| s.is_finite())
+        .fold(
+            || (f32::INFINITY, f32::NEG_INFINITY),
+            |(lo, hi), s| (lo.min(s), hi.max(s)),
+        )
+        .reduce(
+            || (f32::INFINITY, f32::NEG_INFINITY),
+            |a, b| (a.0.min(b.0), a.1.max(b.1)),
+        );
+    sanitize_range(lo.sqrt(), hi.max(0.0).sqrt())
 }
 
 /// Minimum/maximum of gauge pressure over fluid cells without allocating a full scalar field.
 fn fluid_pressure_range(grid: &VoxelGrid, fields: &MacroFields) -> (f32, f32) {
-    let mut lo = f32::INFINITY;
-    let mut hi = f32::NEG_INFINITY;
-    for (i, &ct) in grid.cell_type.iter().enumerate() {
-        if ct == CELL_SOLID {
-            continue;
-        }
-        let p = fields.pressure_pa[i];
-        if p.is_finite() {
-            lo = lo.min(p);
-            hi = hi.max(p);
-        }
-    }
+    let (lo, hi) = finite_range(&fields.pressure_pa, |i| !is_wall(grid.cell_type[i]));
     sanitize_range(lo, hi)
 }
 
@@ -908,7 +936,7 @@ pub fn build_scene_geometry(
         let base_idx = target_v.len() as u32;
         let base_rgb = part.display_color();
 
-        for (p, n) in pos_list.iter().zip(nrm_list.iter()) {
+        let shade = |(p, n): (&[f32; 3], &[f32; 3])| -> GpuVertex {
             let rgb = if settings.part_mode == PartShadeMode::PressureSurface && is_solid {
                 // Sample fluid static gauge pressure just outside the obstacle surface along the outward normal
                 let sample_pos = [
@@ -938,17 +966,22 @@ pub fn build_scene_geometry(
                 rgb
             };
 
-            target_v.push(GpuVertex {
+            GpuVertex {
                 pos: *p,
                 normal: *n,
                 color: [final_rgb[0], final_rgb[1], final_rgb[2], alpha],
                 uv: [0.0, 0.0],
                 mode: 0,
-            });
-        }
-        for &i in &idx_list {
-            target_i.push(base_idx + i);
-        }
+            }
+        };
+        target_v.par_extend(
+            pos_list
+                .par_iter()
+                .zip(&nrm_list)
+                .with_min_len(4096)
+                .map(shade),
+        );
+        target_i.extend(idx_list.iter().map(|i| base_idx + i));
 
         if let PartShape::Box { min, max } = part.shape {
             if !translucent {
@@ -1138,7 +1171,7 @@ pub fn build_scene_geometry(
             particle_layer.spacing_s = spacing;
             particle_layer.tail_s = settings.trail_length.clamp(0.02, 1.0) * t_ref;
             particle_layer.line_colors = lines
-                .iter()
+                .par_iter()
                 .map(|l| l.iter().map(|p| color_value(p.pos, p.speed)).collect())
                 .collect();
             particle_layer.lines = lines;
@@ -1174,23 +1207,32 @@ pub fn build_scene_geometry(
 
     // 7. Automatic 3D Peak Fluid Field Beacon (highlights max of active scalar field in interior fluid)
     let [nx, ny, nz] = grid.dims;
-    let mut best_val = f32::NEG_INFINITY;
-    let mut best_pos: Option<[f32; 3]> = None;
-    for iz in 1..nz.saturating_sub(1) {
+    let slice = nx * ny;
+    let plane_peak = |iz: usize| -> (f32, usize) {
+        let mut best = (f32::NEG_INFINITY, usize::MAX);
         for iy in 1..ny.saturating_sub(1) {
-            for ix in 1..nx.saturating_sub(1) {
-                let i = grid.idx(ix, iy, iz);
-                if grid.cell_type[i] == CELL_SOLID {
-                    continue;
-                }
-                let val = scalar[i];
-                if val.is_finite() && val > best_val {
-                    best_val = val;
-                    best_pos = Some(grid.cell_center(ix, iy, iz));
+            let row = grid.idx(0, iy, iz);
+            for i in row + 1..row + nx.saturating_sub(1) {
+                if scalar[i] > best.0 && scalar[i].is_finite() && !is_wall(grid.cell_type[i]) {
+                    best = (scalar[i], i);
                 }
             }
         }
-    }
+        best
+    };
+    let (best_val, best_idx) = (1..nz.saturating_sub(1))
+        .into_par_iter()
+        .with_min_len(4)
+        .map(plane_peak)
+        // First cell wins ties, independent of how the planes were split
+        .reduce(
+            || (f32::NEG_INFINITY, usize::MAX),
+            |a, b| if b.0 > a.0 || (b.0 == a.0 && b.1 < a.1) { b } else { a },
+        );
+    let best_pos = (best_idx != usize::MAX).then(|| {
+        let (iz, rem) = (best_idx / slice, best_idx % slice);
+        grid.cell_center(rem % nx, rem / nx, iz)
+    });
     let pin_r = (grid.dx * 0.85).max(0.0018);
     let stem_h = (grid.dx * 3.0).max(0.0055);
     let peak_pos = if best_val.is_finite() && best_val > f_min + f_span * 0.05 {
@@ -1385,18 +1427,14 @@ fn append_colored_mesh(
     mode: u32,
 ) {
     let base = verts.len() as u32;
-    for i in 0..mesh.positions.len() {
-        verts.push(GpuVertex {
-            pos: mesh.positions[i],
-            normal: mesh.normals[i],
-            color: mesh.colors[i],
-            uv: mesh.uvs.get(i).copied().unwrap_or([0.0, 0.0]),
-            mode,
-        });
-    }
-    for &idx in &mesh.indices {
-        indices.push(base + idx);
-    }
+    verts.extend((0..mesh.positions.len()).map(|i| GpuVertex {
+        pos: mesh.positions[i],
+        normal: mesh.normals[i],
+        color: mesh.colors[i],
+        uv: mesh.uvs.get(i).copied().unwrap_or([0.0, 0.0]),
+        mode,
+    }));
+    indices.extend(mesh.indices.iter().map(|i| base + i));
 }
 
 /// Samples exact sub-vertex position, flow tangent, and local speed along a streamline at physical time `t_query`.
@@ -1469,6 +1507,10 @@ fn push_comet_tail(
     let base_v = verts.len() as u32;
     let mut prev_up = Vec3::Z;
     let mut rings = 0u32;
+    let circle: [(f32, f32); SIDES] = std::array::from_fn(|k| {
+        let ang = (k as f32) * std::f32::consts::TAU / (SIDES as f32);
+        (ang.cos(), ang.sin())
+    });
 
     for s_idx in 0..=segs {
         let u = s_idx as f32 / segs as f32; // 0 = far tail tip, 1 = just behind droplet head
@@ -1498,9 +1540,8 @@ fn push_comet_tail(
             alpha,
         ];
 
-        for k in 0..SIDES {
-            let ang = (k as f32) * std::f32::consts::TAU / (SIDES as f32);
-            let n = right * ang.cos() + up * ang.sin();
+        for (cos, sin) in circle {
+            let n = right * cos + up * sin;
             verts.push(GpuVertex {
                 pos: (pos + n * r).to_array(),
                 normal: n.to_array(),
@@ -1633,125 +1674,59 @@ fn append_slice_plane(
         ([rgb[0], rgb[1], rgb[2], alpha], [s, 0.0])
     };
 
-    match settings.slice_axis {
-        SliceAxis::X => {
-            let fx = pos_norm * nx.saturating_sub(1) as f32;
-            let x = grid.origin[0] + (fx + 0.5) * dx;
-            let sy = (2 * ny).saturating_sub(1).max(1);
-            let sz = (2 * nz).saturating_sub(1).max(1);
-            let base = verts.len() as u32;
-            for iz in 0..sz {
-                let fz = iz as f32 * 0.5;
-                let z = grid.origin[2] + (fz + 0.5) * dx;
-                for iy in 0..sy {
-                    let fy = iy as f32 * 0.5;
-                    let y = grid.origin[1] + (fy + 0.5) * dx;
-                    let (col, uv) = sample_fluid_color(fx, fy, fz);
-                    verts.push(GpuVertex {
-                        pos: [x, y, z],
-                        normal: sample_plane_vel(fx, fy, fz, 0),
-                        color: col,
-                        uv,
-                        mode: slice_mode,
-                    });
-                }
+    // In-plane axes `(a, b)`; `a` runs fastest. Two vertices per cell in both directions.
+    let axis = settings.slice_axis.index();
+    let (a, b) = match axis {
+        0 => (1, 2),
+        1 => (0, 2),
+        _ => (0, 1),
+    };
+    let depth = pos_norm * grid.dims[axis].saturating_sub(1) as f32;
+    let (na, nb) = (2 * grid.dims[a] - 1, 2 * grid.dims[b] - 1);
+    let base = verts.len() as u32;
+    let world = |k: usize, f: f32| grid.origin[k] + (f + 0.5) * dx;
+
+    let mut plane = vec![GpuVertex::zeroed(); na * nb];
+    plane
+        .par_chunks_mut(na)
+        .enumerate()
+        .with_min_len(8)
+        .for_each(|(ib, row)| {
+            for (ia, v) in row.iter_mut().enumerate() {
+                let mut f = [depth; 3];
+                f[a] = ia as f32 * 0.5;
+                f[b] = ib as f32 * 0.5;
+                let (color, uv) = sample_fluid_color(f[0], f[1], f[2]);
+                *v = GpuVertex {
+                    pos: std::array::from_fn(|k| world(k, f[k])),
+                    normal: sample_plane_vel(f[0], f[1], f[2], axis),
+                    color,
+                    uv,
+                    mode: slice_mode,
+                };
             }
-            for iz in 0..sz.saturating_sub(1) {
-                for iy in 0..sy.saturating_sub(1) {
-                    let i00 = base + (iz * sy + iy) as u32;
-                    let i10 = i00 + 1;
-                    let i01 = base + ((iz + 1) * sy + iy) as u32;
-                    let i11 = i01 + 1;
-                    indices.extend_from_slice(&[i00, i10, i11, i00, i11, i01]);
-                }
-            }
-            let (y0, y1) = (grid.origin[1], grid.origin[1] + ny as f32 * dx);
-            let (z0, z1) = (grid.origin[2], grid.origin[2] + nz as f32 * dx);
-            push_polyline(
-                lines,
-                &[[x, y0, z0], [x, y1, z0], [x, y1, z1], [x, y0, z1], [x, y0, z0]],
-                [0.24, 0.88, 0.86, 0.92],
-            );
-        }
-        SliceAxis::Y => {
-            let fy = pos_norm * ny.saturating_sub(1) as f32;
-            let y = grid.origin[1] + (fy + 0.5) * dx;
-            let sx = (2 * nx).saturating_sub(1).max(1);
-            let sz = (2 * nz).saturating_sub(1).max(1);
-            let base = verts.len() as u32;
-            for iz in 0..sz {
-                let fz = iz as f32 * 0.5;
-                let z = grid.origin[2] + (fz + 0.5) * dx;
-                for ix in 0..sx {
-                    let fx = ix as f32 * 0.5;
-                    let x = grid.origin[0] + (fx + 0.5) * dx;
-                    let (col, uv) = sample_fluid_color(fx, fy, fz);
-                    verts.push(GpuVertex {
-                        pos: [x, y, z],
-                        normal: sample_plane_vel(fx, fy, fz, 1),
-                        color: col,
-                        uv,
-                        mode: slice_mode,
-                    });
-                }
-            }
-            for iz in 0..sz.saturating_sub(1) {
-                for ix in 0..sx.saturating_sub(1) {
-                    let i00 = base + (iz * sx + ix) as u32;
-                    let i10 = i00 + 1;
-                    let i01 = base + ((iz + 1) * sx + ix) as u32;
-                    let i11 = i01 + 1;
-                    indices.extend_from_slice(&[i00, i10, i11, i00, i11, i01]);
-                }
-            }
-            let (x0, x1) = (grid.origin[0], grid.origin[0] + nx as f32 * dx);
-            let (z0, z1) = (grid.origin[2], grid.origin[2] + nz as f32 * dx);
-            push_polyline(
-                lines,
-                &[[x0, y, z0], [x1, y, z0], [x1, y, z1], [x0, y, z1], [x0, y, z0]],
-                [0.24, 0.88, 0.86, 0.92],
-            );
-        }
-        SliceAxis::Z => {
-            let fz = pos_norm * nz.saturating_sub(1) as f32;
-            let z = grid.origin[2] + (fz + 0.5) * dx;
-            let sx = (2 * nx).saturating_sub(1).max(1);
-            let sy = (2 * ny).saturating_sub(1).max(1);
-            let base = verts.len() as u32;
-            for iy in 0..sy {
-                let fy = iy as f32 * 0.5;
-                let y = grid.origin[1] + (fy + 0.5) * dx;
-                for ix in 0..sx {
-                    let fx = ix as f32 * 0.5;
-                    let x = grid.origin[0] + (fx + 0.5) * dx;
-                    let (col, uv) = sample_fluid_color(fx, fy, fz);
-                    verts.push(GpuVertex {
-                        pos: [x, y, z],
-                        normal: sample_plane_vel(fx, fy, fz, 2),
-                        color: col,
-                        uv,
-                        mode: slice_mode,
-                    });
-                }
-            }
-            for iy in 0..sy.saturating_sub(1) {
-                for ix in 0..sx.saturating_sub(1) {
-                    let i00 = base + (iy * sx + ix) as u32;
-                    let i10 = i00 + 1;
-                    let i01 = base + ((iy + 1) * sx + ix) as u32;
-                    let i11 = i01 + 1;
-                    indices.extend_from_slice(&[i00, i10, i11, i00, i11, i01]);
-                }
-            }
-            let (x0, x1) = (grid.origin[0], grid.origin[0] + nx as f32 * dx);
-            let (y0, y1) = (grid.origin[1], grid.origin[1] + ny as f32 * dx);
-            push_polyline(
-                lines,
-                &[[x0, y0, z], [x1, y0, z], [x1, y1, z], [x0, y1, z], [x0, y0, z]],
-                [0.24, 0.88, 0.86, 0.92],
-            );
+        });
+    verts.extend_from_slice(&plane);
+    indices.reserve((na - 1) * (nb - 1) * 6);
+    for ib in 0..nb - 1 {
+        for ia in 0..na - 1 {
+            let i00 = base + (ib * na + ia) as u32;
+            let (i10, i01) = (i00 + 1, i00 + na as u32);
+            indices.extend_from_slice(&[i00, i10, i01 + 1, i00, i01 + 1, i01]);
         }
     }
+
+    let corner = |ua: usize, ub: usize| {
+        let mut p = [world(axis, depth); 3];
+        p[a] = grid.origin[a] + (ua * grid.dims[a]) as f32 * dx;
+        p[b] = grid.origin[b] + (ub * grid.dims[b]) as f32 * dx;
+        p
+    };
+    push_polyline(
+        lines,
+        &[corner(0, 0), corner(1, 0), corner(1, 1), corner(0, 1), corner(0, 0)],
+        [0.24, 0.88, 0.86, 0.92],
+    );
 }
 
 /// Renders fine 3D velocity vector arrows sampled smoothly across the active cross-section slice plane.

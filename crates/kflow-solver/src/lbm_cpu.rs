@@ -15,6 +15,11 @@ use kflow_model::{
 };
 use rayon::prelude::*;
 
+use crate::lbm_simd::{
+    age_block, detect_avx2, flow19_block, flow27_block, next_run, species_block, stream_offsets19,
+    stream_offsets27, thermal_block, van_leer_limiter, AgeCtx, CellClasses, FlowCtx, FlowScratch,
+    SpeciesCtx, ThermalCtx, TransportCtx, BULK, COLLIDE, THERMAL, TRANSPORT,
+};
 use crate::voxel::{
     decode_link_q, VoxelGrid, CELL_FAN_DISK, CELL_FLUID, CELL_INLET, CELL_MOVING_WALL, CELL_OUTLET,
     CELL_POROUS, CELL_SOLID, D3Q27_C, D3Q27_OPP, D3Q27_W, Q27, THERMAL_MODE_CHT_SOLID,
@@ -781,42 +786,51 @@ impl MacroFields {
         let mut temperature_c = vec![default_temp_c; d_total];
 
         let inv_sdx = 1.0 / self.dx.max(1e-6);
-        for iz in 0..dnz {
-            for iy in 0..dny {
-                for ix in 0..dnx {
-                    let i = dst.idx(ix, iy, iz);
+        let slice = dnx * dny;
+        velocity
+            .par_chunks_mut(slice)
+            .zip(pressure_pa.par_chunks_mut(slice))
+            .zip(eddy_viscosity.par_chunks_mut(slice))
+            .zip(air_age_s.par_chunks_mut(slice))
+            .zip(liquid_alpha.par_chunks_mut(slice))
+            .zip(species_ppm.par_chunks_mut(slice))
+            .zip(temperature_c.par_chunks_mut(slice))
+            .enumerate()
+            .for_each(|(iz, ((((((vel, prs), nut), age), alpha), ppm), temp))| {
+                for l in 0..slice {
+                    let (iy, ix) = (l / dnx, l % dnx);
+                    let i = iz * slice + l;
                     let c = dst.cell_center(ix, iy, iz);
                     let fx = ((c[0] - self.origin[0]) * inv_sdx - 0.5).clamp(0.0, (snx - 1) as f32);
                     let fy = ((c[1] - self.origin[1]) * inv_sdx - 0.5).clamp(0.0, (sny - 1) as f32);
                     let fz = ((c[2] - self.origin[2]) * inv_sdx - 0.5).clamp(0.0, (snz - 1) as f32);
 
                     if dst.thermal_mode[i] == THERMAL_MODE_FIXED_T {
-                        temperature_c[i] = dst.thermal_power_or_temp[i];
+                        temp[l] = dst.thermal_power_or_temp[i];
                     } else if has_temp {
-                        temperature_c[i] = sample_f32(&self.temperature_c, fx, fy, fz);
+                        temp[l] = sample_f32(&self.temperature_c, fx, fy, fz);
                     }
 
                     if dst.cell_type[i] == CELL_SOLID {
                         continue;
                     }
                     if dst.cell_type[i] == CELL_MOVING_WALL {
-                        velocity[i] = dst.prescribed_vel[i];
+                        vel[l] = dst.prescribed_vel[i];
                         continue;
                     }
 
-                    velocity[i] = if dst.cell_type[i] == CELL_INLET {
+                    vel[l] = if dst.cell_type[i] == CELL_INLET {
                         dst.prescribed_vel[i]
                     } else {
                         sample_vec3(&self.velocity, fx, fy, fz)
                     };
-                    pressure_pa[i] = sample_f32(&self.pressure_pa, fx, fy, fz);
-                    eddy_viscosity[i] = sample_f32(&self.eddy_viscosity, fx, fy, fz);
-                    air_age_s[i] = sample_f32(&self.air_age_s, fx, fy, fz);
-                    liquid_alpha[i] = sample_f32(&self.liquid_alpha, fx, fy, fz).clamp(0.0, 1.0);
-                    species_ppm[i] = sample_f32(&self.species_ppm, fx, fy, fz);
+                    prs[l] = sample_f32(&self.pressure_pa, fx, fy, fz);
+                    nut[l] = sample_f32(&self.eddy_viscosity, fx, fy, fz);
+                    age[l] = sample_f32(&self.air_age_s, fx, fy, fz);
+                    alpha[l] = sample_f32(&self.liquid_alpha, fx, fy, fz).clamp(0.0, 1.0);
+                    ppm[l] = sample_f32(&self.species_ppm, fx, fy, fz);
                 }
-            }
-        }
+            });
 
         let mean_velocity = velocity.clone();
         let mean_pressure_pa = pressure_pa.clone();
@@ -856,43 +870,40 @@ impl MacroFields {
         let n = self.avg_samples as f64;
         let inv_n = 1.0 / n;
         let inv_3n = 1.0 / (3.0 * n);
-        for i in 0..total {
-            if grid.cell_type[i] == CELL_SOLID {
-                self.mean_velocity[i] = [0.0; 3];
-                self.mean_pressure_pa[i] = 0.0;
-                self.vel_rms[i] = 0.0;
-                self.vel_m2[i] = 0.0;
-                continue;
-            }
-            let v = [
-                self.velocity[i][0] as f64,
-                self.velocity[i][1] as f64,
-                self.velocity[i][2] as f64,
-            ];
-            let m = [
-                self.mean_velocity[i][0] as f64,
-                self.mean_velocity[i][1] as f64,
-                self.mean_velocity[i][2] as f64,
-            ];
-            let d0 = [v[0] - m[0], v[1] - m[1], v[2] - m[2]];
-            let m_new = [
-                m[0] + d0[0] * inv_n,
-                m[1] + d0[1] * inv_n,
-                m[2] + d0[2] * inv_n,
-            ];
-            let d1 = [v[0] - m_new[0], v[1] - m_new[1], v[2] - m_new[2]];
-            self.mean_velocity[i] = [m_new[0] as f32, m_new[1] as f32, m_new[2] as f32];
-            let m2_new =
-                (self.vel_m2[i] as f64) + (d0[0] * d1[0] + d0[1] * d1[1] + d0[2] * d1[2]);
-            self.vel_m2[i] = m2_new as f32;
-            self.vel_rms[i] = if self.avg_samples > 1 {
-                (m2_new.max(0.0) * inv_3n).sqrt() as f32
-            } else {
-                0.0
-            };
-            let mp = self.mean_pressure_pa[i] as f64;
-            self.mean_pressure_pa[i] = (mp + (self.pressure_pa[i] as f64 - mp) * inv_n) as f32;
-        }
+        let first = self.avg_samples <= 1;
+        let (velocity, pressure) = (&self.velocity, &self.pressure_pa);
+        self.mean_velocity
+            .par_iter_mut()
+            .zip(self.mean_pressure_pa.par_iter_mut())
+            .zip(self.vel_rms.par_iter_mut())
+            .zip(self.vel_m2.par_iter_mut())
+            .enumerate()
+            .with_min_len(8192)
+            .for_each(|(i, (((mean, mean_p), rms), m2))| {
+                if grid.cell_type[i] == CELL_SOLID {
+                    *mean = [0.0; 3];
+                    *mean_p = 0.0;
+                    *rms = 0.0;
+                    *m2 = 0.0;
+                    return;
+                }
+                let mut sum = 0.0f64;
+                for (m, v) in mean.iter_mut().zip(velocity[i]) {
+                    let (v, old) = (v as f64, *m as f64);
+                    let new = old + (v - old) * inv_n;
+                    sum += (v - old) * (v - new);
+                    *m = new as f32;
+                }
+                let m2_new = *m2 as f64 + sum;
+                *m2 = m2_new as f32;
+                *rms = if first {
+                    0.0
+                } else {
+                    (m2_new.max(0.0) * inv_3n).sqrt() as f32
+                };
+                let mp = *mean_p as f64;
+                *mean_p = (mp + (pressure[i] as f64 - mp) * inv_n) as f32;
+            });
     }
 
     /// Resets running time-averaging & RMS turbulence statistics (e.g. after initial transient washout).
@@ -973,10 +984,55 @@ pub struct CpuSolver {
     f_next: Vec<[f32; Q]>,
     f27_curr: Vec<[f32; Q27]>,
     f27_next: Vec<[f32; Q27]>,
-    age_next: Vec<f32>,
     temp_prev: Vec<f32>,
+    /// Back buffers swapped with `fields` every step (no per-step allocation).
+    macro_next: MacroBuffers,
+    transport: TransportScratch,
+    /// Any volumetric force can act on plain fluid cells.
+    body_force: bool,
+    /// Momentum-exchange force of the last step, used when the grid has no surface patches.
+    link_force_n: [f32; 3],
     pub fields: MacroFields,
     pub step_count: u64,
+}
+
+#[derive(Default)]
+struct MacroBuffers {
+    velocity: Vec<[f32; 3]>,
+    pressure_pa: Vec<f32>,
+    eddy_viscosity: Vec<f32>,
+}
+
+impl MacroBuffers {
+    fn resize(&mut self, total: usize) {
+        self.velocity.resize(total, [0.0; 3]);
+        self.pressure_pa.resize(total, 0.0);
+        self.eddy_viscosity.resize(total, 0.0);
+    }
+}
+
+/// Reusable work buffers and the per-grid cell classification of the scalar transport solvers
+/// (VOF, species, temperature, age of air), shared by the CPU and GPU back ends.
+pub struct TransportScratch {
+    cells: CellClasses,
+    avx2: bool,
+    a: Vec<f32>,
+    b: Vec<f32>,
+    next: Vec<f32>,
+    faces: Vec<[f32; 3]>,
+}
+
+impl TransportScratch {
+    pub fn new(grid: &VoxelGrid) -> Self {
+        Self {
+            cells: CellClasses::new(grid),
+            avx2: detect_avx2(),
+            a: Vec::new(),
+            b: Vec::new(),
+            next: Vec::new(),
+            faces: Vec::new(),
+        }
+    }
 }
 
 impl CpuSolver {
@@ -1000,35 +1056,28 @@ impl CpuSolver {
         let mut temperature_c = vec![scaling.ambient_temp_c; total];
         let ramp0 = inlet_ramp_factor(0);
 
+        let inv_vs = 1.0 / scaling.vel_scale;
         for i in 0..total {
             if scaling.thermal_enabled && grid.thermal_mode[i] == THERMAL_MODE_FIXED_T {
                 temperature_c[i] = grid.thermal_power_or_temp[i];
             }
-            let u_phys = if grid.cell_type[i] == CELL_INLET {
-                let pv = grid.prescribed_vel[i];
-                [pv[0] * ramp0, pv[1] * ramp0, pv[2] * ramp0]
-            } else if grid.cell_type[i] == CELL_MOVING_WALL {
-                grid.prescribed_vel[i]
-            } else {
-                [0.0; 3]
+            velocity[i] = match grid.cell_type[i] {
+                CELL_INLET => grid.prescribed_vel[i].map(|v| v * ramp0),
+                CELL_MOVING_WALL => grid.prescribed_vel[i],
+                _ => [0.0; 3],
             };
-            velocity[i] = u_phys;
-            let inv_vs = 1.0 / scaling.vel_scale;
-            let u_lb = [
-                (u_phys[0] * inv_vs).clamp(-0.18, 0.18),
-                (u_phys[1] * inv_vs).clamp(-0.18, 0.18),
-                (u_phys[2] * inv_vs).clamp(-0.18, 0.18),
-            ];
-            if use_q27 {
-                for k in 0..Q27 {
-                    f27_curr[i][k] = feq27(k, 1.0, u_lb);
-                }
-            } else {
-                for k in 0..Q {
-                    f_curr[i][k] = feq(k, 1.0, u_lb);
-                }
-            }
         }
+        let u_lb = |i: usize| velocity[i].map(|v| (v * inv_vs).clamp(-0.18, 0.18));
+        let init19 = |(i, f): (usize, &mut [f32; Q])| {
+            let u = u_lb(i);
+            *f = std::array::from_fn(|k| feq(k, 1.0, u));
+        };
+        let init27 = |(i, f): (usize, &mut [f32; Q27])| {
+            let u = u_lb(i);
+            *f = std::array::from_fn(|k| feq27(k, 1.0, u));
+        };
+        f_curr.par_iter_mut().enumerate().with_min_len(4096).for_each(init19);
+        f27_curr.par_iter_mut().enumerate().with_min_len(4096).for_each(init27);
 
         let b = &project.domain.boundaries;
         let sym_faces = [
@@ -1044,14 +1093,20 @@ impl CpuSolver {
         let species_ppm = vec![scaling.species_ambient_ppm; total];
         let mean_velocity = velocity.clone();
         let temp_prev = temperature_c.clone();
+        let body_force = scaling.multiphase_vof
+            || scaling.thermal_enabled
+            || grid.mrf_omega.iter().any(|om| om != &[0.0; 3]);
 
         Self {
             f_next: f_curr.clone(),
             f_curr,
             f27_next: f27_curr.clone(),
             f27_curr,
-            age_next: vec![0.0; total],
             temp_prev,
+            macro_next: MacroBuffers::default(),
+            transport: TransportScratch::new(&grid),
+            body_force,
+            link_force_n: [0.0; 3],
             fields: MacroFields {
                 dims: grid.dims,
                 origin: grid.origin,
@@ -1095,61 +1150,56 @@ impl CpuSolver {
             3.0 / (self.scaling.rho_phys * self.scaling.vel_scale * self.scaling.vel_scale);
         let nu_scale = self.scaling.dx * self.scaling.vel_scale;
 
-        for iz in 0..nz {
-            for iy in 0..ny {
-                for ix in 0..nx {
-                    let i = self.grid.idx(ix, iy, iz);
-                    let v = fields.velocity[i];
-                    let u_lb = [
-                        (v[0] * inv_vs).clamp(-0.18, 0.18),
-                        (v[1] * inv_vs).clamp(-0.18, 0.18),
-                        (v[2] * inv_vs).clamp(-0.18, 0.18),
-                    ];
-                    let rho_lb = (1.0 + fields.pressure_pa[i] * inv_rho_cs2).clamp(0.85, 1.15);
-                    let nut_lb = (fields.eddy_viscosity[i] / nu_scale.max(1e-9)).clamp(0.0, 0.25);
-                    let tau_eff = self.scaling.tau0 + 3.0 * nut_lb;
-                    // Physical strain rate -> lattice strain rate S_lb = S_phys * dt
-                    let s_p = compute_strain_rate_phys(&fields.velocity, &self.grid, ix, iy, iz);
-                    let pref = -2.0 * (1.0 / 3.0) * rho_lb * tau_eff * self.scaling.dt;
-                    let p_xx = pref * s_p[0];
-                    let p_yy = pref * s_p[1];
-                    let p_zz = pref * s_p[2];
-                    let p_xy = pref * s_p[3];
-                    let p_xz = pref * s_p[4];
-                    let p_yz = pref * s_p[5];
-
-                    if use_q27 {
-                        for k in 0..Q27 {
-                            let c = D3Q27_C[k];
-                            let (cx, cy, cz) = (c[0] as f32, c[1] as f32, c[2] as f32);
-                            let f_neq = 4.5
-                                * D3Q27_W[k]
-                                * ((cx * cx - 1.0 / 3.0) * p_xx
-                                    + (cy * cy - 1.0 / 3.0) * p_yy
-                                    + (cz * cz - 1.0 / 3.0) * p_zz
-                                    + 2.0 * (cx * cy * p_xy + cx * cz * p_xz + cy * cz * p_yz));
-                            let f = (feq27(k, rho_lb, u_lb) + f_neq).max(0.0);
-                            self.f27_curr[i][k] = f;
-                            self.f27_next[i][k] = f;
-                        }
-                    } else {
-                        for k in 0..Q {
-                            let (cx, cy, cz) = (CX[k] as f32, CY[k] as f32, CZ[k] as f32);
-                            let f_neq = 4.5
-                                * WEIGHTS[k]
-                                * ((cx * cx - 1.0 / 3.0) * p_xx
-                                    + (cy * cy - 1.0 / 3.0) * p_yy
-                                    + (cz * cz - 1.0 / 3.0) * p_zz
-                                    + 2.0 * (cx * cy * p_xy + cx * cz * p_xz + cy * cz * p_yz));
-                            let f = (feq(k, rho_lb, u_lb) + f_neq).max(0.0);
-                            self.f_curr[i][k] = f;
-                            self.f_next[i][k] = f;
-                        }
-                    }
-                }
-            }
+        let (grid, sc, src) = (&self.grid, &self.scaling, &fields);
+        // Density, lattice velocity and non-equilibrium stress of one cell
+        let moments = |i: usize| -> (f32, [f32; 3], [f32; 6]) {
+            let slice = nx * ny;
+            let (iz, rem) = (i / slice, i % slice);
+            let (iy, ix) = (rem / nx, rem % nx);
+            let u_lb = src.velocity[i].map(|v| (v * inv_vs).clamp(-0.18, 0.18));
+            let rho_lb = (1.0 + src.pressure_pa[i] * inv_rho_cs2).clamp(0.85, 1.15);
+            let nut_lb = (src.eddy_viscosity[i] / nu_scale.max(1e-9)).clamp(0.0, 0.25);
+            let tau_eff = sc.tau0 + 3.0 * nut_lb;
+            // Physical strain rate -> lattice strain rate S_lb = S_phys * dt
+            let s_p = compute_strain_rate_phys(&src.velocity, grid, ix, iy, iz);
+            let pref = -2.0 * (1.0 / 3.0) * rho_lb * tau_eff * sc.dt;
+            (rho_lb, u_lb, s_p.map(|s| pref * s))
+        };
+        let f_neq = |w: f32, c: [f32; 3], p: &[f32; 6]| {
+            let [cx, cy, cz] = c;
+            4.5 * w
+                * ((cx * cx - 1.0 / 3.0) * p[0]
+                    + (cy * cy - 1.0 / 3.0) * p[1]
+                    + (cz * cz - 1.0 / 3.0) * p[2]
+                    + 2.0 * (cx * cy * p[3] + cx * cz * p[4] + cy * cz * p[5]))
+        };
+        if use_q27 {
+            self.f27_curr
+                .par_iter_mut()
+                .enumerate()
+                .with_min_len(1024)
+                .for_each(|(i, f)| {
+                    let (rho, u, p) = moments(i);
+                    *f = std::array::from_fn(|k| {
+                        let c = D3Q27_C[k].map(|c| c as f32);
+                        (feq27(k, rho, u) + f_neq(D3Q27_W[k], c, &p)).max(0.0)
+                    });
+                });
+            self.f27_next.copy_from_slice(&self.f27_curr);
+        } else {
+            self.f_curr
+                .par_iter_mut()
+                .enumerate()
+                .with_min_len(1024)
+                .for_each(|(i, f)| {
+                    let (rho, u, p) = moments(i);
+                    *f = std::array::from_fn(|k| {
+                        let c = [CX[k] as f32, CY[k] as f32, CZ[k] as f32];
+                        (feq(k, rho, u) + f_neq(WEIGHTS[k], c, &p)).max(0.0)
+                    });
+                });
+            self.f_next.copy_from_slice(&self.f_curr);
         }
-        self.age_next.copy_from_slice(&fields.air_age_s);
         self.temp_prev.copy_from_slice(&fields.temperature_c);
         self.fields = fields;
         self.step_count = step_count;
@@ -1218,25 +1268,35 @@ impl CpuSolver {
             } else {
                 self.step_fluid_d3q19_rr_once()
             };
-            if self.scaling.multiphase_vof {
-                step_vof_field(&self.grid, &self.scaling, &mut self.fields, 2);
+            let (grid, sc, tr) = (&self.grid, &self.scaling, &mut self.transport);
+            if sc.multiphase_vof {
+                step_vof_field(grid, sc, &mut self.fields, tr, 2);
             }
-            if self.scaling.species_enabled {
-                step_species_field(&self.grid, &self.scaling, &mut self.fields, 2);
+            if sc.species_enabled {
+                step_species_field(grid, sc, &mut self.fields, tr, 2);
             }
-            if self.scaling.thermal_enabled {
+            if sc.thermal_enabled {
                 step_temperature_field_with_prev(
-                    &self.grid,
-                    &self.scaling,
+                    grid,
+                    sc,
                     &mut self.fields,
                     Some(&mut self.temp_prev),
+                    tr,
                     6,
                 );
             }
-            self.step_air_age_once(0.80);
+            relax_air_age(grid, sc, &mut self.fields, tr, 0.80, 1);
             self.fields.sim_time_s += self.scaling.dt;
             self.step_count += 1;
         }
+        // Only the state after the last step is observable, so the surface quadrature runs once.
+        self.fields.aero_force_n = integrate_aero_surface_forces(
+            &self.grid,
+            &self.scaling,
+            &self.fields.velocity,
+            &self.fields.pressure_pa,
+        )
+        .unwrap_or(self.link_force_n);
         vel_res
     }
 
@@ -1261,263 +1321,194 @@ impl CpuSolver {
         let sym = self.sym_faces;
 
         let old_vel = &self.fields.velocity;
-        let mut new_vel = vec![[0.0f32; 3]; nx * ny * nz];
-        let mut new_p = vec![0.0f32; nx * ny * nz];
-        let mut new_nut = vec![0.0f32; nx * ny * nz];
+        // Pull-streaming of one cell that touches a wall, a thin plate or the domain boundary:
+        // returns the incoming populations, the momentum exchanged with parts [N] and whether a
+        // wall was met.
+        let stream_cell = |idx: usize, ix: usize, iy: usize, iz: usize| {
+            // 1. Pull-stream with 2nd-order Quadratic Bouzidi (`link_q`) + Zero-Bloat `cut_links` + MovingWall
+            let mut f_in = [0.0f32; Q];
+            let mut f_aero = [0.0f64; 3];
+            let mut touched_solid = false;
+            let cell_cuts = grid.cut_links[idx];
 
-        let stats: (f64, f64, [f64; 3]) = self
-            .f_next
-            .par_iter_mut()
-            .zip(new_vel.par_iter_mut())
-            .zip(new_p.par_iter_mut())
-            .zip(new_nut.par_iter_mut())
-            .enumerate()
-            .map(|(idx, (((f_out, v_out), p_out), nut_out))| {
-                let iz = idx / slice;
-                let rem = idx - iz * slice;
-                let iy = rem / nx;
-                let ix = rem - iy * nx;
-
-                let ct = grid.cell_type[idx];
-                if ct == CELL_SOLID || ct == CELL_MOVING_WALL {
-                    *v_out = if ct == CELL_MOVING_WALL {
-                        grid.prescribed_vel[idx]
-                    } else {
-                        [0.0; 3]
-                    };
-                    *p_out = 0.0;
-                    *nut_out = 0.0;
-                    for k in 0..Q {
-                        f_out[k] = WEIGHTS[k];
-                    }
-                    return (0.0, 0.0, [0.0; 3]);
+            for k in 0..Q {
+                if k == 0 {
+                    f_in[0] = f_curr[idx][0];
+                    continue;
                 }
+                let opp = OPP[k];
+                let is_cut = (cell_cuts & (1u32 << (opp as u32))) != 0;
+                let sx = ix as i32 - CX[k];
+                let sy = iy as i32 - CY[k];
+                let sz = iz as i32 - CZ[k];
 
-                // 1. Pull-stream with 2nd-order Quadratic Bouzidi (`link_q`) + Zero-Bloat `cut_links` + MovingWall
-                let mut f_in = [0.0f32; Q];
-                let mut f_aero = [0.0f64; 3];
-                let mut touched_solid = false;
-                let cell_cuts = grid.cut_links[idx];
+                let flip_x = (sx < 0 && sym[0]) || (sx >= nx as i32 && sym[1]);
+                let flip_y = (sy < 0 && sym[2]) || (sy >= ny as i32 && sym[3]);
+                let flip_z = (sz < 0 && sym[4]) || (sz >= nz as i32 && sym[5]);
 
-                for k in 0..Q {
-                    if k == 0 {
-                        f_in[0] = f_curr[idx][0];
-                        continue;
-                    }
-                    let opp = OPP[k];
-                    let is_cut = (cell_cuts & (1u32 << (opp as u32))) != 0;
-                    let sx = ix as i32 - CX[k];
-                    let sy = iy as i32 - CY[k];
-                    let sz = iz as i32 - CZ[k];
-
-                    let flip_x = (sx < 0 && sym[0]) || (sx >= nx as i32 && sym[1]);
-                    let flip_y = (sy < 0 && sym[2]) || (sy >= ny as i32 && sym[3]);
-                    let flip_z = (sz < 0 && sym[4]) || (sz >= nz as i32 && sym[5]);
-
-                    if sx < 0
-                        || sx >= nx as i32
-                        || sy < 0
-                        || sy >= ny as i32
-                        || sz < 0
-                        || sz >= nz as i32
-                    {
-                        if flip_x || flip_y || flip_z {
-                            let sx_c = sx.clamp(0, nx as i32 - 1) as usize;
-                            let sy_c = sy.clamp(0, ny as i32 - 1) as usize;
-                            let sz_c = sz.clamp(0, nz as i32 - 1) as usize;
-                            let rk = reflect_dir(k, flip_x, flip_y, flip_z);
-                            f_in[k] = f_curr[(sz_c * ny + sy_c) * nx + sx_c][rk];
-                        } else {
-                            f_in[k] = f_curr[idx][opp];
-                            touched_solid = true;
-                        }
+                if sx < 0
+                    || sx >= nx as i32
+                    || sy < 0
+                    || sy >= ny as i32
+                    || sz < 0
+                    || sz >= nz as i32
+                {
+                    if flip_x || flip_y || flip_z {
+                        let sx_c = sx.clamp(0, nx as i32 - 1) as usize;
+                        let sy_c = sy.clamp(0, ny as i32 - 1) as usize;
+                        let sz_c = sz.clamp(0, nz as i32 - 1) as usize;
+                        let rk = reflect_dir(k, flip_x, flip_y, flip_z);
+                        f_in[k] = f_curr[(sz_c * ny + sy_c) * nx + sx_c][rk];
                     } else {
-                        let nb = (sz as usize * ny + sy as usize) * nx + sx as usize;
-                        let nb_ct = grid.cell_type[nb];
-                        if is_cut || nb_ct == CELL_SOLID || nb_ct == CELL_MOVING_WALL {
-                            touched_solid = true;
-                            let f_out_wall = f_curr[idx][opp];
-                            let q_byte = grid.link_q[idx][opp - 1];
-                            let q = if q_byte != 0 {
-                                decode_link_q(q_byte)
-                            } else if !is_cut && grid.part_index[nb] != u16::MAX {
-                                let phi_f = grid.solid_sdf_dx[idx].max(0.02);
-                                let phi_s = grid.solid_sdf_dx[nb].min(-0.02);
-                                (phi_f / (phi_f - phi_s)).clamp(0.05, 0.95)
-                            } else {
-                                0.5
-                            };
-
-                            let uw = if !is_cut && nb_ct == CELL_MOVING_WALL {
-                                grid.prescribed_vel[nb]
-                            } else {
-                                [0.0; 3]
-                            };
-                            let cu_w = (CX[k] as f32 * uw[0]
-                                + CY[k] as f32 * uw[1]
-                                + CZ[k] as f32 * uw[2])
-                                * inv_vs;
-
-                            let bounced = quadratic_bouzidi_19(
-                                f_curr, grid, idx, ix, iy, iz, k, opp, q, cu_w, WEIGHTS[k],
-                            );
-                            f_in[k] = bounced;
-                            let hit_part = if is_cut {
-                                grid.cut_part_index[idx]
-                            } else {
-                                grid.part_index[nb]
-                            };
-                            if hit_part != u16::MAX {
-                                let impulse = ((f_out_wall + bounced) * force_link_scale) as f64;
-                                f_aero[0] += impulse * (CX[opp] as f64);
-                                f_aero[1] += impulse * (CY[opp] as f64);
-                                f_aero[2] += impulse * (CZ[opp] as f64);
-                            }
-                        } else {
-                            f_in[k] = f_curr[nb][k];
-                        }
+                        f_in[k] = f_curr[idx][opp];
+                        touched_solid = true;
                     }
-                }
-
-                // Local temperature-dependent molecular relaxation tau_mol
-                let tau_mol = if sc.thermal_enabled && sc.temp_dependent_fluid && idx < temp_field.len() {
-                    let mult =
-                        fluid_viscosity_temp_multiplier(sc.rho_phys, temp_field[idx], sc.ambient_temp_c);
-                    (0.5 + 3.0 * sc.nu_lb * mult).clamp(0.500_4, 1.45)
                 } else {
-                    sc.tau0
-                };
+                    let nb = (sz as usize * ny + sy as usize) * nx + sx as usize;
+                    let nb_ct = grid.cell_type[nb];
+                    if is_cut || nb_ct == CELL_SOLID || nb_ct == CELL_MOVING_WALL {
+                        touched_solid = true;
+                        let f_out_wall = f_curr[idx][opp];
+                        let q_byte = grid.link_q[idx][opp - 1];
+                        let q = if q_byte != 0 {
+                            decode_link_q(q_byte)
+                        } else if !is_cut && grid.part_index[nb] != u16::MAX {
+                            let phi_f = grid.solid_sdf_dx[idx].max(0.02);
+                            let phi_s = grid.solid_sdf_dx[nb].min(-0.02);
+                            (phi_f / (phi_f - phi_s)).clamp(0.05, 0.95)
+                        } else {
+                            0.5
+                        };
 
-                // 2. Latt & Chopard (2008) Regularized Non-Equilibrium Inlet + Synthetic Turbulence
-                if ct == CELL_INLET {
-                    let vp_raw = grid.prescribed_vel[idx];
-                    let base_vp = [
-                        vp_raw[0] * inlet_ramp,
-                        vp_raw[1] * inlet_ramp,
-                        vp_raw[2] * inlet_ramp,
-                    ];
-                    let turb_du = if wall_func_on && sc.inlet_turbulence_pct > 0.05 {
-                        synthetic_inlet_fluctuation(
-                            [
-                                (ix as f32 + 0.5) * sc.dx,
-                                (iy as f32 + 0.5) * sc.dx,
-                                (iz as f32 + 0.5) * sc.dx,
-                            ],
-                            sim_time_s,
-                            base_vp,
-                            sc.inlet_turbulence_pct,
-                            grid.solid_sdf_dx[idx],
-                            sc.dx,
-                        )
-                    } else {
-                        [0.0; 3]
-                    };
-                    let vp = [
-                        base_vp[0] + turb_du[0],
-                        base_vp[1] + turb_du[1],
-                        base_vp[2] + turb_du[2],
-                    ];
-                    let u_lb = [
-                        (vp[0] * inv_vs).clamp(-0.18, 0.18),
-                        (vp[1] * inv_vs).clamp(-0.18, 0.18),
-                        (vp[2] * inv_vs).clamp(-0.18, 0.18),
-                    ];
-                    let n_in = detect_boundary_inward_normal(grid, ix, iy, iz);
-                    let mut rho = 1.0f32;
-                    if let Some(nrm) = n_in {
-                        let nb1 = ((iz as i32 + nrm[2]) as usize * ny
-                            + (iy as i32 + nrm[1]) as usize)
-                            * nx
-                            + (ix as i32 + nrm[0]) as usize;
-                        rho = f_curr[nb1].iter().sum::<f32>().clamp(0.85, 1.15);
-                        if !touched_solid {
-                            for k in 1..Q {
-                                let cn = CX[k] * nrm[0] + CY[k] * nrm[1] + CZ[k] * nrm[2];
-                                if cn > 0 {
-                                    let opp = OPP[k];
-                                    f_in[k] = feq(k, rho, u_lb) + (f_in[opp] - feq(opp, rho, u_lb));
-                                }
-                            }
+                        let uw = if !is_cut && nb_ct == CELL_MOVING_WALL {
+                            grid.prescribed_vel[nb]
+                        } else {
+                            [0.0; 3]
+                        };
+                        let cu_w = (CX[k] as f32 * uw[0]
+                            + CY[k] as f32 * uw[1]
+                            + CZ[k] as f32 * uw[2])
+                            * inv_vs;
+
+                        let bounced = quadratic_bouzidi_19(
+                            f_curr, grid, idx, ix, iy, iz, k, opp, q, cu_w, WEIGHTS[k],
+                        );
+                        f_in[k] = bounced;
+                        let hit_part = if is_cut {
+                            grid.cut_part_index[idx]
+                        } else {
+                            grid.part_index[nb]
+                        };
+                        if hit_part != u16::MAX {
+                            let impulse = ((f_out_wall + bounced) * force_link_scale) as f64;
+                            f_aero[0] += impulse * (CX[opp] as f64);
+                            f_aero[1] += impulse * (CY[opp] as f64);
+                            f_aero[2] += impulse * (CZ[opp] as f64);
                         }
                     } else {
-                        for &(ox, oy, oz) in &[
-                            (1i32, 0, 0),
-                            (-1, 0, 0),
-                            (0, 1, 0),
-                            (0, -1, 0),
-                            (0, 0, 1),
-                            (0, 0, -1),
-                        ] {
-                            let (nxi, nyi, nzi) = (ix as i32 + ox, iy as i32 + oy, iz as i32 + oz);
-                            if nxi >= 0
-                                && nxi < nx as i32
-                                && nyi >= 0
-                                && nyi < ny as i32
-                                && nzi >= 0
-                                && nzi < nz as i32
-                            {
-                                let nb = (nzi as usize * ny + nyi as usize) * nx + nxi as usize;
-                                let nb_ct = grid.cell_type[nb];
-                                if nb_ct == CELL_FLUID
-                                    || nb_ct == CELL_POROUS
-                                    || nb_ct == CELL_FAN_DISK
-                                {
-                                    rho = f_curr[nb].iter().sum::<f32>().clamp(0.85, 1.15);
-                                    break;
-                                }
-                            }
-                        }
+                        f_in[k] = f_curr[nb][k];
                     }
-
-                    // Regularize non-equilibrium stress tensor Pi^(1) at inlet
-                    let mut p_xx = 0.0f32;
-                    let mut p_yy = 0.0f32;
-                    let mut p_zz = 0.0f32;
-                    let mut p_xy = 0.0f32;
-                    let mut p_xz = 0.0f32;
-                    let mut p_yz = 0.0f32;
-                    if n_in.is_some() && !touched_solid {
-                        for k in 0..Q {
-                            let fnq = f_in[k] - feq(k, rho, u_lb);
-                            let (cx, cy, cz) = (CX[k] as f32, CY[k] as f32, CZ[k] as f32);
-                            p_xx += cx * cx * fnq;
-                            p_yy += cy * cy * fnq;
-                            p_zz += cz * cz * fnq;
-                            p_xy += cx * cy * fnq;
-                            p_xz += cx * cz * fnq;
-                            p_yz += cy * cz * fnq;
-                        }
-                    }
-                    let one_minus_omega = 1.0 - 1.0 / tau_mol;
-                    for k in 0..Q {
-                        let (cx, cy, cz) = (CX[k] as f32, CY[k] as f32, CZ[k] as f32);
-                        let f_reg1 = 4.5
-                            * WEIGHTS[k]
-                            * ((cx * cx - 1.0 / 3.0) * p_xx
-                                + (cy * cy - 1.0 / 3.0) * p_yy
-                                + (cz * cz - 1.0 / 3.0) * p_zz
-                                + 2.0 * (cx * cy * p_xy + cx * cz * p_xz + cy * cz * p_yz));
-                        f_out[k] = (feq(k, rho, u_lb) + one_minus_omega * f_reg1).max(0.0);
-                    }
-                    *v_out = vp;
-                    *p_out = (rho - 1.0) * p_scale;
-                    *nut_out = 0.0;
-                    return (0.0, 0.0, f_aero);
                 }
+            }
+            (f_in, f_aero, touched_solid)
+        };
 
-                // 2b. Latt & Chopard Regularized Non-Equilibrium Pressure Outlet + LODI Characteristic CBC
-                if ct == CELL_OUTLET {
-                    let p_target = grid.outlet_gauge_pa[idx];
-                    let rho_target = (1.0 + p_target / p_scale.max(1e-6)).clamp(0.88, 1.12);
-                    let mut u_nb = [0.0f32; 3];
-                    let mut interior_nb: Option<usize> = None;
+        let boundary_cell = |idx: usize,
+                             f_out: &mut [f32; Q],
+                             v_out: &mut [f32; 3],
+                             p_out: &mut f32,
+                             nut_out: &mut f32|
+         -> (f64, f64, [f64; 3]) {
+            let iz = idx / slice;
+            let rem = idx - iz * slice;
+            let iy = rem / nx;
+            let ix = rem - iy * nx;
+
+            let ct = grid.cell_type[idx];
+            if ct == CELL_SOLID || ct == CELL_MOVING_WALL {
+                *v_out = if ct == CELL_MOVING_WALL {
+                    grid.prescribed_vel[idx]
+                } else {
+                    [0.0; 3]
+                };
+                *p_out = 0.0;
+                *nut_out = 0.0;
+                for k in 0..Q {
+                    f_out[k] = WEIGHTS[k];
+                }
+                return (0.0, 0.0, [0.0; 3]);
+            }
+
+            let (mut f_in, f_aero, touched_solid) = stream_cell(idx, ix, iy, iz);
+
+            // Local temperature-dependent molecular relaxation tau_mol
+            let tau_mol = if sc.thermal_enabled && sc.temp_dependent_fluid && idx < temp_field.len() {
+                let mult =
+                    fluid_viscosity_temp_multiplier(sc.rho_phys, temp_field[idx], sc.ambient_temp_c);
+                (0.5 + 3.0 * sc.nu_lb * mult).clamp(0.500_4, 1.45)
+            } else {
+                sc.tau0
+            };
+
+            // 2. Latt & Chopard (2008) Regularized Non-Equilibrium Inlet + Synthetic Turbulence
+            if ct == CELL_INLET {
+                let vp_raw = grid.prescribed_vel[idx];
+                let base_vp = [
+                    vp_raw[0] * inlet_ramp,
+                    vp_raw[1] * inlet_ramp,
+                    vp_raw[2] * inlet_ramp,
+                ];
+                let turb_du = if wall_func_on && sc.inlet_turbulence_pct > 0.05 {
+                    synthetic_inlet_fluctuation(
+                        [
+                            (ix as f32 + 0.5) * sc.dx,
+                            (iy as f32 + 0.5) * sc.dx,
+                            (iz as f32 + 0.5) * sc.dx,
+                        ],
+                        sim_time_s,
+                        base_vp,
+                        sc.inlet_turbulence_pct,
+                        grid.solid_sdf_dx[idx],
+                        sc.dx,
+                    )
+                } else {
+                    [0.0; 3]
+                };
+                let vp = [
+                    base_vp[0] + turb_du[0],
+                    base_vp[1] + turb_du[1],
+                    base_vp[2] + turb_du[2],
+                ];
+                let u_lb = [
+                    (vp[0] * inv_vs).clamp(-0.18, 0.18),
+                    (vp[1] * inv_vs).clamp(-0.18, 0.18),
+                    (vp[2] * inv_vs).clamp(-0.18, 0.18),
+                ];
+                let n_in = detect_boundary_inward_normal(grid, ix, iy, iz);
+                let mut rho = 1.0f32;
+                if let Some(nrm) = n_in {
+                    let nb1 = ((iz as i32 + nrm[2]) as usize * ny
+                        + (iy as i32 + nrm[1]) as usize)
+                        * nx
+                        + (ix as i32 + nrm[0]) as usize;
+                    rho = f_curr[nb1].iter().sum::<f32>().clamp(0.85, 1.15);
+                    if !touched_solid {
+                        for k in 1..Q {
+                            let cn = CX[k] * nrm[0] + CY[k] * nrm[1] + CZ[k] * nrm[2];
+                            if cn > 0 {
+                                let opp = OPP[k];
+                                f_in[k] = feq(k, rho, u_lb) + (f_in[opp] - feq(opp, rho, u_lb));
+                            }
+                        }
+                    }
+                } else {
                     for &(ox, oy, oz) in &[
-                        (-1i32, 0, 0),
-                        (1, 0, 0),
-                        (0, -1, 0),
+                        (1i32, 0, 0),
+                        (-1, 0, 0),
                         (0, 1, 0),
-                        (0, 0, -1),
+                        (0, -1, 0),
                         (0, 0, 1),
+                        (0, 0, -1),
                     ] {
                         let (nxi, nyi, nzi) = (ix as i32 + ox, iy as i32 + oy, iz as i32 + oz);
                         if nxi >= 0
@@ -1533,263 +1524,250 @@ impl CpuSolver {
                                 || nb_ct == CELL_POROUS
                                 || nb_ct == CELL_FAN_DISK
                             {
-                                let v_nb = old_vel[nb];
-                                u_nb = [
-                                    (v_nb[0] * inv_vs).clamp(-0.18, 0.18),
-                                    (v_nb[1] * inv_vs).clamp(-0.18, 0.18),
-                                    (v_nb[2] * inv_vs).clamp(-0.18, 0.18),
-                                ];
-                                interior_nb = Some(nb);
+                                rho = f_curr[nb].iter().sum::<f32>().clamp(0.85, 1.15);
                                 break;
                             }
                         }
                     }
-
-                    let u_out_lb = if sc.non_reflecting_outlet {
-                        let prev = [
-                            (old_vel[idx][0] * inv_vs).clamp(-0.18, 0.18),
-                            (old_vel[idx][1] * inv_vs).clamp(-0.18, 0.18),
-                            (old_vel[idx][2] * inv_vs).clamp(-0.18, 0.18),
-                        ];
-                        [
-                            0.30 * prev[0] + 0.70 * u_nb[0],
-                            0.30 * prev[1] + 0.70 * u_nb[1],
-                            0.30 * prev[2] + 0.70 * u_nb[2],
-                        ]
-                    } else {
-                        u_nb
-                    };
-
-                    if let Some(nb) = interior_nb {
-                        let rho_nb = f_curr[nb].iter().sum::<f32>().clamp(0.85, 1.15);
-                        let mut p_xx = 0.0f32;
-                        let mut p_yy = 0.0f32;
-                        let mut p_zz = 0.0f32;
-                        let mut p_xy = 0.0f32;
-                        let mut p_xz = 0.0f32;
-                        let mut p_yz = 0.0f32;
-                        for k in 0..Q {
-                            let fnq = f_curr[nb][k] - feq(k, rho_nb, u_nb);
-                            let (cx, cy, cz) = (CX[k] as f32, CY[k] as f32, CZ[k] as f32);
-                            p_xx += cx * cx * fnq;
-                            p_yy += cy * cy * fnq;
-                            p_zz += cz * cz * fnq;
-                            p_xy += cx * cy * fnq;
-                            p_xz += cx * cz * fnq;
-                            p_yz += cy * cz * fnq;
-                        }
-                        for k in 0..Q {
-                            let (cx, cy, cz) = (CX[k] as f32, CY[k] as f32, CZ[k] as f32);
-                            let f_reg1 = 4.5
-                                * WEIGHTS[k]
-                                * ((cx * cx - 1.0 / 3.0) * p_xx
-                                    + (cy * cy - 1.0 / 3.0) * p_yy
-                                    + (cz * cz - 1.0 / 3.0) * p_zz
-                                    + 2.0 * (cx * cy * p_xy + cx * cz * p_xz + cy * cz * p_yz));
-                            f_out[k] = (feq(k, rho_target, u_out_lb) + 0.85 * f_reg1).max(0.0);
-                        }
-                    } else {
-                        for k in 0..Q {
-                            f_out[k] = feq(k, rho_target, u_out_lb);
-                        }
-                    }
-                    *v_out = [
-                        u_out_lb[0] * sc.vel_scale,
-                        u_out_lb[1] * sc.vel_scale,
-                        u_out_lb[2] * sc.vel_scale,
-                    ];
-                    *p_out = p_target;
-                    *nut_out = 0.0;
-                    return (0.0, 0.0, f_aero);
                 }
 
-                // 3. Macroscopic density, momentum, and body forces
-                let mut rho = 0.0f32;
-                let mut mx = 0.0f32;
-                let mut my = 0.0f32;
-                let mut mz = 0.0f32;
-                for k in 0..Q {
-                    let fk = f_in[k];
-                    rho += fk;
-                    mx += fk * CX[k] as f32;
-                    my += fk * CY[k] as f32;
-                    mz += fk * CZ[k] as f32;
-                }
-                rho = rho.clamp(0.75, 1.25);
-                let inv_rho = 1.0 / rho;
-
-                let [fx, fy, fz] = compute_cell_body_force_lb(
-                    grid,
-                    sc,
-                    alpha_field,
-                    temp_field,
-                    idx,
-                    ix,
-                    iy,
-                    iz,
-                    ct,
-                    rho,
-                    [mx * inv_rho, my * inv_rho, mz * inv_rho],
-                    accel_to_lb,
-                );
-
-                let mut ux = (mx + 0.5 * fx) * inv_rho;
-                let mut uy = (my + 0.5 * fy) * inv_rho;
-                let mut uz = (mz + 0.5 * fz) * inv_rho;
-
-                if ct == CELL_POROUS {
-                    let k_lin = grid.porous_loss[idx];
-                    let c2 = grid.porous_c2[idx];
-                    let spd_phys = (ux * ux + uy * uy + uz * uz).sqrt() * sc.vel_scale;
-                    ux /= 1.0 + 0.5 * (k_lin + 0.5 * c2[0] * spd_phys) * sc.dx;
-                    uy /= 1.0 + 0.5 * (k_lin + 0.5 * c2[1] * spd_phys) * sc.dx;
-                    uz /= 1.0 + 0.5 * (k_lin + 0.5 * c2[2] * spd_phys) * sc.dx;
-                }
-
-                let u_mag2 = ux * ux + uy * uy + uz * uz;
-                let max_u_lb = 0.19f32;
-                if u_mag2 > max_u_lb * max_u_lb {
-                    let scale = max_u_lb / u_mag2.sqrt();
-                    ux *= scale;
-                    uy *= scale;
-                    uz *= scale;
-                }
-                let u = [ux, uy, uz];
-
-                // 4. Non-equilibrium momentum flux tensor Pi^(1)
-                let mut p_xx = fx * ux;
-                let mut p_yy = fy * uy;
-                let mut p_zz = fz * uz;
-                let mut p_xy = 0.5 * (fx * uy + fy * ux);
-                let mut p_xz = 0.5 * (fx * uz + fz * ux);
-                let mut p_yz = 0.5 * (fy * uz + fz * uy);
-
-                for k in 0..Q {
-                    let f_neq = f_in[k] - feq(k, rho, u);
-                    let (cx, cy, cz) = (CX[k] as f32, CY[k] as f32, CZ[k] as f32);
-                    p_xx += cx * cx * f_neq;
-                    p_yy += cy * cy * f_neq;
-                    p_zz += cz * cz * f_neq;
-                    p_xy += cx * cy * f_neq;
-                    p_xz += cx * cz * f_neq;
-                    p_yz += cy * cz * f_neq;
-                }
-
-                // 5. Subgrid LES + Werner-Wengle wall model + Absorbing Outlet Viscosity Sponge
-                let mut tau_eff = if sc.wale_les {
-                    let nu_t_lb = compute_wale_nut_lb(old_vel, grid, ix, iy, iz, inv_vs);
-                    tau_mol + 3.0 * nu_t_lb
-                } else if sc.cs_les > 0.0 {
-                    let pi_norm = (p_xx * p_xx
-                        + p_yy * p_yy
-                        + p_zz * p_zz
-                        + 2.0 * (p_xy * p_xy + p_xz * p_xz + p_yz * p_yz))
-                    .sqrt();
-                    let c2 = sc.cs_les * sc.cs_les;
-                    0.5 * (tau_mol
-                        + (tau_mol * tau_mol
-                            + 18.0 * std::f32::consts::SQRT_2 * c2 * pi_norm * inv_rho)
-                            .sqrt())
-                } else {
-                    tau_mol
-                };
-                if touched_solid && wall_func_on {
-                    let spd_phys = (ux * ux + uy * uy + uz * uz).sqrt() * sc.vel_scale;
-                    if spd_phys > 1e-4 {
-                        let y_wall = (grid.solid_sdf_dx[idx].clamp(0.10, 1.0) * sc.dx).max(1e-6);
-                        let tau_w_rho = werner_wengle_tau_over_rho(spd_phys, y_wall, sc.nu_phys);
-                        let y_plus = y_wall * tau_w_rho.max(0.0).sqrt() / sc.nu_phys.max(1e-12);
-                        if y_plus > 35.0 {
-                            let blend = ((y_plus - 35.0) / 55.0).clamp(0.0, 1.0);
-                            let nu_wall_phys =
-                                blend * (tau_w_rho * y_wall / spd_phys - sc.nu_phys).max(0.0);
-                            let nu_wall_lb = (nu_wall_phys / nu_scale).clamp(0.0, 0.18);
-                            tau_eff = tau_eff.max(tau_mol + 3.0 * nu_wall_lb);
-                        }
+                // Regularize non-equilibrium stress tensor Pi^(1) at inlet
+                let mut p_xx = 0.0f32;
+                let mut p_yy = 0.0f32;
+                let mut p_zz = 0.0f32;
+                let mut p_xy = 0.0f32;
+                let mut p_xz = 0.0f32;
+                let mut p_yz = 0.0f32;
+                if n_in.is_some() && !touched_solid {
+                    for k in 0..Q {
+                        let fnq = f_in[k] - feq(k, rho, u_lb);
+                        let (cx, cy, cz) = (CX[k] as f32, CY[k] as f32, CZ[k] as f32);
+                        p_xx += cx * cx * fnq;
+                        p_yy += cy * cy * fnq;
+                        p_zz += cz * cz * fnq;
+                        p_xy += cx * cy * fnq;
+                        p_xz += cx * cz * fnq;
+                        p_yz += cy * cz * fnq;
                     }
                 }
-                let nu_t_lb = ((tau_eff - tau_mol) / 3.0).max(0.0);
-                *nut_out = nu_t_lb * nu_scale;
-
-                if sc.outlet_sponge_on && grid.sponge_sigma[idx] > 0.0 {
-                    // Mass- & momentum-conserving viscosity sponge active only for low-viscosity high-Re waves
-                    let high_re_weight = ((0.56 - tau_mol) / 0.06).clamp(0.0, 1.0);
-                    tau_eff += grid.sponge_sigma[idx] * 0.36 * high_re_weight;
-                }
-
-                // 6. 3rd-Order Recursive-Regularized Hermite projection (RR-LBM, Malaspinas 2015) + Guo forcing
-                let omega = 1.0 / tau_eff;
-                let one_minus_omega = 1.0 - omega;
-                let force_pref = 1.0 - 0.5 * omega;
-
-                let a_xxy = rho * ux * ux * uy + one_minus_omega * (2.0 * ux * p_xy + uy * p_xx);
-                let a_xxz = rho * ux * ux * uz + one_minus_omega * (2.0 * ux * p_xz + uz * p_xx);
-                let a_yyx = rho * uy * uy * ux + one_minus_omega * (2.0 * uy * p_xy + ux * p_yy);
-                let a_yyz = rho * uy * uy * uz + one_minus_omega * (2.0 * uy * p_yz + uz * p_yy);
-                let a_zzx = rho * uz * uz * ux + one_minus_omega * (2.0 * uz * p_xz + ux * p_zz);
-                let a_zzy = rho * uz * uz * uy + one_minus_omega * (2.0 * uz * p_yz + uy * p_zz);
-
+                let one_minus_omega = 1.0 - 1.0 / tau_mol;
                 for k in 0..Q {
                     let (cx, cy, cz) = (CX[k] as f32, CY[k] as f32, CZ[k] as f32);
-                    let wk = WEIGHTS[k];
-                    let h_xx = cx * cx - (1.0 / 3.0);
-                    let h_yy = cy * cy - (1.0 / 3.0);
-                    let h_zz = cz * cz - (1.0 / 3.0);
                     let f_reg1 = 4.5
-                        * wk
-                        * (h_xx * p_xx
-                            + h_yy * p_yy
-                            + h_zz * p_zz
+                        * WEIGHTS[k]
+                        * ((cx * cx - 1.0 / 3.0) * p_xx
+                            + (cy * cy - 1.0 / 3.0) * p_yy
+                            + (cz * cz - 1.0 / 3.0) * p_zz
                             + 2.0 * (cx * cy * p_xy + cx * cz * p_xz + cy * cz * p_yz));
-                    let f_reg3 = 13.5
-                        * wk
-                        * (h_xx * (cy * a_xxy + cz * a_xxz)
-                            + h_yy * (cx * a_yyx + cz * a_yyz)
-                            + h_zz * (cx * a_zzx + cy * a_zzy));
+                    f_out[k] = (feq(k, rho, u_lb) + one_minus_omega * f_reg1).max(0.0);
+                }
+                *v_out = vp;
+                *p_out = (rho - 1.0) * p_scale;
+                *nut_out = 0.0;
+                return (0.0, 0.0, f_aero);
+            }
 
-                    let cu = cx * ux + cy * uy + cz * uz;
-                    let cf = cx * fx + cy * fy + cz * fz;
-                    let c_minus_u_f = (cx - ux) * fx + (cy - uy) * fy + (cz - uz) * fz;
-                    let s_guo = force_pref * wk * (3.0 * c_minus_u_f + 9.0 * cu * cf);
-
-                    f_out[k] = feq(k, rho, u) + one_minus_omega * f_reg1 + f_reg3 + s_guo;
+            // 2b. Latt & Chopard Regularized Non-Equilibrium Pressure Outlet + LODI Characteristic CBC
+            {
+                let p_target = grid.outlet_gauge_pa[idx];
+                let rho_target = (1.0 + p_target / p_scale.max(1e-6)).clamp(0.88, 1.12);
+                let mut u_nb = [0.0f32; 3];
+                let mut interior_nb: Option<usize> = None;
+                for &(ox, oy, oz) in &[
+                    (-1i32, 0, 0),
+                    (1, 0, 0),
+                    (0, -1, 0),
+                    (0, 1, 0),
+                    (0, 0, -1),
+                    (0, 0, 1),
+                ] {
+                    let (nxi, nyi, nzi) = (ix as i32 + ox, iy as i32 + oy, iz as i32 + oz);
+                    if nxi >= 0
+                        && nxi < nx as i32
+                        && nyi >= 0
+                        && nyi < ny as i32
+                        && nzi >= 0
+                        && nzi < nz as i32
+                    {
+                        let nb = (nzi as usize * ny + nyi as usize) * nx + nxi as usize;
+                        let nb_ct = grid.cell_type[nb];
+                        if nb_ct == CELL_FLUID
+                            || nb_ct == CELL_POROUS
+                            || nb_ct == CELL_FAN_DISK
+                        {
+                            let v_nb = old_vel[nb];
+                            u_nb = [
+                                (v_nb[0] * inv_vs).clamp(-0.18, 0.18),
+                                (v_nb[1] * inv_vs).clamp(-0.18, 0.18),
+                                (v_nb[2] * inv_vs).clamp(-0.18, 0.18),
+                            ];
+                            interior_nb = Some(nb);
+                            break;
+                        }
+                    }
                 }
 
-                let vx_p = ux * sc.vel_scale;
-                let vy_p = uy * sc.vel_scale;
-                let vz_p = uz * sc.vel_scale;
-                let dv2 = ((vx_p - old_vel[idx][0]).powi(2)
-                    + (vy_p - old_vel[idx][1]).powi(2)
-                    + (vz_p - old_vel[idx][2]).powi(2)) as f64;
-                let v2 = (vx_p * vx_p + vy_p * vy_p + vz_p * vz_p) as f64;
+                let u_out_lb = if sc.non_reflecting_outlet {
+                    let prev = [
+                        (old_vel[idx][0] * inv_vs).clamp(-0.18, 0.18),
+                        (old_vel[idx][1] * inv_vs).clamp(-0.18, 0.18),
+                        (old_vel[idx][2] * inv_vs).clamp(-0.18, 0.18),
+                    ];
+                    [
+                        0.30 * prev[0] + 0.70 * u_nb[0],
+                        0.30 * prev[1] + 0.70 * u_nb[1],
+                        0.30 * prev[2] + 0.70 * u_nb[2],
+                    ]
+                } else {
+                    u_nb
+                };
 
-                *v_out = [vx_p, vy_p, vz_p];
-                *p_out = (rho - 1.0) * p_scale;
-                (dv2, v2, f_aero)
+                if let Some(nb) = interior_nb {
+                    let rho_nb = f_curr[nb].iter().sum::<f32>().clamp(0.85, 1.15);
+                    let mut p_xx = 0.0f32;
+                    let mut p_yy = 0.0f32;
+                    let mut p_zz = 0.0f32;
+                    let mut p_xy = 0.0f32;
+                    let mut p_xz = 0.0f32;
+                    let mut p_yz = 0.0f32;
+                    for k in 0..Q {
+                        let fnq = f_curr[nb][k] - feq(k, rho_nb, u_nb);
+                        let (cx, cy, cz) = (CX[k] as f32, CY[k] as f32, CZ[k] as f32);
+                        p_xx += cx * cx * fnq;
+                        p_yy += cy * cy * fnq;
+                        p_zz += cz * cz * fnq;
+                        p_xy += cx * cy * fnq;
+                        p_xz += cx * cz * fnq;
+                        p_yz += cy * cz * fnq;
+                    }
+                    for k in 0..Q {
+                        let (cx, cy, cz) = (CX[k] as f32, CY[k] as f32, CZ[k] as f32);
+                        let f_reg1 = 4.5
+                            * WEIGHTS[k]
+                            * ((cx * cx - 1.0 / 3.0) * p_xx
+                                + (cy * cy - 1.0 / 3.0) * p_yy
+                                + (cz * cz - 1.0 / 3.0) * p_zz
+                                + 2.0 * (cx * cy * p_xy + cx * cz * p_xz + cy * cz * p_yz));
+                        f_out[k] = (feq(k, rho_target, u_out_lb) + 0.85 * f_reg1).max(0.0);
+                    }
+                } else {
+                    for k in 0..Q {
+                        f_out[k] = feq(k, rho_target, u_out_lb);
+                    }
+                }
+                *v_out = [
+                    u_out_lb[0] * sc.vel_scale,
+                    u_out_lb[1] * sc.vel_scale,
+                    u_out_lb[2] * sc.vel_scale,
+                ];
+                *p_out = p_target;
+                *nut_out = 0.0;
+                (0.0, 0.0, f_aero)
+            }
+        };
+
+        let ctx = FlowCtx {
+            grid,
+            sc,
+            f_curr,
+            old_vel,
+            alpha: alpha_field,
+            temp: temp_field,
+            inv_vs,
+            accel_to_lb,
+            p_scale,
+            nu_scale,
+            tau_floor: 0.500_4,
+            body_force: self.body_force,
+            wall_func_on,
+        };
+        let offsets = stream_offsets19(grid);
+        let (flags, avx2) = (&self.transport.cells.flags, self.transport.avx2);
+        let total = nx * ny * nz;
+        let mut next = std::mem::take(&mut self.macro_next);
+        next.resize(total);
+
+        // One job per x-row; row sums are folded in grid order, so the residual does not depend on
+        // how rayon happened to split the work.
+        let rows: Vec<(f64, f64, [f64; 3])> = self
+            .f_next
+            .par_chunks_mut(nx)
+            .zip(next.velocity.par_chunks_mut(nx))
+            .zip(next.pressure_pa.par_chunks_mut(nx))
+            .zip(next.eddy_viscosity.par_chunks_mut(nx))
+            .enumerate()
+            .with_min_len(8)
+            .map_init(FlowScratch::<Q>::new, |scratch, (row, (((f, v), p), nut))| {
+                let base = row * nx;
+                let (iz, iy) = (row / ny, row % ny);
+                let flags = &flags[base..base + nx];
+                let mut acc = (0.0f64, 0.0f64, [0.0f64; 3]);
+                let mut ix = 0;
+                while ix < nx {
+                    let (collides, end) = next_run(flags, COLLIDE, ix);
+                    if collides {
+                        scratch.begin();
+                        let mut i = ix;
+                        while i < end {
+                            let (is_bulk, stop) = next_run(&flags[..end], BULK, i);
+                            if is_bulk {
+                                scratch.stream_bulk(&ctx, &offsets, i - ix, base + i, stop - i);
+                            } else {
+                                for x in i..stop {
+                                    let idx = base + x;
+                                    let (f_in, f_aero, touched) = stream_cell(idx, x, iy, iz);
+                                    let ct = grid.cell_type[idx];
+                                    scratch.set_cell(&ctx, x - ix, [x, iy, iz], ct, &f_in, touched);
+                                    for a in 0..3 {
+                                        acc.2[a] += f_aero[a];
+                                    }
+                                }
+                            }
+                            i = stop;
+                        }
+                        let r = ix..end;
+                        let (dv2, v2) = flow19_block(
+                            avx2,
+                            &ctx,
+                            scratch,
+                            base + ix,
+                            &mut f[r.clone()],
+                            &mut v[r.clone()],
+                            &mut p[r.clone()],
+                            &mut nut[r],
+                        );
+                        acc.0 += dv2;
+                        acc.1 += v2;
+                    } else {
+                        for i in ix..end {
+                            let c =
+                                boundary_cell(base + i, &mut f[i], &mut v[i], &mut p[i], &mut nut[i]);
+                            for a in 0..3 {
+                                acc.2[a] += c.2[a];
+                            }
+                        }
+                    }
+                    ix = end;
+                }
+                acc
             })
-            .reduce(
-                || (0.0, 0.0, [0.0; 3]),
-                |a, b| {
-                    (
-                        a.0 + b.0,
-                        a.1 + b.1,
-                        [a.2[0] + b.2[0], a.2[1] + b.2[1], a.2[2] + b.2[2]],
-                    )
-                },
-            );
+            .collect();
 
         std::mem::swap(&mut self.f_curr, &mut self.f_next);
-        self.fields.velocity = new_vel;
-        self.fields.pressure_pa = new_p;
-        self.fields.eddy_viscosity = new_nut;
-        self.fields.aero_force_n = integrate_aero_surface_forces(
-            &self.grid,
-            &self.scaling,
-            &self.fields.velocity,
-            &self.fields.pressure_pa,
-        )
-        .unwrap_or([stats.2[0] as f32, stats.2[1] as f32, stats.2[2] as f32]);
+        std::mem::swap(&mut self.fields.velocity, &mut next.velocity);
+        std::mem::swap(&mut self.fields.pressure_pa, &mut next.pressure_pa);
+        std::mem::swap(&mut self.fields.eddy_viscosity, &mut next.eddy_viscosity);
+        self.macro_next = next;
 
+        let mut stats = (0.0f64, 0.0f64, [0.0f64; 3]);
+        for r in rows {
+            stats.0 += r.0;
+            stats.1 += r.1;
+            for a in 0..3 {
+                stats.2[a] += r.2[a];
+            }
+        }
+        self.link_force_n = [stats.2[0] as f32, stats.2[1] as f32, stats.2[2] as f32];
         if stats.1 > 1e-18 {
             (stats.0 / stats.1).sqrt() as f32
         } else {
@@ -1820,262 +1798,192 @@ impl CpuSolver {
         let sym = self.sym_faces;
 
         let old_vel = &self.fields.velocity;
-        let mut new_vel = vec![[0.0f32; 3]; nx * ny * nz];
-        let mut new_p = vec![0.0f32; nx * ny * nz];
-        let mut new_nut = vec![0.0f32; nx * ny * nz];
+        // Pull-streaming of one cell that touches a wall, a thin plate or the domain boundary:
+        // returns the incoming populations, the momentum exchanged with parts [N] and whether a
+        // wall was met.
+        let stream_cell = |idx: usize, ix: usize, iy: usize, iz: usize| {
+            // 1. Pull-stream all 27 directions with Quadratic Bouzidi + `cut_links` + specular symmetry
+            let mut f_in = [0.0f32; Q27];
+            let mut f_aero = [0.0f64; 3];
+            let mut touched_solid = false;
+            let cell_cuts = grid.cut_links[idx];
+            f_in[0] = f_curr[idx][0];
 
-        let stats: (f64, f64, [f64; 3]) = self
-            .f27_next
-            .par_iter_mut()
-            .zip(new_vel.par_iter_mut())
-            .zip(new_p.par_iter_mut())
-            .zip(new_nut.par_iter_mut())
-            .enumerate()
-            .map(|(idx, (((f_out, v_out), p_out), nut_out))| {
-                let iz = idx / slice;
-                let rem = idx - iz * slice;
-                let iy = rem / nx;
-                let ix = rem - iy * nx;
+            for k in 1..Q27 {
+                let opp = D3Q27_OPP[k];
+                let is_cut = (cell_cuts & (1u32 << (opp as u32))) != 0;
+                let c = D3Q27_C[k];
+                let sx = ix as i32 - c[0];
+                let sy = iy as i32 - c[1];
+                let sz = iz as i32 - c[2];
 
-                let ct = grid.cell_type[idx];
-                if ct == CELL_SOLID || ct == CELL_MOVING_WALL {
-                    *v_out = if ct == CELL_MOVING_WALL {
-                        grid.prescribed_vel[idx]
+                let flip_x = (sx < 0 && sym[0]) || (sx >= nx as i32 && sym[1]);
+                let flip_y = (sy < 0 && sym[2]) || (sy >= ny as i32 && sym[3]);
+                let flip_z = (sz < 0 && sym[4]) || (sz >= nz as i32 && sym[5]);
+
+                if sx < 0
+                    || sx >= nx as i32
+                    || sy < 0
+                    || sy >= ny as i32
+                    || sz < 0
+                    || sz >= nz as i32
+                {
+                    if flip_x || flip_y || flip_z {
+                        let sx_c = sx.clamp(0, nx as i32 - 1) as usize;
+                        let sy_c = sy.clamp(0, ny as i32 - 1) as usize;
+                        let sz_c = sz.clamp(0, nz as i32 - 1) as usize;
+                        let rk = reflect_dir27(k, flip_x, flip_y, flip_z);
+                        f_in[k] = f_curr[(sz_c * ny + sy_c) * nx + sx_c][rk];
                     } else {
-                        [0.0; 3]
-                    };
-                    *p_out = 0.0;
-                    *nut_out = 0.0;
-                    for k in 0..Q27 {
-                        f_out[k] = D3Q27_W[k];
+                        f_in[k] = f_curr[idx][opp];
+                        touched_solid = true;
                     }
-                    return (0.0, 0.0, [0.0; 3]);
-                }
-
-                // 1. Pull-stream all 27 directions with Quadratic Bouzidi + `cut_links` + specular symmetry
-                let mut f_in = [0.0f32; Q27];
-                let mut f_aero = [0.0f64; 3];
-                let mut touched_solid = false;
-                let cell_cuts = grid.cut_links[idx];
-                f_in[0] = f_curr[idx][0];
-
-                for k in 1..Q27 {
-                    let opp = D3Q27_OPP[k];
-                    let is_cut = (cell_cuts & (1u32 << (opp as u32))) != 0;
-                    let c = D3Q27_C[k];
-                    let sx = ix as i32 - c[0];
-                    let sy = iy as i32 - c[1];
-                    let sz = iz as i32 - c[2];
-
-                    let flip_x = (sx < 0 && sym[0]) || (sx >= nx as i32 && sym[1]);
-                    let flip_y = (sy < 0 && sym[2]) || (sy >= ny as i32 && sym[3]);
-                    let flip_z = (sz < 0 && sym[4]) || (sz >= nz as i32 && sym[5]);
-
-                    if sx < 0
-                        || sx >= nx as i32
-                        || sy < 0
-                        || sy >= ny as i32
-                        || sz < 0
-                        || sz >= nz as i32
-                    {
-                        if flip_x || flip_y || flip_z {
-                            let sx_c = sx.clamp(0, nx as i32 - 1) as usize;
-                            let sy_c = sy.clamp(0, ny as i32 - 1) as usize;
-                            let sz_c = sz.clamp(0, nz as i32 - 1) as usize;
-                            let rk = reflect_dir27(k, flip_x, flip_y, flip_z);
-                            f_in[k] = f_curr[(sz_c * ny + sy_c) * nx + sx_c][rk];
-                        } else {
-                            f_in[k] = f_curr[idx][opp];
-                            touched_solid = true;
-                        }
-                    } else {
-                        let nb = (sz as usize * ny + sy as usize) * nx + sx as usize;
-                        let nb_ct = grid.cell_type[nb];
-                        if is_cut || nb_ct == CELL_SOLID || nb_ct == CELL_MOVING_WALL {
-                            touched_solid = true;
-                            let f_out_wall = f_curr[idx][opp];
-                            let q_byte = grid.link_q[idx][opp - 1];
-                            let q = if q_byte != 0 {
-                                decode_link_q(q_byte)
-                            } else if !is_cut && grid.part_index[nb] != u16::MAX {
-                                let phi_f = grid.solid_sdf_dx[idx].max(0.02);
-                                let phi_s = grid.solid_sdf_dx[nb].min(-0.02);
-                                (phi_f / (phi_f - phi_s)).clamp(0.05, 0.95)
-                            } else {
-                                0.5
-                            };
-                            let uw = if !is_cut && nb_ct == CELL_MOVING_WALL {
-                                grid.prescribed_vel[nb]
-                            } else {
-                                [0.0; 3]
-                            };
-                            let cu_w = (c[0] as f32 * uw[0]
-                                + c[1] as f32 * uw[1]
-                                + c[2] as f32 * uw[2])
-                                * inv_vs;
-                            let bounced = quadratic_bouzidi_27(
-                                f_curr, grid, idx, ix, iy, iz, k, opp, q, cu_w, D3Q27_W[k],
-                            );
-                            f_in[k] = bounced;
-                            let hit_part = if is_cut {
-                                grid.cut_part_index[idx]
-                            } else {
-                                grid.part_index[nb]
-                            };
-                            if hit_part != u16::MAX {
-                                let co = D3Q27_C[opp];
-                                let impulse = ((f_out_wall + bounced) * force_link_scale) as f64;
-                                f_aero[0] += impulse * (co[0] as f64);
-                                f_aero[1] += impulse * (co[1] as f64);
-                                f_aero[2] += impulse * (co[2] as f64);
-                            }
-                        } else {
-                            f_in[k] = f_curr[nb][k];
-                        }
-                    }
-                }
-
-                let tau_mol = if sc.thermal_enabled && sc.temp_dependent_fluid && idx < temp_field.len() {
-                    let mult =
-                        fluid_viscosity_temp_multiplier(sc.rho_phys, temp_field[idx], sc.ambient_temp_c);
-                    (0.5 + 3.0 * sc.nu_lb * mult).clamp(0.500_000_5, 1.45)
                 } else {
-                    sc.tau0
-                };
-
-                // 2. Latt & Chopard Regularized Non-Equilibrium Inlet (D3Q27)
-                if ct == CELL_INLET {
-                    let vp_raw = grid.prescribed_vel[idx];
-                    let base_vp = [
-                        vp_raw[0] * inlet_ramp,
-                        vp_raw[1] * inlet_ramp,
-                        vp_raw[2] * inlet_ramp,
-                    ];
-                    let turb_du = if wall_func_on && sc.inlet_turbulence_pct > 0.05 {
-                        synthetic_inlet_fluctuation(
-                            [
-                                (ix as f32 + 0.5) * sc.dx,
-                                (iy as f32 + 0.5) * sc.dx,
-                                (iz as f32 + 0.5) * sc.dx,
-                            ],
-                            sim_time_s,
-                            base_vp,
-                            sc.inlet_turbulence_pct,
-                            grid.solid_sdf_dx[idx],
-                            sc.dx,
-                        )
-                    } else {
-                        [0.0; 3]
-                    };
-                    let vp = [
-                        base_vp[0] + turb_du[0],
-                        base_vp[1] + turb_du[1],
-                        base_vp[2] + turb_du[2],
-                    ];
-                    let u_lb = [
-                        (vp[0] * inv_vs).clamp(-0.18, 0.18),
-                        (vp[1] * inv_vs).clamp(-0.18, 0.18),
-                        (vp[2] * inv_vs).clamp(-0.18, 0.18),
-                    ];
-                    let n_in = detect_boundary_inward_normal(grid, ix, iy, iz);
-                    let mut rho = 1.0f32;
-                    if let Some(nrm) = n_in {
-                        let nb1 = ((iz as i32 + nrm[2]) as usize * ny
-                            + (iy as i32 + nrm[1]) as usize)
-                            * nx
-                            + (ix as i32 + nrm[0]) as usize;
-                        rho = f_curr[nb1].iter().sum::<f32>().clamp(0.85, 1.15);
-                        if !touched_solid {
-                            for k in 1..Q27 {
-                                let c = D3Q27_C[k];
-                                let cn = c[0] * nrm[0] + c[1] * nrm[1] + c[2] * nrm[2];
-                                if cn > 0 {
-                                    let opp = D3Q27_OPP[k];
-                                    f_in[k] =
-                                        feq27(k, rho, u_lb) + (f_in[opp] - feq27(opp, rho, u_lb));
-                                }
-                            }
+                    let nb = (sz as usize * ny + sy as usize) * nx + sx as usize;
+                    let nb_ct = grid.cell_type[nb];
+                    if is_cut || nb_ct == CELL_SOLID || nb_ct == CELL_MOVING_WALL {
+                        touched_solid = true;
+                        let f_out_wall = f_curr[idx][opp];
+                        let q_byte = grid.link_q[idx][opp - 1];
+                        let q = if q_byte != 0 {
+                            decode_link_q(q_byte)
+                        } else if !is_cut && grid.part_index[nb] != u16::MAX {
+                            let phi_f = grid.solid_sdf_dx[idx].max(0.02);
+                            let phi_s = grid.solid_sdf_dx[nb].min(-0.02);
+                            (phi_f / (phi_f - phi_s)).clamp(0.05, 0.95)
+                        } else {
+                            0.5
+                        };
+                        let uw = if !is_cut && nb_ct == CELL_MOVING_WALL {
+                            grid.prescribed_vel[nb]
+                        } else {
+                            [0.0; 3]
+                        };
+                        let cu_w = (c[0] as f32 * uw[0]
+                            + c[1] as f32 * uw[1]
+                            + c[2] as f32 * uw[2])
+                            * inv_vs;
+                        let bounced = quadratic_bouzidi_27(
+                            f_curr, grid, idx, ix, iy, iz, k, opp, q, cu_w, D3Q27_W[k],
+                        );
+                        f_in[k] = bounced;
+                        let hit_part = if is_cut {
+                            grid.cut_part_index[idx]
+                        } else {
+                            grid.part_index[nb]
+                        };
+                        if hit_part != u16::MAX {
+                            let co = D3Q27_C[opp];
+                            let impulse = ((f_out_wall + bounced) * force_link_scale) as f64;
+                            f_aero[0] += impulse * (co[0] as f64);
+                            f_aero[1] += impulse * (co[1] as f64);
+                            f_aero[2] += impulse * (co[2] as f64);
                         }
                     } else {
-                        for &(ox, oy, oz) in &[
-                            (1i32, 0, 0),
-                            (-1, 0, 0),
-                            (0, 1, 0),
-                            (0, -1, 0),
-                            (0, 0, 1),
-                            (0, 0, -1),
-                        ] {
-                            let (nxi, nyi, nzi) = (ix as i32 + ox, iy as i32 + oy, iz as i32 + oz);
-                            if nxi >= 0
-                                && nxi < nx as i32
-                                && nyi >= 0
-                                && nyi < ny as i32
-                                && nzi >= 0
-                                && nzi < nz as i32
-                            {
-                                let nb = (nzi as usize * ny + nyi as usize) * nx + nxi as usize;
-                                let nb_ct = grid.cell_type[nb];
-                                if nb_ct == CELL_FLUID
-                                    || nb_ct == CELL_POROUS
-                                    || nb_ct == CELL_FAN_DISK
-                                {
-                                    rho = f_curr[nb].iter().sum::<f32>().clamp(0.85, 1.15);
-                                    break;
-                                }
-                            }
-                        }
+                        f_in[k] = f_curr[nb][k];
                     }
-
-                    let mut p_xx = 0.0f32;
-                    let mut p_yy = 0.0f32;
-                    let mut p_zz = 0.0f32;
-                    let mut p_xy = 0.0f32;
-                    let mut p_xz = 0.0f32;
-                    let mut p_yz = 0.0f32;
-                    if n_in.is_some() && !touched_solid {
-                        for k in 0..Q27 {
-                            let fnq = f_in[k] - feq27(k, rho, u_lb);
-                            let c = D3Q27_C[k];
-                            let (cx, cy, cz) = (c[0] as f32, c[1] as f32, c[2] as f32);
-                            p_xx += cx * cx * fnq;
-                            p_yy += cy * cy * fnq;
-                            p_zz += cz * cz * fnq;
-                            p_xy += cx * cy * fnq;
-                            p_xz += cx * cz * fnq;
-                            p_yz += cy * cz * fnq;
-                        }
-                    }
-                    let one_minus_omega = 1.0 - 1.0 / tau_mol;
-                    for k in 0..Q27 {
-                        let c = D3Q27_C[k];
-                        let (cx, cy, cz) = (c[0] as f32, c[1] as f32, c[2] as f32);
-                        let f_reg1 = 4.5
-                            * D3Q27_W[k]
-                            * ((cx * cx - 1.0 / 3.0) * p_xx
-                                + (cy * cy - 1.0 / 3.0) * p_yy
-                                + (cz * cz - 1.0 / 3.0) * p_zz
-                                + 2.0 * (cx * cy * p_xy + cx * cz * p_xz + cy * cz * p_yz));
-                        f_out[k] = (feq27(k, rho, u_lb) + one_minus_omega * f_reg1).max(0.0);
-                    }
-                    *v_out = vp;
-                    *p_out = (rho - 1.0) * p_scale;
-                    *nut_out = 0.0;
-                    return (0.0, 0.0, f_aero);
                 }
+            }
+            (f_in, f_aero, touched_solid)
+        };
 
-                // 2b. Latt & Chopard Regularized Non-Equilibrium Pressure Outlet + LODI CBC (D3Q27)
-                if ct == CELL_OUTLET {
-                    let p_target = grid.outlet_gauge_pa[idx];
-                    let rho_target = (1.0 + p_target / p_scale.max(1e-6)).clamp(0.88, 1.12);
-                    let mut u_nb = [0.0f32; 3];
-                    let mut interior_nb: Option<usize> = None;
+        let boundary_cell = |idx: usize,
+                             f_out: &mut [f32; Q27],
+                             v_out: &mut [f32; 3],
+                             p_out: &mut f32,
+                             nut_out: &mut f32|
+         -> (f64, f64, [f64; 3]) {
+            let iz = idx / slice;
+            let rem = idx - iz * slice;
+            let iy = rem / nx;
+            let ix = rem - iy * nx;
+
+            let ct = grid.cell_type[idx];
+            if ct == CELL_SOLID || ct == CELL_MOVING_WALL {
+                *v_out = if ct == CELL_MOVING_WALL {
+                    grid.prescribed_vel[idx]
+                } else {
+                    [0.0; 3]
+                };
+                *p_out = 0.0;
+                *nut_out = 0.0;
+                for k in 0..Q27 {
+                    f_out[k] = D3Q27_W[k];
+                }
+                return (0.0, 0.0, [0.0; 3]);
+            }
+
+            let (mut f_in, f_aero, touched_solid) = stream_cell(idx, ix, iy, iz);
+
+            let tau_mol = if sc.thermal_enabled && sc.temp_dependent_fluid && idx < temp_field.len() {
+                let mult =
+                    fluid_viscosity_temp_multiplier(sc.rho_phys, temp_field[idx], sc.ambient_temp_c);
+                (0.5 + 3.0 * sc.nu_lb * mult).clamp(0.500_000_5, 1.45)
+            } else {
+                sc.tau0
+            };
+
+            // 2. Latt & Chopard Regularized Non-Equilibrium Inlet (D3Q27)
+            if ct == CELL_INLET {
+                let vp_raw = grid.prescribed_vel[idx];
+                let base_vp = [
+                    vp_raw[0] * inlet_ramp,
+                    vp_raw[1] * inlet_ramp,
+                    vp_raw[2] * inlet_ramp,
+                ];
+                let turb_du = if wall_func_on && sc.inlet_turbulence_pct > 0.05 {
+                    synthetic_inlet_fluctuation(
+                        [
+                            (ix as f32 + 0.5) * sc.dx,
+                            (iy as f32 + 0.5) * sc.dx,
+                            (iz as f32 + 0.5) * sc.dx,
+                        ],
+                        sim_time_s,
+                        base_vp,
+                        sc.inlet_turbulence_pct,
+                        grid.solid_sdf_dx[idx],
+                        sc.dx,
+                    )
+                } else {
+                    [0.0; 3]
+                };
+                let vp = [
+                    base_vp[0] + turb_du[0],
+                    base_vp[1] + turb_du[1],
+                    base_vp[2] + turb_du[2],
+                ];
+                let u_lb = [
+                    (vp[0] * inv_vs).clamp(-0.18, 0.18),
+                    (vp[1] * inv_vs).clamp(-0.18, 0.18),
+                    (vp[2] * inv_vs).clamp(-0.18, 0.18),
+                ];
+                let n_in = detect_boundary_inward_normal(grid, ix, iy, iz);
+                let mut rho = 1.0f32;
+                if let Some(nrm) = n_in {
+                    let nb1 = ((iz as i32 + nrm[2]) as usize * ny
+                        + (iy as i32 + nrm[1]) as usize)
+                        * nx
+                        + (ix as i32 + nrm[0]) as usize;
+                    rho = f_curr[nb1].iter().sum::<f32>().clamp(0.85, 1.15);
+                    if !touched_solid {
+                        for k in 1..Q27 {
+                            let c = D3Q27_C[k];
+                            let cn = c[0] * nrm[0] + c[1] * nrm[1] + c[2] * nrm[2];
+                            if cn > 0 {
+                                let opp = D3Q27_OPP[k];
+                                f_in[k] =
+                                    feq27(k, rho, u_lb) + (f_in[opp] - feq27(opp, rho, u_lb));
+                            }
+                        }
+                    }
+                } else {
                     for &(ox, oy, oz) in &[
-                        (-1i32, 0, 0),
-                        (1, 0, 0),
-                        (0, -1, 0),
+                        (1i32, 0, 0),
+                        (-1, 0, 0),
                         (0, 1, 0),
-                        (0, 0, -1),
+                        (0, -1, 0),
                         (0, 0, 1),
+                        (0, 0, -1),
                     ] {
                         let (nxi, nyi, nzi) = (ix as i32 + ox, iy as i32 + oy, iz as i32 + oz);
                         if nxi >= 0
@@ -2091,447 +1999,329 @@ impl CpuSolver {
                                 || nb_ct == CELL_POROUS
                                 || nb_ct == CELL_FAN_DISK
                             {
-                                let v_nb = old_vel[nb];
-                                u_nb = [
-                                    (v_nb[0] * inv_vs).clamp(-0.18, 0.18),
-                                    (v_nb[1] * inv_vs).clamp(-0.18, 0.18),
-                                    (v_nb[2] * inv_vs).clamp(-0.18, 0.18),
-                                ];
-                                interior_nb = Some(nb);
+                                rho = f_curr[nb].iter().sum::<f32>().clamp(0.85, 1.15);
                                 break;
                             }
                         }
                     }
-                    let u_out_lb = if sc.non_reflecting_outlet {
-                        let prev = [
-                            (old_vel[idx][0] * inv_vs).clamp(-0.18, 0.18),
-                            (old_vel[idx][1] * inv_vs).clamp(-0.18, 0.18),
-                            (old_vel[idx][2] * inv_vs).clamp(-0.18, 0.18),
-                        ];
-                        [
-                            0.30 * prev[0] + 0.70 * u_nb[0],
-                            0.30 * prev[1] + 0.70 * u_nb[1],
-                            0.30 * prev[2] + 0.70 * u_nb[2],
-                        ]
-                    } else {
-                        u_nb
-                    };
+                }
 
-                    if let Some(nb) = interior_nb {
-                        let rho_nb = f_curr[nb].iter().sum::<f32>().clamp(0.85, 1.15);
-                        let mut p_xx = 0.0f32;
-                        let mut p_yy = 0.0f32;
-                        let mut p_zz = 0.0f32;
-                        let mut p_xy = 0.0f32;
-                        let mut p_xz = 0.0f32;
-                        let mut p_yz = 0.0f32;
-                        for k in 0..Q27 {
-                            let fnq = f_curr[nb][k] - feq27(k, rho_nb, u_nb);
-                            let c = D3Q27_C[k];
-                            let (cx, cy, cz) = (c[0] as f32, c[1] as f32, c[2] as f32);
-                            p_xx += cx * cx * fnq;
-                            p_yy += cy * cy * fnq;
-                            p_zz += cz * cz * fnq;
-                            p_xy += cx * cy * fnq;
-                            p_xz += cx * cz * fnq;
-                            p_yz += cy * cz * fnq;
-                        }
-                        for k in 0..Q27 {
-                            let c = D3Q27_C[k];
-                            let (cx, cy, cz) = (c[0] as f32, c[1] as f32, c[2] as f32);
-                            let f_reg1 = 4.5
-                                * D3Q27_W[k]
-                                * ((cx * cx - 1.0 / 3.0) * p_xx
-                                    + (cy * cy - 1.0 / 3.0) * p_yy
-                                    + (cz * cz - 1.0 / 3.0) * p_zz
-                                    + 2.0 * (cx * cy * p_xy + cx * cz * p_xz + cy * cz * p_yz));
-                            f_out[k] = (feq27(k, rho_target, u_out_lb) + 0.85 * f_reg1).max(0.0);
-                        }
-                    } else {
-                        for k in 0..Q27 {
-                            f_out[k] = feq27(k, rho_target, u_out_lb);
-                        }
+                let mut p_xx = 0.0f32;
+                let mut p_yy = 0.0f32;
+                let mut p_zz = 0.0f32;
+                let mut p_xy = 0.0f32;
+                let mut p_xz = 0.0f32;
+                let mut p_yz = 0.0f32;
+                if n_in.is_some() && !touched_solid {
+                    for k in 0..Q27 {
+                        let fnq = f_in[k] - feq27(k, rho, u_lb);
+                        let c = D3Q27_C[k];
+                        let (cx, cy, cz) = (c[0] as f32, c[1] as f32, c[2] as f32);
+                        p_xx += cx * cx * fnq;
+                        p_yy += cy * cy * fnq;
+                        p_zz += cz * cz * fnq;
+                        p_xy += cx * cy * fnq;
+                        p_xz += cx * cz * fnq;
+                        p_yz += cy * cz * fnq;
                     }
-                    *v_out = [
-                        u_out_lb[0] * sc.vel_scale,
-                        u_out_lb[1] * sc.vel_scale,
-                        u_out_lb[2] * sc.vel_scale,
-                    ];
-                    *p_out = p_target;
-                    *nut_out = 0.0;
-                    return (0.0, 0.0, f_aero);
                 }
-
-                // 3. Conserved moments & body forces
-                let mut rho = 0.0f32;
-                let mut mx = 0.0f32;
-                let mut my = 0.0f32;
-                let mut mz = 0.0f32;
-                for k in 0..Q27 {
-                    let fk = f_in[k];
-                    let c = D3Q27_C[k];
-                    rho += fk;
-                    mx += fk * c[0] as f32;
-                    my += fk * c[1] as f32;
-                    mz += fk * c[2] as f32;
-                }
-                rho = rho.clamp(0.75, 1.25);
-                let inv_rho = 1.0 / rho;
-
-                let [fx, fy, fz] = compute_cell_body_force_lb(
-                    grid,
-                    sc,
-                    alpha_field,
-                    temp_field,
-                    idx,
-                    ix,
-                    iy,
-                    iz,
-                    ct,
-                    rho,
-                    [mx * inv_rho, my * inv_rho, mz * inv_rho],
-                    accel_to_lb,
-                );
-
-                let mut ux = (mx + 0.5 * fx) * inv_rho;
-                let mut uy = (my + 0.5 * fy) * inv_rho;
-                let mut uz = (mz + 0.5 * fz) * inv_rho;
-
-                if ct == CELL_POROUS {
-                    let k_lin = grid.porous_loss[idx];
-                    let c2 = grid.porous_c2[idx];
-                    let spd_phys = (ux * ux + uy * uy + uz * uz).sqrt() * sc.vel_scale;
-                    ux /= 1.0 + 0.5 * (k_lin + 0.5 * c2[0] * spd_phys) * sc.dx;
-                    uy /= 1.0 + 0.5 * (k_lin + 0.5 * c2[1] * spd_phys) * sc.dx;
-                    uz /= 1.0 + 0.5 * (k_lin + 0.5 * c2[2] * spd_phys) * sc.dx;
-                }
-
-                let u_mag2 = ux * ux + uy * uy + uz * uz;
-                let max_u_lb = 0.19f32;
-                if u_mag2 > max_u_lb * max_u_lb {
-                    let scale = max_u_lb / u_mag2.sqrt();
-                    ux *= scale;
-                    uy *= scale;
-                    uz *= scale;
-                }
-                // Effective force consistent with porous/Mach-clamped velocity
-                let fx_eff = rho * ux * 2.0 - 2.0 * mx;
-                let fy_eff = rho * uy * 2.0 - 2.0 * my;
-                let fz_eff = rho * uz * 2.0 - 2.0 * mz;
-                let _ = (fx_eff, fy_eff, fz_eff);
-
-                // 4. Forward 3D Separable Chimera Transform: f_in[27] -> central moments kap[3][3][3]
-                let mut kap = [[[0.0f32; 3]; 3]; 3];
+                let one_minus_omega = 1.0 - 1.0 / tau_mol;
                 for k in 0..Q27 {
                     let c = D3Q27_C[k];
-                    kap[(c[0] + 1) as usize][(c[1] + 1) as usize][(c[2] + 1) as usize] = f_in[k];
+                    let (cx, cy, cz) = (c[0] as f32, c[1] as f32, c[2] as f32);
+                    let f_reg1 = 4.5
+                        * D3Q27_W[k]
+                        * ((cx * cx - 1.0 / 3.0) * p_xx
+                            + (cy * cy - 1.0 / 3.0) * p_yy
+                            + (cz * cz - 1.0 / 3.0) * p_zz
+                            + 2.0 * (cx * cy * p_xy + cx * cz * p_xz + cy * cz * p_yz));
+                    f_out[k] = (feq27(k, rho, u_lb) + one_minus_omega * f_reg1).max(0.0);
                 }
-                // 1D Chimera along Z (around uz)
-                for a in 0..3 {
-                    for b in 0..3 {
-                        let (gm, g0, gp) = (kap[a][b][0], kap[a][b][1], kap[a][b][2]);
-                        let m0 = gm + g0 + gp;
-                        let m1 = (gp - gm) - uz * m0;
-                        let m2 = (gp + gm) - 2.0 * uz * m1 - uz * uz * m0;
-                        kap[a][b][0] = m0;
-                        kap[a][b][1] = m1;
-                        kap[a][b][2] = m2;
-                    }
-                }
-                // 1D Chimera along Y (around uy)
-                for a in 0..3 {
-                    for g in 0..3 {
-                        let (gm, g0, gp) = (kap[a][0][g], kap[a][1][g], kap[a][2][g]);
-                        let m0 = gm + g0 + gp;
-                        let m1 = (gp - gm) - uy * m0;
-                        let m2 = (gp + gm) - 2.0 * uy * m1 - uy * uy * m0;
-                        kap[a][0][g] = m0;
-                        kap[a][1][g] = m1;
-                        kap[a][2][g] = m2;
-                    }
-                }
-                // 1D Chimera along X (around ux)
-                for b in 0..3 {
-                    for g in 0..3 {
-                        let (gm, g0, gp) = (kap[0][b][g], kap[1][b][g], kap[2][b][g]);
-                        let m0 = gm + g0 + gp;
-                        let m1 = (gp - gm) - ux * m0;
-                        let m2 = (gp + gm) - 2.0 * ux * m1 - ux * ux * m0;
-                        kap[0][b][g] = m0;
-                        kap[1][b][g] = m1;
-                        kap[2][b][g] = m2;
-                    }
-                }
-
-                // 5. Subgrid LES + Werner-Wengle Wall Model + Outlet Viscosity Sponge
-                let p_xx = kap[2][0][0] - rho * (1.0 / 3.0);
-                let p_yy = kap[0][2][0] - rho * (1.0 / 3.0);
-                let p_zz = kap[0][0][2] - rho * (1.0 / 3.0);
-                let p_xy = kap[1][1][0];
-                let p_xz = kap[1][0][1];
-                let p_yz = kap[0][1][1];
-
-                let mut tau_eff = if sc.wale_les {
-                    let nu_t_lb = compute_wale_nut_lb(old_vel, grid, ix, iy, iz, inv_vs);
-                    tau_mol + 3.0 * nu_t_lb
-                } else if sc.cs_les > 0.0 {
-                    let pi_norm = (p_xx * p_xx
-                        + p_yy * p_yy
-                        + p_zz * p_zz
-                        + 2.0 * (p_xy * p_xy + p_xz * p_xz + p_yz * p_yz))
-                    .sqrt();
-                    let c2 = sc.cs_les * sc.cs_les;
-                    0.5 * (tau_mol
-                        + (tau_mol * tau_mol
-                            + 18.0 * std::f32::consts::SQRT_2 * c2 * pi_norm * inv_rho)
-                            .sqrt())
-                } else {
-                    tau_mol
-                };
-                if touched_solid && wall_func_on {
-                    let spd_phys = (ux * ux + uy * uy + uz * uz).sqrt() * sc.vel_scale;
-                    if spd_phys > 1e-4 {
-                        let y_wall = (grid.solid_sdf_dx[idx].clamp(0.10, 1.0) * sc.dx).max(1e-6);
-                        let tau_w_rho = werner_wengle_tau_over_rho(spd_phys, y_wall, sc.nu_phys);
-                        let y_plus = y_wall * tau_w_rho.max(0.0).sqrt() / sc.nu_phys.max(1e-12);
-                        if y_plus > 35.0 {
-                            let blend = ((y_plus - 35.0) / 55.0).clamp(0.0, 1.0);
-                            let nu_wall_phys =
-                                blend * (tau_w_rho * y_wall / spd_phys - sc.nu_phys).max(0.0);
-                            let nu_wall_lb = (nu_wall_phys / nu_scale).clamp(0.0, 0.18);
-                            tau_eff = tau_eff.max(tau_mol + 3.0 * nu_wall_lb);
-                        }
-                    }
-                }
-                let nu_t_lb = ((tau_eff - tau_mol) / 3.0).max(0.0);
-                *nut_out = nu_t_lb * nu_scale;
-
-                if sc.outlet_sponge_on && grid.sponge_sigma[idx] > 0.0 {
-                    let high_re_weight = ((0.56 - tau_mol) / 0.06).clamp(0.0, 1.0);
-                    tau_eff += grid.sponge_sigma[idx] * 0.36 * high_re_weight;
-                }
-
-                // 6. Geier et al. (2015) Cumulant Collision in Central-Moment Space
-                let omega1 = 1.0 / tau_eff;
-                let one_minus_w1 = 1.0 - omega1;
-
-                // Conserved 0th & exact post-collision 1st central moments (+0.5 * F_eff)
-                let k000 = rho;
-                let k100 = rho * ux - mx;
-                let k010 = rho * uy - my;
-                let k001 = rho * uz - mz;
-
-                // 2nd-order shear & bulk cumulants (bulk rate omega_b = 1.0 -> trace = rho)
-                let k110 = one_minus_w1 * kap[1][1][0];
-                let k101 = one_minus_w1 * kap[1][0][1];
-                let k011 = one_minus_w1 * kap[0][1][1];
-                let d_xy = one_minus_w1 * (kap[2][0][0] - kap[0][2][0]);
-                let d_xz = one_minus_w1 * (kap[2][0][0] - kap[0][0][2]);
-                let k200 = (1.0 / 3.0) * (rho + d_xy + d_xz);
-                let k020 = k200 - d_xy;
-                let k002 = k200 - d_xz;
-
-                // Exact Gaussian Cumulant Equilibria for 4th & 6th order (C_3 = C_4 = C_5 = C_6 = 0)
-                let k220 = inv_rho * (k200 * k020 + 2.0 * k110 * k110);
-                let k202 = inv_rho * (k200 * k002 + 2.0 * k101 * k101);
-                let k022 = inv_rho * (k020 * k002 + 2.0 * k011 * k011);
-                let k211 = inv_rho * (k200 * k011 + 2.0 * k110 * k101);
-                let k121 = inv_rho * (k020 * k101 + 2.0 * k110 * k011);
-                let k112 = inv_rho * (k002 * k110 + 2.0 * k101 * k011);
-                let k222 = (inv_rho * inv_rho)
-                    * (k200 * k020 * k002
-                        + 2.0 * k200 * k011 * k011
-                        + 2.0 * k020 * k101 * k101
-                        + 2.0 * k002 * k110 * k110
-                        + 8.0 * k110 * k101 * k011);
-
-                kap = [[[0.0f32; 3]; 3]; 3];
-                kap[0][0][0] = k000;
-                kap[1][0][0] = k100;
-                kap[0][1][0] = k010;
-                kap[0][0][1] = k001;
-                kap[2][0][0] = k200;
-                kap[0][2][0] = k020;
-                kap[0][0][2] = k002;
-                kap[1][1][0] = k110;
-                kap[1][0][1] = k101;
-                kap[0][1][1] = k011;
-                kap[2][2][0] = k220;
-                kap[2][0][2] = k202;
-                kap[0][2][2] = k022;
-                kap[2][1][1] = k211;
-                kap[1][2][1] = k121;
-                kap[1][1][2] = k112;
-                kap[2][2][2] = k222;
-
-                // 7. Inverse 3D Separable Chimera Transform: kap[3][3][3] -> f_out[27]
-                for b in 0..3 {
-                    for g in 0..3 {
-                        let (m0, m1, m2) = (kap[0][b][g], kap[1][b][g], kap[2][b][g]);
-                        let r1 = m1 + ux * m0;
-                        let r2 = m2 + 2.0 * ux * m1 + ux * ux * m0;
-                        kap[0][b][g] = 0.5 * (r2 - r1);
-                        kap[1][b][g] = m0 - r2;
-                        kap[2][b][g] = 0.5 * (r2 + r1);
-                    }
-                }
-                for a in 0..3 {
-                    for g in 0..3 {
-                        let (m0, m1, m2) = (kap[a][0][g], kap[a][1][g], kap[a][2][g]);
-                        let r1 = m1 + uy * m0;
-                        let r2 = m2 + 2.0 * uy * m1 + uy * uy * m0;
-                        kap[a][0][g] = 0.5 * (r2 - r1);
-                        kap[a][1][g] = m0 - r2;
-                        kap[a][2][g] = 0.5 * (r2 + r1);
-                    }
-                }
-                for a in 0..3 {
-                    for b in 0..3 {
-                        let (m0, m1, m2) = (kap[a][b][0], kap[a][b][1], kap[a][b][2]);
-                        let r1 = m1 + uz * m0;
-                        let r2 = m2 + 2.0 * uz * m1 + uz * uz * m0;
-                        kap[a][b][0] = 0.5 * (r2 - r1);
-                        kap[a][b][1] = m0 - r2;
-                        kap[a][b][2] = 0.5 * (r2 + r1);
-                    }
-                }
-                for k in 0..Q27 {
-                    let c = D3Q27_C[k];
-                    f_out[k] =
-                        kap[(c[0] + 1) as usize][(c[1] + 1) as usize][(c[2] + 1) as usize];
-                }
-
-                let vx_p = ux * sc.vel_scale;
-                let vy_p = uy * sc.vel_scale;
-                let vz_p = uz * sc.vel_scale;
-                let dv2 = ((vx_p - old_vel[idx][0]).powi(2)
-                    + (vy_p - old_vel[idx][1]).powi(2)
-                    + (vz_p - old_vel[idx][2]).powi(2)) as f64;
-                let v2 = (vx_p * vx_p + vy_p * vy_p + vz_p * vz_p) as f64;
-
-                *v_out = [vx_p, vy_p, vz_p];
+                *v_out = vp;
                 *p_out = (rho - 1.0) * p_scale;
-                (dv2, v2, f_aero)
+                *nut_out = 0.0;
+                return (0.0, 0.0, f_aero);
+            }
+
+            // 2b. Latt & Chopard Regularized Non-Equilibrium Pressure Outlet + LODI CBC (D3Q27)
+            {
+                let p_target = grid.outlet_gauge_pa[idx];
+                let rho_target = (1.0 + p_target / p_scale.max(1e-6)).clamp(0.88, 1.12);
+                let mut u_nb = [0.0f32; 3];
+                let mut interior_nb: Option<usize> = None;
+                for &(ox, oy, oz) in &[
+                    (-1i32, 0, 0),
+                    (1, 0, 0),
+                    (0, -1, 0),
+                    (0, 1, 0),
+                    (0, 0, -1),
+                    (0, 0, 1),
+                ] {
+                    let (nxi, nyi, nzi) = (ix as i32 + ox, iy as i32 + oy, iz as i32 + oz);
+                    if nxi >= 0
+                        && nxi < nx as i32
+                        && nyi >= 0
+                        && nyi < ny as i32
+                        && nzi >= 0
+                        && nzi < nz as i32
+                    {
+                        let nb = (nzi as usize * ny + nyi as usize) * nx + nxi as usize;
+                        let nb_ct = grid.cell_type[nb];
+                        if nb_ct == CELL_FLUID
+                            || nb_ct == CELL_POROUS
+                            || nb_ct == CELL_FAN_DISK
+                        {
+                            let v_nb = old_vel[nb];
+                            u_nb = [
+                                (v_nb[0] * inv_vs).clamp(-0.18, 0.18),
+                                (v_nb[1] * inv_vs).clamp(-0.18, 0.18),
+                                (v_nb[2] * inv_vs).clamp(-0.18, 0.18),
+                            ];
+                            interior_nb = Some(nb);
+                            break;
+                        }
+                    }
+                }
+                let u_out_lb = if sc.non_reflecting_outlet {
+                    let prev = [
+                        (old_vel[idx][0] * inv_vs).clamp(-0.18, 0.18),
+                        (old_vel[idx][1] * inv_vs).clamp(-0.18, 0.18),
+                        (old_vel[idx][2] * inv_vs).clamp(-0.18, 0.18),
+                    ];
+                    [
+                        0.30 * prev[0] + 0.70 * u_nb[0],
+                        0.30 * prev[1] + 0.70 * u_nb[1],
+                        0.30 * prev[2] + 0.70 * u_nb[2],
+                    ]
+                } else {
+                    u_nb
+                };
+
+                if let Some(nb) = interior_nb {
+                    let rho_nb = f_curr[nb].iter().sum::<f32>().clamp(0.85, 1.15);
+                    let mut p_xx = 0.0f32;
+                    let mut p_yy = 0.0f32;
+                    let mut p_zz = 0.0f32;
+                    let mut p_xy = 0.0f32;
+                    let mut p_xz = 0.0f32;
+                    let mut p_yz = 0.0f32;
+                    for k in 0..Q27 {
+                        let fnq = f_curr[nb][k] - feq27(k, rho_nb, u_nb);
+                        let c = D3Q27_C[k];
+                        let (cx, cy, cz) = (c[0] as f32, c[1] as f32, c[2] as f32);
+                        p_xx += cx * cx * fnq;
+                        p_yy += cy * cy * fnq;
+                        p_zz += cz * cz * fnq;
+                        p_xy += cx * cy * fnq;
+                        p_xz += cx * cz * fnq;
+                        p_yz += cy * cz * fnq;
+                    }
+                    for k in 0..Q27 {
+                        let c = D3Q27_C[k];
+                        let (cx, cy, cz) = (c[0] as f32, c[1] as f32, c[2] as f32);
+                        let f_reg1 = 4.5
+                            * D3Q27_W[k]
+                            * ((cx * cx - 1.0 / 3.0) * p_xx
+                                + (cy * cy - 1.0 / 3.0) * p_yy
+                                + (cz * cz - 1.0 / 3.0) * p_zz
+                                + 2.0 * (cx * cy * p_xy + cx * cz * p_xz + cy * cz * p_yz));
+                        f_out[k] = (feq27(k, rho_target, u_out_lb) + 0.85 * f_reg1).max(0.0);
+                    }
+                } else {
+                    for k in 0..Q27 {
+                        f_out[k] = feq27(k, rho_target, u_out_lb);
+                    }
+                }
+                *v_out = [
+                    u_out_lb[0] * sc.vel_scale,
+                    u_out_lb[1] * sc.vel_scale,
+                    u_out_lb[2] * sc.vel_scale,
+                ];
+                *p_out = p_target;
+                *nut_out = 0.0;
+                (0.0, 0.0, f_aero)
+            }
+        };
+
+        let ctx = FlowCtx {
+            grid,
+            sc,
+            f_curr,
+            old_vel,
+            alpha: alpha_field,
+            temp: temp_field,
+            inv_vs,
+            accel_to_lb,
+            p_scale,
+            nu_scale,
+            tau_floor: 0.500_000_5,
+            body_force: self.body_force,
+            wall_func_on,
+        };
+        let offsets = stream_offsets27(grid);
+        let (flags, avx2) = (&self.transport.cells.flags, self.transport.avx2);
+        let total = nx * ny * nz;
+        let mut next = std::mem::take(&mut self.macro_next);
+        next.resize(total);
+
+        // One job per x-row; row sums are folded in grid order, so the residual does not depend on
+        // how rayon happened to split the work.
+        let rows: Vec<(f64, f64, [f64; 3])> = self
+            .f27_next
+            .par_chunks_mut(nx)
+            .zip(next.velocity.par_chunks_mut(nx))
+            .zip(next.pressure_pa.par_chunks_mut(nx))
+            .zip(next.eddy_viscosity.par_chunks_mut(nx))
+            .enumerate()
+            .with_min_len(8)
+            .map_init(FlowScratch::<Q27>::new, |scratch, (row, (((f, v), p), nut))| {
+                let base = row * nx;
+                let (iz, iy) = (row / ny, row % ny);
+                let flags = &flags[base..base + nx];
+                let mut acc = (0.0f64, 0.0f64, [0.0f64; 3]);
+                let mut ix = 0;
+                while ix < nx {
+                    let (collides, end) = next_run(flags, COLLIDE, ix);
+                    if collides {
+                        scratch.begin();
+                        let mut i = ix;
+                        while i < end {
+                            let (is_bulk, stop) = next_run(&flags[..end], BULK, i);
+                            if is_bulk {
+                                scratch.stream_bulk(&ctx, &offsets, i - ix, base + i, stop - i);
+                            } else {
+                                for x in i..stop {
+                                    let idx = base + x;
+                                    let (f_in, f_aero, touched) = stream_cell(idx, x, iy, iz);
+                                    let ct = grid.cell_type[idx];
+                                    scratch.set_cell(&ctx, x - ix, [x, iy, iz], ct, &f_in, touched);
+                                    for a in 0..3 {
+                                        acc.2[a] += f_aero[a];
+                                    }
+                                }
+                            }
+                            i = stop;
+                        }
+                        let r = ix..end;
+                        let (dv2, v2) = flow27_block(
+                            avx2,
+                            &ctx,
+                            scratch,
+                            base + ix,
+                            &mut f[r.clone()],
+                            &mut v[r.clone()],
+                            &mut p[r.clone()],
+                            &mut nut[r],
+                        );
+                        acc.0 += dv2;
+                        acc.1 += v2;
+                    } else {
+                        for i in ix..end {
+                            let c =
+                                boundary_cell(base + i, &mut f[i], &mut v[i], &mut p[i], &mut nut[i]);
+                            for a in 0..3 {
+                                acc.2[a] += c.2[a];
+                            }
+                        }
+                    }
+                    ix = end;
+                }
+                acc
             })
-            .reduce(
-                || (0.0, 0.0, [0.0; 3]),
-                |a, b| {
-                    (
-                        a.0 + b.0,
-                        a.1 + b.1,
-                        [a.2[0] + b.2[0], a.2[1] + b.2[1], a.2[2] + b.2[2]],
-                    )
-                },
-            );
+            .collect();
 
         std::mem::swap(&mut self.f27_curr, &mut self.f27_next);
-        self.fields.velocity = new_vel;
-        self.fields.pressure_pa = new_p;
-        self.fields.eddy_viscosity = new_nut;
-        self.fields.aero_force_n = integrate_aero_surface_forces(
-            &self.grid,
-            &self.scaling,
-            &self.fields.velocity,
-            &self.fields.pressure_pa,
-        )
-        .unwrap_or([stats.2[0] as f32, stats.2[1] as f32, stats.2[2] as f32]);
+        std::mem::swap(&mut self.fields.velocity, &mut next.velocity);
+        std::mem::swap(&mut self.fields.pressure_pa, &mut next.pressure_pa);
+        std::mem::swap(&mut self.fields.eddy_viscosity, &mut next.eddy_viscosity);
+        self.macro_next = next;
 
+        let mut stats = (0.0f64, 0.0f64, [0.0f64; 3]);
+        for r in rows {
+            stats.0 += r.0;
+            stats.1 += r.1;
+            for a in 0..3 {
+                stats.2[a] += r.2[a];
+            }
+        }
+        self.link_force_n = [stats.2[0] as f32, stats.2[1] as f32, stats.2[2] as f32];
         if stats.1 > 1e-18 {
             (stats.0 / stats.1).sqrt() as f32
         } else {
             0.0
         }
     }
+}
 
-    /// Passive scalar Mean Age of Air `div(u * tau) = div(D_eff * grad(tau)) + 1` (fresh inlets = 0 s).
-    fn step_air_age_once(&mut self, relax: f32) {
-        let [nx, ny, nz] = self.grid.dims;
-        let slice = nx * ny;
-        let dx = self.scaling.dx;
-        let area = dx * dx;
-        let vol = dx * dx * dx;
-        let nu0 = self.scaling.nu_phys;
-
-        let grid = &self.grid;
-        let vel = &self.fields.velocity;
-        let nut = &self.fields.eddy_viscosity;
-        let age_curr = &self.fields.air_age_s;
-
-        self.age_next
-            .par_iter_mut()
-            .enumerate()
-            .for_each(|(idx, a_out)| {
-                let ct = grid.cell_type[idx];
-                if ct == CELL_SOLID || ct == CELL_INLET {
-                    *a_out = 0.0;
-                    return;
-                }
-                let iz = idx / slice;
-                let rem = idx - iz * slice;
-                let iy = rem / nx;
-                let ix = rem - iy * nx;
-                let d_p = nu0 + nut[idx] / 0.7;
-
-                let neighbors: [(i32, i32, i32, usize, f32); 6] = [
-                    (-1, 0, 0, 0, -1.0),
-                    (1, 0, 0, 0, 1.0),
-                    (0, -1, 0, 1, -1.0),
-                    (0, 1, 0, 1, 1.0),
-                    (0, 0, -1, 2, -1.0),
-                    (0, 0, 1, 2, 1.0),
-                ];
-
-                let mut sum_a = 0.0f32;
-                let mut sum_at = 0.0f32;
-                let mut net_f = 0.0f32;
-
-                for (ox, oy, oz, axis, sign) in neighbors {
-                    let (nx_i, ny_i, nz_i) = (ix as i32 + ox, iy as i32 + oy, iz as i32 + oz);
-                    if nx_i < 0
-                        || nx_i >= nx as i32
-                        || ny_i < 0
-                        || ny_i >= ny as i32
-                        || nz_i < 0
-                        || nz_i >= nz as i32
-                    {
-                        continue;
-                    }
-                    let nb = (nz_i as usize * ny + ny_i as usize) * nx + nx_i as usize;
-                    if grid.cell_type[nb] == CELL_SOLID {
-                        continue;
-                    }
-                    let d_nb = nu0 + nut[nb] / 0.7;
-                    let d_face = 0.5 * (d_p + d_nb) * area / dx;
-                    let u_f = 0.5 * (vel[idx][axis] + vel[nb][axis]) * sign;
-                    let f_face = u_f * area;
-                    let pe = if d_face > 1e-15 {
-                        (f_face / d_face).abs()
-                    } else {
-                        1e6
-                    };
-                    let w = if pe < 10.0 {
-                        (1.0 - 0.1 * pe).powi(5)
-                    } else {
-                        0.0
-                    };
-                    let a_nb = d_face * w + (-f_face).max(0.0);
-                    sum_a += a_nb;
-                    sum_at += a_nb * age_curr[nb];
-                    net_f += f_face;
-                }
-
-                let a_p = sum_a + net_f.max(0.0);
-                if a_p > 1e-15 {
-                    let target = ((sum_at + net_f.max(0.0) * age_curr[idx] + vol) / a_p)
-                        .clamp(0.0, 7200.0);
-                    *a_out = (1.0 - relax) * age_curr[idx] + relax * target;
+/// Updates a scalar field in place of `out`: `block(base, out)` handles runs of cells carrying
+/// `mask`, `cell(idx, out)` everything else. One rayon job per group of x-rows.
+fn sweep_rows(
+    out: &mut [f32],
+    nx: usize,
+    flags: &[u8],
+    mask: u8,
+    block: impl Fn(usize, &mut [f32]) + Sync,
+    cell: impl Fn(usize, &mut f32) + Sync,
+) {
+    out.par_chunks_mut(nx)
+        .enumerate()
+        .with_min_len(8)
+        .for_each(|(row, out)| {
+            let base = row * nx;
+            let flags = &flags[base..base + nx];
+            let mut ix = 0;
+            while ix < nx {
+                let (hit, end) = next_run(flags, mask, ix);
+                if hit {
+                    block(base + ix, &mut out[ix..end]);
                 } else {
-                    *a_out = age_curr[idx];
+                    for (i, o) in out[ix..end].iter_mut().enumerate() {
+                        cell(base + ix + i, o);
+                    }
                 }
-            });
+                ix = end;
+            }
+        });
+}
 
-        std::mem::swap(&mut self.fields.air_age_s, &mut self.age_next);
+/// Passive scalar Mean Age of Air `div(u * tau) = div(D_eff * grad(tau)) + 1` (fresh inlets = 0 s).
+/// Shared by the CPU solver (one sweep per step) and the GPU solver (a few sweeps per read-back).
+pub(crate) fn relax_air_age(
+    grid: &VoxelGrid,
+    scaling: &LatticeScaling,
+    fields: &mut MacroFields,
+    scratch: &mut TransportScratch,
+    relax: f32,
+    sweeps: usize,
+) {
+    let [nx, ny, nz] = grid.dims;
+    let mut next = std::mem::take(&mut scratch.next);
+    next.resize(nx * ny * nz, 0.0);
+    for _ in 0..sweeps {
+        let ctx = AgeCtx {
+            geo: TransportCtx {
+                vel: &fields.velocity,
+                open: &scratch.cells.open,
+                nx,
+                slice: nx * ny,
+            },
+            nut: &fields.eddy_viscosity,
+            age: &fields.air_age_s,
+            dx: scaling.dx,
+            nu0: scaling.nu_phys,
+            relax,
+        };
+        sweep_rows(
+            &mut next,
+            nx,
+            &scratch.cells.flags,
+            TRANSPORT,
+            |base, out| age_block(scratch.avx2, &ctx, base, out),
+            |_, wall_or_inlet| *wall_or_inlet = 0.0,
+        );
+        std::mem::swap(&mut fields.air_age_s, &mut next);
     }
+    scratch.next = next;
 }
 
 /// Detects the inward axis normal `n_in ∈ {(±1,0,0), (0,±1,0), (0,0,±1)}` on outer domain inlet faces.
@@ -2702,7 +2492,7 @@ fn quadratic_bouzidi_27(
 /// VOF two-phase gravity + 3×3×3 smoothed CSF surface tension, and Thermal Boussinesq buoyancy).
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn compute_cell_body_force_lb(
+pub(crate) fn compute_cell_body_force_lb(
     grid: &VoxelGrid,
     sc: &LatticeScaling,
     alpha_field: &[f32],
@@ -2911,6 +2701,7 @@ pub fn step_vof_field(
     grid: &VoxelGrid,
     scaling: &LatticeScaling,
     fields: &mut MacroFields,
+    scratch: &mut TransportScratch,
     substeps: usize,
 ) {
     let [nx, ny, nz] = grid.dims;
@@ -2928,16 +2719,20 @@ pub fn step_vof_field(
     let sinh_b = BETA_THINC.sinh();
     let tanh_b = sinh_b / cosh_b;
 
-    let mut out_sum = vec![0.0f32; total];
-    let mut in_sum = vec![0.0f32; total];
-    let mut lam_out = vec![1.0f32; total];
-    let mut lam_in = vec![1.0f32; total];
-
     let face_transfer =
-        |a: usize, b: usize, axis: usize, stride: usize, coord_a: usize, n_ax: usize, alpha: &[f32]|
-         -> (usize, usize, f32) {
-            let u_n = 0.5 * (fields.velocity[a][axis] + fields.velocity[b][axis]);
+        |vel: &[[f32; 3]],
+         alpha: &[f32],
+         a: usize,
+         b: usize,
+         axis: usize,
+         stride: usize,
+         coord_a: usize,
+         n_ax: usize|
+         -> f32 {
+            let u_n = 0.5 * (vel[a][axis] + vel[b][axis]);
             let co = (u_n * dt_over_dx).clamp(-0.45, 0.45);
+            // Signed volume fraction crossing the face: positive when cell `a` is the donor
+            let sign = if co >= 0.0 { 1.0f32 } else { -1.0f32 };
             let (donor, acceptor, upwind_opt, c_abs) = if co >= 0.0 {
                 let up = if coord_a > 0 { Some(a - stride) } else { None };
                 (a, b, up, co)
@@ -2950,11 +2745,11 @@ pub fn step_vof_field(
                 (b, a, up, -co)
             };
             if c_abs <= 1e-9 {
-                return (donor, acceptor, 0.0);
+                return 0.0;
             }
             let a_d = alpha[donor].clamp(0.0, 1.0);
             if a_d <= 1e-4 || a_d >= 1.0 - 1e-4 {
-                return (donor, acceptor, c_abs * a_d);
+                return sign * (c_abs * a_d);
             }
             let a_a = alpha[acceptor].clamp(0.0, 1.0);
             let a_u = upwind_opt
@@ -2981,137 +2776,114 @@ pub fn step_vof_field(
             let w_thinc = 0.45 * (grad.abs() * 1.5).clamp(0.0, 1.0);
             let flux =
                 (w_thinc * thinc_flux + (1.0 - w_thinc) * (c_abs * a_d)).clamp(0.0, c_abs);
-            (donor, acceptor, flux)
+            sign * flux
         };
 
+    let TransportScratch {
+        a: lam_out,
+        b: lam_in,
+        next,
+        faces,
+        ..
+    } = scratch;
+    lam_out.resize(total, 1.0);
+    lam_in.resize(total, 1.0);
+    next.resize(total, 0.0);
+    faces.resize(total, [0.0; 3]);
+
+    // Fluxes entering through the three lower faces of `c`, then leaving through its three upper
+    // faces (each signed along its axis, zero across walls).
+    let cell_faces = |faces: &[[f32; 3]], c: usize| -> [(usize, f32); 6] {
+        let (iz, rem) = (c / slice, c % slice);
+        let (iy, ix) = (rem / nx, rem % nx);
+        let own = faces[c];
+        let low = |inside: bool, stride: usize, axis: usize| {
+            if inside {
+                (c - stride, faces[c - stride][axis])
+            } else {
+                (c, 0.0)
+            }
+        };
+        let up = |stride: usize, axis: usize| ((c + stride).min(total - 1), -own[axis]);
+        [
+            low(iz > 0, slice, 2),
+            low(iy > 0, nx, 1),
+            low(ix > 0, 1, 0),
+            up(1, 0),
+            up(nx, 1),
+            up(slice, 2),
+        ]
+    };
+
     for _ in 0..steps {
-        out_sum.fill(0.0);
-        in_sum.fill(0.0);
-
-        for iz in 0..nz {
-            let z_off = iz * slice;
-            for iy in 0..ny {
-                let yz_off = z_off + iy * nx;
-                for ix in 0..nx {
-                    let a = yz_off + ix;
-                    if grid.cell_type[a] == CELL_SOLID {
-                        continue;
-                    }
-                    if ix + 1 < nx {
-                        let b = a + 1;
-                        if grid.cell_type[b] != CELL_SOLID
-                            && (grid.cut_links[a] & (1u32 << 1)) == 0
-                        {
-                            let (d, ac, df) =
-                                face_transfer(a, b, 0, 1, ix, nx, &fields.liquid_alpha);
-                            out_sum[d] += df;
-                            in_sum[ac] += df;
-                        }
-                    }
-                    if iy + 1 < ny {
-                        let b = a + nx;
-                        if grid.cell_type[b] != CELL_SOLID
-                            && (grid.cut_links[a] & (1u32 << 3)) == 0
-                        {
-                            let (d, ac, df) =
-                                face_transfer(a, b, 1, nx, iy, ny, &fields.liquid_alpha);
-                            out_sum[d] += df;
-                            in_sum[ac] += df;
-                        }
-                    }
-                    if iz + 1 < nz {
-                        let b = a + slice;
-                        if grid.cell_type[b] != CELL_SOLID
-                            && (grid.cut_links[a] & (1u32 << 5)) == 0
-                        {
-                            let (d, ac, df) =
-                                face_transfer(a, b, 2, slice, iz, nz, &fields.liquid_alpha);
-                            out_sum[d] += df;
-                            in_sum[ac] += df;
-                        }
+        // 1. Every face flux exactly once
+        let (alpha, vel) = (&fields.liquid_alpha, &fields.velocity);
+        faces
+            .par_iter_mut()
+            .enumerate()
+            .with_min_len(512)
+            .for_each(|(a, out)| {
+                *out = [0.0; 3];
+                if grid.cell_type[a] == CELL_SOLID {
+                    return;
+                }
+                let (iz, rem) = (a / slice, a % slice);
+                let (iy, ix) = (rem / nx, rem % nx);
+                for (axis, (coord, n_ax, stride)) in
+                    [(ix, nx, 1), (iy, ny, nx), (iz, nz, slice)].into_iter().enumerate()
+                {
+                    if coord + 1 < n_ax
+                        && grid.cell_type[a + stride] != CELL_SOLID
+                        && (grid.cut_links[a] & (1u32 << (2 * axis + 1))) == 0
+                    {
+                        out[axis] =
+                            face_transfer(vel, alpha, a, a + stride, axis, stride, coord, n_ax);
                     }
                 }
-            }
-        }
+            });
+        let faces = &*faces;
 
-        for i in 0..total {
-            let a = fields.liquid_alpha[i].clamp(0.0, 1.0);
-            lam_out[i] = if out_sum[i] > 1e-12 {
-                (a / out_sum[i]).min(1.0)
-            } else {
-                1.0
-            };
-            lam_in[i] = if in_sum[i] > 1e-12 {
-                ((1.0 - a) / in_sum[i]).min(1.0)
-            } else {
-                1.0
-            };
-        }
-
-        let mut next = fields.liquid_alpha.clone();
-        for iz in 0..nz {
-            let z_off = iz * slice;
-            for iy in 0..ny {
-                let yz_off = z_off + iy * nx;
-                for ix in 0..nx {
-                    let a = yz_off + ix;
-                    if grid.cell_type[a] == CELL_SOLID {
-                        next[a] = 0.0;
-                        continue;
-                    }
-                    if ix + 1 < nx {
-                        let b = a + 1;
-                        if grid.cell_type[b] != CELL_SOLID
-                            && (grid.cut_links[a] & (1u32 << 1)) == 0
-                        {
-                            let (d, ac, df) =
-                                face_transfer(a, b, 0, 1, ix, nx, &fields.liquid_alpha);
-                            let fl = df * lam_out[d].min(lam_in[ac]);
-                            next[d] -= fl;
-                            next[ac] += fl;
-                        }
-                    }
-                    if iy + 1 < ny {
-                        let b = a + nx;
-                        if grid.cell_type[b] != CELL_SOLID
-                            && (grid.cut_links[a] & (1u32 << 3)) == 0
-                        {
-                            let (d, ac, df) =
-                                face_transfer(a, b, 1, nx, iy, ny, &fields.liquid_alpha);
-                            let fl = df * lam_out[d].min(lam_in[ac]);
-                            next[d] -= fl;
-                            next[ac] += fl;
-                        }
-                    }
-                    if iz + 1 < nz {
-                        let b = a + slice;
-                        if grid.cell_type[b] != CELL_SOLID
-                            && (grid.cut_links[a] & (1u32 << 5)) == 0
-                        {
-                            let (d, ac, df) =
-                                face_transfer(a, b, 2, slice, iz, nz, &fields.liquid_alpha);
-                            let fl = df * lam_out[d].min(lam_in[ac]);
-                            next[d] -= fl;
-                            next[ac] += fl;
-                        }
+        // 2. MULES limiters: no cell may lose more than it holds or fill beyond 1
+        lam_out
+            .par_iter_mut()
+            .zip(lam_in.par_iter_mut())
+            .enumerate()
+            .with_min_len(2048)
+            .for_each(|(c, (l_out, l_in))| {
+                let (mut out_sum, mut in_sum) = (0.0f32, 0.0f32);
+                for (_, df) in cell_faces(faces, c) {
+                    if df > 0.0 {
+                        in_sum += df;
+                    } else {
+                        out_sum += -df;
                     }
                 }
-            }
-        }
+                let a = alpha[c].clamp(0.0, 1.0);
+                *l_out = if out_sum > 1e-12 { (a / out_sum).min(1.0) } else { 1.0 };
+                *l_in = if in_sum > 1e-12 { ((1.0 - a) / in_sum).min(1.0) } else { 1.0 };
+            });
+        let (lam_out, lam_in) = (&*lam_out, &*lam_in);
 
-        for a in &mut next {
-            *a = a.clamp(0.0, 1.0);
-        }
-        fields.liquid_alpha = next;
-    }
-}
-
-#[inline]
-fn van_leer_limiter(r: f32) -> f32 {
-    if r <= 0.0 || !r.is_finite() {
-        0.0
-    } else {
-        (2.0 * r) / (1.0 + r)
+        // 3. Conservative update: both cells of a face apply the identical limited flux
+        next.par_iter_mut()
+            .enumerate()
+            .with_min_len(2048)
+            .for_each(|(c, out)| {
+                if grid.cell_type[c] == CELL_SOLID {
+                    *out = 0.0;
+                    return;
+                }
+                let mut a = alpha[c];
+                for (nb, df) in cell_faces(faces, c) {
+                    if df > 0.0 {
+                        a += df * lam_out[nb].min(lam_in[c]);
+                    } else if df < 0.0 {
+                        a -= -df * lam_out[c].min(lam_in[nb]);
+                    }
+                }
+                *out = a.clamp(0.0, 1.0);
+            });
+        std::mem::swap(&mut fields.liquid_alpha, next);
     }
 }
 
@@ -3121,6 +2893,7 @@ pub fn step_species_field(
     grid: &VoxelGrid,
     scaling: &LatticeScaling,
     fields: &mut MacroFields,
+    scratch: &mut TransportScratch,
     sweeps: usize,
 ) {
     let [nx, ny, nz] = grid.dims;
@@ -3128,219 +2901,35 @@ pub fn step_species_field(
     if total == 0 || fields.species_ppm.len() != total {
         return;
     }
-    let slice = nx * ny;
-    let dx = scaling.dx;
-    let area = dx * dx;
-    let vol = dx * dx * dx;
-    let d0 = scaling.species_diffusivity;
     let c_amb = scaling.species_ambient_ppm;
-    let relax = 0.85f32;
-    let mut next = fields.species_ppm.clone();
-
+    let mut next = std::mem::take(&mut scratch.next);
+    next.resize(total, 0.0);
     for _ in 0..sweeps.max(1) {
-        let vel = &fields.velocity;
-        let nut = &fields.eddy_viscosity;
-        let c_curr = &fields.species_ppm;
-
-        next.par_iter_mut().enumerate().for_each(|(idx, c_out)| {
-            let ct = grid.cell_type[idx];
-            if ct == CELL_SOLID || ct == CELL_INLET {
-                *c_out = c_amb;
-                return;
-            }
-            let iz = idx / slice;
-            let rem = idx - iz * slice;
-            let iy = rem / nx;
-            let ix = rem - iy * nx;
-
-            let d_eff_p = d0 + nut[idx] / 0.7;
-            let neighbors: [(i32, i32, i32, usize, f32, u32); 6] = [
-                (-1, 0, 0, 0, -1.0, 2),
-                (1, 0, 0, 0, 1.0, 1),
-                (0, -1, 0, 1, -1.0, 4),
-                (0, 1, 0, 1, 1.0, 3),
-                (0, 0, -1, 2, -1.0, 6),
-                (0, 0, 1, 2, 1.0, 5),
-            ];
-
-            let mut sum_a = 0.0f32;
-            let mut sum_ac = 0.0f32;
-            let mut net_f = 0.0f32;
-            let mut tvd_corr = 0.0f32;
-
-            for (ox, oy, oz, axis, sign, dir_bit) in neighbors {
-                if (grid.cut_links[idx] & (1u32 << dir_bit)) != 0 {
-                    continue;
-                }
-                let (nx_i, ny_i, nz_i) = (ix as i32 + ox, iy as i32 + oy, iz as i32 + oz);
-                if nx_i < 0
-                    || nx_i >= nx as i32
-                    || ny_i < 0
-                    || ny_i >= ny as i32
-                    || nz_i < 0
-                    || nz_i >= nz as i32
-                {
-                    continue;
-                }
-                let nb = (nz_i as usize * ny + ny_i as usize) * nx + nx_i as usize;
-                if grid.cell_type[nb] == CELL_SOLID {
-                    continue;
-                }
-                let d_eff_nb = d0 + nut[nb] / 0.7;
-                let d_face = 0.5 * (d_eff_p + d_eff_nb) * area / dx;
-                let u_f = 0.5 * (vel[idx][axis] + vel[nb][axis]) * sign;
-                let f_face = u_f * area;
-                let pe = if d_face > 1e-15 {
-                    (f_face / d_face).abs()
-                } else {
-                    1e6
-                };
-                let w = if pe < 10.0 {
-                    (1.0 - 0.1 * pe).powi(5)
-                } else {
-                    0.0
-                };
-                let a_nb = d_face * w + (-f_face).max(0.0);
-                sum_a += a_nb;
-                sum_ac += a_nb * c_curr[nb];
-                net_f += f_face;
-
-                // Van Leer 2nd-order TVD deferred anti-diffusive flux correction
-                if f_face < -1e-12 {
-                    let (ux_i, uy_i, uz_i) =
-                        (ix as i32 + 2 * ox, iy as i32 + 2 * oy, iz as i32 + 2 * oz);
-                    if ux_i >= 0
-                        && ux_i < nx as i32
-                        && uy_i >= 0
-                        && uy_i < ny as i32
-                        && uz_i >= 0
-                        && uz_i < nz as i32
-                    {
-                        let up = (uz_i as usize * ny + uy_i as usize) * nx + ux_i as usize;
-                        if grid.cell_type[up] != CELL_SOLID {
-                            let denom = c_curr[idx] - c_curr[nb];
-                            if denom.abs() > 1e-6 {
-                                let r = (c_curr[nb] - c_curr[up]) / denom;
-                                tvd_corr += (-f_face) * 0.5 * van_leer_limiter(r) * denom;
-                            }
-                        }
-                    }
-                } else if f_face > 1e-12 {
-                    let (ux_i, uy_i, uz_i) = (ix as i32 - ox, iy as i32 - oy, iz as i32 - oz);
-                    if ux_i >= 0
-                        && ux_i < nx as i32
-                        && uy_i >= 0
-                        && uy_i < ny as i32
-                        && uz_i >= 0
-                        && uz_i < nz as i32
-                    {
-                        let up = (uz_i as usize * ny + uy_i as usize) * nx + ux_i as usize;
-                        if grid.cell_type[up] != CELL_SOLID {
-                            let denom = c_curr[nb] - c_curr[idx];
-                            if denom.abs() > 1e-6 {
-                                let r = (c_curr[idx] - c_curr[up]) / denom;
-                                tvd_corr -= f_face * 0.5 * van_leer_limiter(r) * denom;
-                            }
-                        }
-                    }
-                }
-            }
-
-            let source = grid.species_source_ppm_s[idx] * vol + tvd_corr;
-            let a_p = sum_a + net_f.max(0.0);
-            if a_p > 1e-15 {
-                let c_target =
-                    ((sum_ac + net_f.max(0.0) * c_curr[idx] + source) / a_p).clamp(0.0, 50_000.0);
-                *c_out = ((1.0 - relax) * c_curr[idx] + relax * c_target).clamp(0.0, 50_000.0);
-            } else {
-                *c_out = c_curr[idx];
-            }
-        });
-
+        let ctx = SpeciesCtx {
+            geo: TransportCtx {
+                vel: &fields.velocity,
+                open: &scratch.cells.open,
+                nx,
+                slice: nx * ny,
+            },
+            nut: &fields.eddy_viscosity,
+            conc: &fields.species_ppm,
+            source: &grid.species_source_ppm_s,
+            dx: scaling.dx,
+            d0: scaling.species_diffusivity,
+            relax: 0.85,
+        };
+        sweep_rows(
+            &mut next,
+            nx,
+            &scratch.cells.flags,
+            TRANSPORT,
+            |base, out| species_block(scratch.avx2, &ctx, base, out),
+            |_, wall_or_inlet| *wall_or_inlet = c_amb,
+        );
         std::mem::swap(&mut fields.species_ppm, &mut next);
     }
-}
-
-/// Computes WALE (Wall-Adapting Local Eddy-Viscosity, Nicoud & Ducros 1999) turbulent kinematic
-/// viscosity in lattice units (`Δ = 1`, `C_w = 0.325`), naturally decaying as `O(y³)` at walls.
-#[inline]
-fn compute_wale_nut_lb(
-    vel: &[[f32; 3]],
-    grid: &VoxelGrid,
-    ix: usize,
-    iy: usize,
-    iz: usize,
-    inv_vs: f32,
-) -> f32 {
-    let [nx, ny, nz] = grid.dims;
-    let sample_u = |x: usize, y: usize, z: usize| -> [f32; 3] {
-        let i = grid.idx(x, y, z);
-        if grid.cell_type[i] == CELL_SOLID {
-            [0.0; 3]
-        } else {
-            let v = vel[i];
-            [v[0] * inv_vs, v[1] * inv_vs, v[2] * inv_vs]
-        }
-    };
-
-    let xm = ix.saturating_sub(1);
-    let xp = (ix + 1).min(nx - 1);
-    let ym = iy.saturating_sub(1);
-    let yp = (iy + 1).min(ny - 1);
-    let zm = iz.saturating_sub(1);
-    let zp = (iz + 1).min(nz - 1);
-
-    let inv_dx = if xp > xm { 1.0 / (xp - xm) as f32 } else { 0.0 };
-    let inv_dy = if yp > ym { 1.0 / (yp - ym) as f32 } else { 0.0 };
-    let inv_dz = if zp > zm { 1.0 / (zp - zm) as f32 } else { 0.0 };
-
-    let uxp = sample_u(xp, iy, iz);
-    let uxm = sample_u(xm, iy, iz);
-    let uyp = sample_u(ix, yp, iz);
-    let uym = sample_u(ix, ym, iz);
-    let uzp = sample_u(ix, iy, zp);
-    let uzm = sample_u(ix, iy, zm);
-
-    let g00 = (uxp[0] - uxm[0]) * inv_dx;
-    let g10 = (uxp[1] - uxm[1]) * inv_dx;
-    let g20 = (uxp[2] - uxm[2]) * inv_dx;
-
-    let g01 = (uyp[0] - uym[0]) * inv_dy;
-    let g11 = (uyp[1] - uym[1]) * inv_dy;
-    let g21 = (uyp[2] - uym[2]) * inv_dy;
-
-    let g02 = (uzp[0] - uzm[0]) * inv_dz;
-    let g12 = (uzp[1] - uzm[1]) * inv_dz;
-    let g22 = (uzp[2] - uzm[2]) * inv_dz;
-
-    let s2 = g00 * g00
-        + g11 * g11
-        + g22 * g22
-        + 0.5 * ((g01 + g10).powi(2) + (g02 + g20).powi(2) + (g12 + g21).powi(2));
-
-    let g2_00 = g00 * g00 + g01 * g10 + g02 * g20;
-    let g2_11 = g10 * g01 + g11 * g11 + g12 * g21;
-    let g2_22 = g20 * g02 + g21 * g12 + g22 * g22;
-    let tr3 = (g2_00 + g2_11 + g2_22) * (1.0 / 3.0);
-
-    let sd00 = g2_00 - tr3;
-    let sd11 = g2_11 - tr3;
-    let sd22 = g2_22 - tr3;
-    let sd01 = 0.5 * ((g00 * g01 + g01 * g11 + g02 * g21) + (g10 * g00 + g11 * g10 + g12 * g20));
-    let sd02 = 0.5 * ((g00 * g02 + g01 * g12 + g02 * g22) + (g20 * g00 + g21 * g10 + g22 * g20));
-    let sd12 = 0.5 * ((g10 * g02 + g11 * g12 + g12 * g22) + (g20 * g01 + g21 * g11 + g22 * g21));
-
-    let sd2 =
-        sd00 * sd00 + sd11 * sd11 + sd22 * sd22 + 2.0 * (sd01 * sd01 + sd02 * sd02 + sd12 * sd12);
-    if sd2 <= 1e-24 {
-        return 0.0;
-    }
-    let denom = s2.powf(2.5) + sd2.powf(1.25);
-    if denom <= 1e-18 {
-        return 0.0;
-    }
-    const CW2: f32 = 0.325 * 0.325;
-    (CW2 * sd2.powf(1.5) / denom).clamp(0.0, 0.25)
+    scratch.next = next;
 }
 
 /// 2nd-Order Van Leer TVD Advection + Turbulent Thermal Diffusion (`Pr_t = 0.85`)
@@ -3352,7 +2941,8 @@ pub fn step_temperature_field(
     fields: &mut MacroFields,
     substeps: usize,
 ) {
-    step_temperature_field_with_prev(grid, scaling, fields, None, substeps);
+    let mut scratch = TransportScratch::new(grid);
+    step_temperature_field_with_prev(grid, scaling, fields, None, &mut scratch, substeps);
 }
 
 pub fn step_temperature_field_with_prev(
@@ -3360,6 +2950,7 @@ pub fn step_temperature_field_with_prev(
     scaling: &LatticeScaling,
     fields: &mut MacroFields,
     temp_prev_opt: Option<&mut Vec<f32>>,
+    scratch: &mut TransportScratch,
     substeps: usize,
 ) {
     let [nx, ny, nz] = grid.dims;
@@ -3401,12 +2992,47 @@ pub fn step_temperature_field_with_prev(
         }
     };
 
-    for _ in 0..steps {
+    let mut diffusivity = std::mem::take(&mut scratch.b);
+    diffusivity.resize(total, 0.0);
+
+    for sub in 0..steps {
         let vel = &fields.velocity;
         let nut = &fields.eddy_viscosity;
         let t_curr = &fields.temperature_c;
 
-        next.par_iter_mut().enumerate().for_each(|(idx, t_out)| {
+        // Molecular + turbulent diffusivity once per cell instead of once per face; it only changes
+        // between sub-steps when the conductivity follows the temperature.
+        if sub == 0 || scaling.temp_dependent_fluid {
+            diffusivity
+                .par_iter_mut()
+                .enumerate()
+                .with_min_len(2048)
+                .for_each(|(i, d)| {
+                    let k_mult = if scaling.temp_dependent_fluid {
+                        fluid_thermal_cond_temp_multiplier(scaling.rho_phys, t_curr[i], t_amb)
+                    } else {
+                        1.0
+                    };
+                    *d = (scaling.k_fluid * k_mult / rho_cp) + nut[i].max(0.0) / 0.85;
+                });
+        }
+        let diffusivity = &diffusivity;
+        let ctx = ThermalCtx {
+            geo: TransportCtx {
+                vel,
+                open: &scratch.cells.open,
+                nx,
+                slice,
+            },
+            temp: t_curr,
+            diffusivity,
+            dt_over_dx,
+            dt_over_dx2,
+            t_lo,
+            t_hi,
+        };
+
+        let update_cell = |idx: usize, t_out: &mut f32| {
             let ct = grid.cell_type[idx];
             let tm = grid.thermal_mode[idx];
 
@@ -3542,7 +3168,7 @@ pub fn step_temperature_field_with_prev(
             }
 
             // Fluid cell: 2nd-Order Van Leer TVD advection + exact molecular/turbulent diffusion + Kader solid-fluid flux
-            let alpha_p = (k_f_local / rho_cp) + nut[idx].max(0.0) / 0.85;
+            let alpha_p = diffusivity[idx];
             let v_p = vel[idx];
             let spd_p = (v_p[0] * v_p[0] + v_p[1] * v_p[1] + v_p[2] * v_p[2]).sqrt();
             let mut delta_t = 0.0f32;
@@ -3657,19 +3283,23 @@ pub fn step_temperature_field_with_prev(
                 }
 
                 // Exact molecular + turbulent thermal diffusion
-                let k_nb_mult = if scaling.temp_dependent_fluid {
-                    fluid_thermal_cond_temp_multiplier(scaling.rho_phys, t_nb, t_amb)
-                } else {
-                    1.0
-                };
-                let alpha_nb = (scaling.k_fluid * k_nb_mult / rho_cp) + nut[nb].max(0.0) / 0.85;
+                let alpha_nb = diffusivity[nb];
                 let fo = (0.5 * (alpha_p + alpha_nb) * dt_over_dx2).clamp(0.0, 0.12);
                 delta_t += fo * (t_nb - tc);
             }
 
             *t_out = (tc + delta_t).clamp(t_lo, t_hi);
-        });
+        };
+        sweep_rows(
+            next,
+            nx,
+            &scratch.cells.flags,
+            THERMAL,
+            |base, out| thermal_block(scratch.avx2, &ctx, base, out),
+            update_cell,
+        );
 
         std::mem::swap(&mut fields.temperature_c, next);
     }
+    scratch.b = diffusivity;
 }

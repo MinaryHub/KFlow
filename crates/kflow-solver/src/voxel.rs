@@ -1210,20 +1210,30 @@ fn accumulate_solid_sdf_and_links(
     let z1 = (((hi[2] + pad - grid.origin[2]) / dx).ceil() as isize).clamp(0, nz as isize) as usize;
 
     // Step A: Signed distance field `solid_sdf_dx` (used by y+, Kader T+, and visualization)
+    let slice = nx * ny;
+    let planes = z0 * slice..z1.max(z0) * slice;
+    let mut sdf = std::mem::take(&mut grid.solid_sdf_dx);
+    let mut relax_sdf = |signed_dist_dx: &(dyn Fn(Vec3, usize) -> Option<f32> + Sync)| {
+        let grid = &*grid;
+        sdf[planes.clone()]
+            .par_chunks_mut(slice)
+            .enumerate()
+            .for_each(|(dz, plane)| {
+                for iy in y0..y1 {
+                    for ix in x0..x1 {
+                        let p = Vec3::from_array(grid.cell_center(ix, iy, z0 + dz));
+                        let cur = &mut plane[iy * nx + ix];
+                        if let Some(sd) = signed_dist_dx(p, grid.idx(ix, iy, z0 + dz)) {
+                            *cur = cur.min(sd);
+                        }
+                    }
+                }
+            });
+    };
     match shape {
         PartShape::Sphere { center, radius } => {
             let c = Vec3::from_array(*center);
-            let r = *radius;
-            for iz in z0..z1 {
-                for iy in y0..y1 {
-                    for ix in x0..x1 {
-                        let p = Vec3::from_array(grid.cell_center(ix, iy, iz));
-                        let sd_dx = ((p - c).length() - r) / dx;
-                        let idx = grid.idx(ix, iy, iz);
-                        grid.solid_sdf_dx[idx] = grid.solid_sdf_dx[idx].min(sd_dx);
-                    }
-                }
-            }
+            relax_sdf(&|p, _| Some(((p - c).length() - radius) / dx));
         }
         PartShape::Cylinder {
             center_a,
@@ -1237,135 +1247,107 @@ fn accumulate_solid_sdf_and_links(
             let ax = ab / len;
             let mid = 0.5 * (a + b);
             let half_h = 0.5 * len;
-            let r = *radius;
-            for iz in z0..z1 {
-                for iy in y0..y1 {
-                    for ix in x0..x1 {
-                        let p = Vec3::from_array(grid.cell_center(ix, iy, iz)) - mid;
-                        let h_proj = p.dot(ax).abs() - half_h;
-                        let r_proj = (p - ax * p.dot(ax)).length() - r;
-                        let out_d = h_proj.max(0.0).hypot(r_proj.max(0.0));
-                        let in_d = h_proj.max(r_proj).min(0.0);
-                        let sd_dx = (out_d + in_d) / dx;
-                        let idx = grid.idx(ix, iy, iz);
-                        grid.solid_sdf_dx[idx] = grid.solid_sdf_dx[idx].min(sd_dx);
-                    }
-                }
-            }
+            relax_sdf(&|p, _| {
+                let p = p - mid;
+                let h_proj = p.dot(ax).abs() - half_h;
+                let r_proj = (p - ax * p.dot(ax)).length() - radius;
+                let out_d = h_proj.max(0.0).hypot(r_proj.max(0.0));
+                let in_d = h_proj.max(r_proj).min(0.0);
+                Some((out_d + in_d) / dx)
+            });
         }
         PartShape::Box { min, max } => {
-            let c = Vec3::new(
-                0.5 * (min[0] + max[0]),
-                0.5 * (min[1] + max[1]),
-                0.5 * (min[2] + max[2]),
-            );
-            let he = Vec3::new(
-                0.5 * (max[0] - min[0]),
-                0.5 * (max[1] - min[1]),
-                0.5 * (max[2] - min[2]),
-            );
-            for iz in z0..z1 {
-                for iy in y0..y1 {
-                    for ix in x0..x1 {
-                        let q = (Vec3::from_array(grid.cell_center(ix, iy, iz)) - c).abs() - he;
-                        let out_d = q.max(Vec3::ZERO).length();
-                        let in_d = if thin_baffle {
-                            0.0
-                        } else {
-                            q.x.max(q.y.max(q.z)).min(0.0)
-                        };
-                        let sd_dx = (out_d + in_d) / dx;
-                        let idx = grid.idx(ix, iy, iz);
-                        grid.solid_sdf_dx[idx] = grid.solid_sdf_dx[idx].min(sd_dx);
-                    }
-                }
-            }
+            let (min, max) = (Vec3::from_array(*min), Vec3::from_array(*max));
+            let c = 0.5 * (min + max);
+            let he = 0.5 * (max - min);
+            relax_sdf(&|p, _| {
+                let q = (p - c).abs() - he;
+                let out_d = q.max(Vec3::ZERO).length();
+                let in_d = if thin_baffle {
+                    0.0
+                } else {
+                    q.x.max(q.y.max(q.z)).min(0.0)
+                };
+                Some((out_d + in_d) / dx)
+            });
         }
         PartShape::TriMesh { .. } => {
-            if let Some(bvh) = bvh_opt {
-                if !bvh.is_empty() {
-                    let max_d2 = (2.1 * dx) * (2.1 * dx);
-                    for iz in z0..z1 {
-                        for iy in y0..y1 {
-                            for ix in x0..x1 {
-                                let idx = grid.idx(ix, iy, iz);
-                                let p = Vec3::from_array(grid.cell_center(ix, iy, iz));
-                                let d2 = bvh.closest_point_dist_sq(p, max_d2);
-                                if d2 < max_d2 {
-                                    let dist_dx = d2.sqrt() / dx;
-                                    let signed_dx = if grid.cell_type[idx] == CELL_SOLID {
-                                        -dist_dx.max(0.02)
-                                    } else {
-                                        dist_dx.max(0.02)
-                                    };
-                                    grid.solid_sdf_dx[idx] = grid.solid_sdf_dx[idx].min(signed_dx);
-                                } else if grid.cell_type[idx] == CELL_SOLID {
-                                    grid.solid_sdf_dx[idx] = grid.solid_sdf_dx[idx].min(-0.5);
-                                }
-                            }
-                        }
+            if let Some(bvh) = bvh_opt.filter(|b| !b.is_empty()) {
+                let max_d2 = (2.1 * dx) * (2.1 * dx);
+                relax_sdf(&|p, idx| {
+                    let solid = grid.cell_type[idx] == CELL_SOLID;
+                    let d2 = bvh.closest_point_dist_sq(p, max_d2);
+                    if d2 < max_d2 {
+                        let dist_dx = (d2.sqrt() / dx).max(0.02);
+                        Some(if solid { -dist_dx } else { dist_dx })
+                    } else {
+                        solid.then_some(-0.5)
                     }
-                }
+                });
             }
         }
     }
+    grid.solid_sdf_dx = sdf;
 
     // Step B: Exact link-wise ray-surface `q_k` along all 26 D3Q27 directions + zero-bloat `cut_links`
     let supports_cut_links = thin_baffle || matches!(shape, PartShape::TriMesh { .. });
-    for iz in z0..z1 {
-        for iy in y0..y1 {
-            for ix in x0..x1 {
-                let idx = grid.idx(ix, iy, iz);
-                if grid.cell_type[idx] == CELL_SOLID || grid.cell_type[idx] == CELL_MOVING_WALL {
-                    continue;
-                }
-                // Fast narrow-band filter: only cells within ~1.85 dx of the surface can intersect a D3Q27 link (|c| <= sqrt(3) ≈ 1.732)
-                if grid.solid_sdf_dx[idx] > 1.85 {
-                    continue;
-                }
-                let orig = Vec3::from_array(grid.cell_center(ix, iy, iz));
-                for dir in 1..Q27 {
-                    let c = D3Q27_C[dir];
-                    let nxi = ix as i32 + c[0];
-                    let nyi = iy as i32 + c[1];
-                    let nzi = iz as i32 + c[2];
-                    if nxi < 0
-                        || nxi >= nx as i32
-                        || nyi < 0
-                        || nyi >= ny as i32
-                        || nzi < 0
-                        || nzi >= nz as i32
-                    {
+    let mut link_q = std::mem::take(&mut grid.link_q);
+    let mut cut_links = std::mem::take(&mut grid.cut_links);
+    let mut cut_part_index = std::mem::take(&mut grid.cut_part_index);
+    let is_wall = |ct: u8| ct == CELL_SOLID || ct == CELL_MOVING_WALL;
+    let g = &*grid;
+    link_q[planes.clone()]
+        .par_chunks_mut(slice)
+        .zip(cut_links[planes.clone()].par_chunks_mut(slice))
+        .zip(cut_part_index[planes].par_chunks_mut(slice))
+        .enumerate()
+        .for_each(|(dz, ((link_q, cut_links), cut_part_index))| {
+            let iz = z0 + dz;
+            for iy in y0..y1 {
+                for ix in x0..x1 {
+                    let idx = g.idx(ix, iy, iz);
+                    // Fast narrow-band filter: only cells within ~1.85 dx of the surface can
+                    // intersect a D3Q27 link (|c| <= sqrt(3) ≈ 1.732)
+                    if is_wall(g.cell_type[idx]) || g.solid_sdf_dx[idx] > 1.85 {
                         continue;
                     }
-                    let nb = grid.idx(nxi as usize, nyi as usize, nzi as usize);
-                    let nb_solid =
-                        grid.cell_type[nb] == CELL_SOLID || grid.cell_type[nb] == CELL_MOVING_WALL;
-                    if !nb_solid && !supports_cut_links {
-                        continue;
-                    }
-                    let delta = Vec3::new(c[0] as f32 * dx, c[1] as f32 * dx, c[2] as f32 * dx);
-                    if let Some(t) = ray_shape_min_t(shape, bvh_opt, thin_baffle, orig, delta) {
-                        let q_enc = encode_link_q(t);
-                        let cur = grid.link_q[idx][dir - 1];
-                        if cur == 0 || q_enc < cur {
-                            grid.link_q[idx][dir - 1] = q_enc;
+                    let l = iy * nx + ix;
+                    let orig = Vec3::from_array(g.cell_center(ix, iy, iz));
+                    for (dir, c) in D3Q27_C.iter().enumerate().skip(1) {
+                        let n = [ix as i32 + c[0], iy as i32 + c[1], iz as i32 + c[2]];
+                        if (0..3).any(|k| n[k] < 0 || n[k] >= g.dims[k] as i32) {
+                            continue;
                         }
-                        if !nb_solid && supports_cut_links {
-                            grid.cut_links[idx] |= 1u32 << (dir as u32);
-                            grid.cut_part_index[idx] = part_idx;
+                        let nb = g.idx(n[0] as usize, n[1] as usize, n[2] as usize);
+                        let nb_solid = is_wall(g.cell_type[nb]);
+                        if !nb_solid && !supports_cut_links {
+                            continue;
                         }
-                    } else if nb_solid && grid.part_index[nb] == part_idx && grid.link_q[idx][dir - 1] == 0 {
-                        // Analytical fallback from directional SDF endpoints if tangent/grazing ray missed by ulp
-                        let phi_f = grid.solid_sdf_dx[idx].max(0.02);
-                        let phi_s = grid.solid_sdf_dx[nb].min(-0.02);
-                        grid.link_q[idx][dir - 1] =
-                            encode_link_q(phi_f / (phi_f - phi_s).max(1e-4));
+                        let delta = Vec3::new(c[0] as f32 * dx, c[1] as f32 * dx, c[2] as f32 * dx);
+                        let q = &mut link_q[l][dir - 1];
+                        if let Some(t) = ray_shape_min_t(shape, bvh_opt, thin_baffle, orig, delta) {
+                            let q_enc = encode_link_q(t);
+                            if *q == 0 || q_enc < *q {
+                                *q = q_enc;
+                            }
+                            if !nb_solid && supports_cut_links {
+                                cut_links[l] |= 1u32 << (dir as u32);
+                                cut_part_index[l] = part_idx;
+                            }
+                        } else if nb_solid && g.part_index[nb] == part_idx && *q == 0 {
+                            // Analytical fallback from directional SDF endpoints if tangent/grazing
+                            // ray missed by ulp
+                            let phi_f = g.solid_sdf_dx[idx].max(0.02);
+                            let phi_s = g.solid_sdf_dx[nb].min(-0.02);
+                            *q = encode_link_q(phi_f / (phi_f - phi_s).max(1e-4));
+                        }
                     }
                 }
             }
-        }
-    }
+        });
+    grid.link_q = link_q;
+    grid.cut_links = cut_links;
+    grid.cut_part_index = cut_part_index;
 }
 
 /// Builds de-staircased surface quadrature patches (`AeroSurfacePatch`) on the true geometric surface

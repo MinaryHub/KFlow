@@ -6,16 +6,19 @@
 //! - Multiple Reference Frame (`RotatingZoneMrf`) 3D Rotor Blades & Coriolis Wake Turning
 //! - 2nd-Order Van Leer TVD Thermal Advection + Kader (1981) `T⁺` + Stefan-Boltzmann Radiation + TIM Contact Resistance + `ν(T), k_f(T)`
 
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytemuck::{Pod, Zeroable};
 use kflow_model::{FaceBoundary, Project};
+use rayon::prelude::*;
 use wgpu::util::DeviceExt;
 
 use crate::lbm_cpu::{
     compute_strain_rate_phys, feq, feq27, inlet_ramp_factor, integrate_aero_surface_forces,
-    step_species_field, step_vof_field, werner_wengle_tau_over_rho, LatticeScaling, MacroFields,
-    CX, CY, CZ, INLET_RAMP_STEPS, Q, WEIGHTS,
+    relax_air_age, step_species_field, step_vof_field, werner_wengle_tau_over_rho, LatticeScaling,
+    MacroFields, TransportScratch, CX, CY, CZ, INLET_RAMP_STEPS, Q, WEIGHTS,
 };
 use crate::voxel::{
     VoxelGrid, CELL_FAN_DISK, CELL_FLUID, CELL_INLET, CELL_MOVING_WALL, CELL_OUTLET, CELL_POROUS,
@@ -168,6 +171,10 @@ pub struct GpuSolver {
     fan_swirl_alpha_host: Vec<[f32; 4]>,
     f_parity: bool,
     pending_gpu_steps: usize,
+    /// Read-back buffer kept across syncs: velocity + pressure, eddy viscosity, temperature.
+    staging: Option<wgpu::Buffer>,
+    transport: TransportScratch,
+    lost: bool,
     pub fields: MacroFields,
     pub step_count: u64,
 }
@@ -673,6 +680,7 @@ impl GpuSolver {
         let mean_velocity = velocity.clone();
         let liquid_alpha = grid.initial_alpha.clone();
         let species_ppm = vec![scaling.species_ambient_ppm; total];
+        let transport = TransportScratch::new(&grid);
         Ok(Self {
             device,
             queue,
@@ -722,6 +730,9 @@ impl GpuSolver {
             fan_swirl_alpha_host,
             f_parity: false,
             pending_gpu_steps: 0,
+            staging: None,
+            transport,
+            lost: false,
             step_count: 0,
         })
     }
@@ -958,6 +969,11 @@ impl GpuSolver {
         self.step_n_throttled(n_steps, true).unwrap_or(0.0)
     }
 
+    /// `true` once a read-back failed because the GPU device was lost.
+    pub fn is_lost(&self) -> bool {
+        self.lost
+    }
+
     /// Executes `n_steps` on GPU; when `readback == false` (and VOF is off), skips CPU `map_async`
     /// stall so interactive rendering stays smooth while fluid & CHT thermal run 100% GPU-resident.
     pub fn step_n_throttled(&mut self, n_steps: usize, readback: bool) -> Option<f32> {
@@ -1066,86 +1082,84 @@ impl GpuSolver {
 
     fn sync_fields_from_gpu(&mut self, batch_steps: usize) -> f32 {
         let total = self.grid.dims[0] * self.grid.dims[1] * self.grid.dims[2];
-        let vec4_bytes = (total * std::mem::size_of::<[f32; 4]>()) as u64;
-        let f32_bytes = (total * std::mem::size_of::<f32>()) as u64;
+        let thermal = self.scaling.thermal_enabled;
+        let vec4_bytes = total * std::mem::size_of::<[f32; 4]>();
+        let f32_bytes = total * std::mem::size_of::<f32>();
+        let bytes = vec4_bytes + f32_bytes * if thermal { 2 } else { 1 };
 
-        let stage_vel = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("stage_vel"),
-            size: vec4_bytes,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let stage_nut = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("stage_nut"),
-            size: f32_bytes,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let stage_temp = if self.scaling.thermal_enabled {
-            Some(self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("stage_temp"),
-                size: f32_bytes,
+        let stage = self.staging.take().unwrap_or_else(|| {
+            self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("kflow readback staging"),
+                size: bytes as u64,
                 usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
-            }))
-        } else {
-            None
-        };
-
+            })
+        });
         let mut enc = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("kflow readback"),
             });
-        enc.copy_buffer_to_buffer(&self.macro_vel_p_buf, 0, &stage_vel, 0, vec4_bytes);
-        enc.copy_buffer_to_buffer(&self.nut_buf, 0, &stage_nut, 0, f32_bytes);
-        if let Some(st) = &stage_temp {
-            enc.copy_buffer_to_buffer(&self.temp_a_buf, 0, st, 0, f32_bytes);
+        let (v4, f1) = (vec4_bytes as u64, f32_bytes as u64);
+        enc.copy_buffer_to_buffer(&self.macro_vel_p_buf, 0, &stage, 0, v4);
+        enc.copy_buffer_to_buffer(&self.nut_buf, 0, &stage, v4, f1);
+        if thermal {
+            enc.copy_buffer_to_buffer(&self.temp_a_buf, 0, &stage, v4 + f1, f1);
         }
         self.queue.submit(Some(enc.finish()));
+        if !map_for_read(&self.device, &stage) {
+            // Device lost (driver reset, GPU unplugged): keep the last good fields and let the
+            // engine carry on from them on the CPU.
+            self.lost = true;
+            return f32::MAX;
+        }
 
-        let s_vel = stage_vel.slice(..);
-        let s_nut = stage_nut.slice(..);
-        s_vel.map_async(wgpu::MapMode::Read, |_| {});
-        s_nut.map_async(wgpu::MapMode::Read, |_| {});
-        if let Some(st) = &stage_temp {
-            st.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-        }
-        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
-
-        let mut dv2 = 0.0f64;
-        let mut v2 = 0.0f64;
-        {
-            let data = s_vel.get_mapped_range();
-            let arr: &[[f32; 4]] = bytemuck::cast_slice(&data);
-            for (i, &[vx, vy, vz, p]) in arr.iter().enumerate() {
-                let old = self.fields.velocity[i];
-                dv2 += ((vx - old[0]).powi(2) + (vy - old[1]).powi(2) + (vz - old[2]).powi(2))
-                    as f64;
-                v2 += (vx * vx + vy * vy + vz * vz) as f64;
-                self.fields.velocity[i] = [vx, vy, vz];
-                self.fields.pressure_pa[i] = p;
+        const CHUNK: usize = 16 * 1024;
+        let (dv2, v2) = {
+            let data = stage.slice(..).get_mapped_range();
+            let (vel_p, rest) = data.split_at(vec4_bytes);
+            let (nut, temp) = rest.split_at(f32_bytes);
+            let vel_p: &[[f32; 4]] = bytemuck::cast_slice(vel_p);
+            self.fields
+                .eddy_viscosity
+                .copy_from_slice(bytemuck::cast_slice(nut));
+            if thermal {
+                let temp: &[f32] = bytemuck::cast_slice(&temp[..f32_bytes]);
+                self.fields.temperature_c.resize(total, 0.0);
+                self.fields.temperature_c.copy_from_slice(temp);
             }
-        }
-        {
-            let data = s_nut.get_mapped_range();
-            let arr: &[f32] = bytemuck::cast_slice(&data);
-            self.fields.eddy_viscosity.copy_from_slice(arr);
-        }
-        if let Some(st) = &stage_temp {
-            let s_t = st.slice(..);
-            let data = s_t.get_mapped_range();
-            let arr: &[f32] = bytemuck::cast_slice(&data);
-            if self.fields.temperature_c.len() != total {
-                self.fields.temperature_c = arr.to_vec();
-            } else {
-                self.fields.temperature_c.copy_from_slice(arr);
-            }
-        }
+            let sums: Vec<(f64, f64)> = self
+                .fields
+                .velocity
+                .par_chunks_mut(CHUNK)
+                .zip(self.fields.pressure_pa.par_chunks_mut(CHUNK))
+                .zip(vel_p.par_chunks(CHUNK))
+                .map(|((vel, prs), src)| {
+                    let (mut dv2, mut v2) = (0.0f64, 0.0f64);
+                    for ((old, p_out), &[vx, vy, vz, p]) in vel.iter_mut().zip(prs).zip(src) {
+                        let (dx, dy, dz) = (vx - old[0], vy - old[1], vz - old[2]);
+                        dv2 += (dx * dx + dy * dy + dz * dz) as f64;
+                        v2 += (vx * vx + vy * vy + vz * vz) as f64;
+                        *old = [vx, vy, vz];
+                        *p_out = p;
+                    }
+                    (dv2, v2)
+                })
+                .collect();
+            sums.iter().fold((0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1))
+        };
+        stage.unmap();
+        self.staging = Some(stage);
 
         if self.scaling.multiphase_vof {
             for _ in 0..batch_steps.max(1) {
-                step_vof_field(&self.grid, &self.scaling, &mut self.fields, 2);
+                step_vof_field(
+                    &self.grid,
+                    &self.scaling,
+                    &mut self.fields,
+                    &mut self.transport,
+                    2,
+                );
             }
             for (dst, &a) in self
                 .fan_swirl_alpha_host
@@ -1166,6 +1180,7 @@ impl GpuSolver {
                 &self.grid,
                 &self.scaling,
                 &mut self.fields,
+                &mut self.transport,
                 (2 * batch_steps).clamp(2, 16),
             );
         }
@@ -1177,12 +1192,51 @@ impl GpuSolver {
             &self.fields.pressure_pa,
         )
         .unwrap_or_else(|| estimate_surface_aero_force(&self.grid, &self.scaling, &self.fields));
-        update_air_age_from_velocity(&self.grid, &self.scaling, &mut self.fields, 3);
+        relax_air_age(
+            &self.grid,
+            &self.scaling,
+            &mut self.fields,
+            &mut self.transport,
+            0.80,
+            3,
+        );
 
         if v2 > 1e-18 {
             (dv2 / v2).sqrt() as f32
         } else {
             0.0
+        }
+    }
+}
+
+/// Maps `buf` for reading and waits until it is ready; `false` when the device is gone.
+///
+/// `Device::poll(Wait)` keeps wgpu's fence locked for the whole wait, and `Queue::submit` needs that
+/// lock: a solver thread waiting that way would freeze the UI thread drawing on the same device.
+/// Polling in short intervals lets both make progress.
+fn map_for_read(device: &wgpu::Device, buf: &wgpu::Buffer) -> bool {
+    const PENDING: u8 = 0;
+    const READY: u8 = 1;
+    const FAILED: u8 = 2;
+    let state = Arc::new(AtomicU8::new(PENDING));
+    let done = state.clone();
+    buf.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+        done.store(if r.is_ok() { READY } else { FAILED }, Ordering::Release);
+    });
+    let mut spins = 0u32;
+    loop {
+        let polled = device.poll(wgpu::PollType::Poll);
+        match state.load(Ordering::Acquire) {
+            READY => return true,
+            FAILED => return false,
+            _ if polled.is_err() => return false,
+            _ => {}
+        }
+        spins += 1;
+        if spins < 16 {
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(Duration::from_micros(if spins < 64 { 50 } else { 200 }));
         }
     }
 }
@@ -1261,88 +1315,4 @@ fn estimate_surface_aero_force(
         }
     }
     [force[0] as f32, force[1] as f32, force[2] as f32]
-}
-
-fn update_air_age_from_velocity(
-    grid: &VoxelGrid,
-    scaling: &LatticeScaling,
-    fields: &mut MacroFields,
-    sweeps: usize,
-) {
-    let [nx, ny, nz] = grid.dims;
-    let slice = nx * ny;
-    let dx = scaling.dx;
-    let area = dx * dx;
-    let vol = dx * dx * dx;
-    let nu0 = scaling.nu_phys;
-    let mut next = fields.air_age_s.clone();
-
-    for _ in 0..sweeps {
-        for idx in 0..(nx * ny * nz) {
-            let ct = grid.cell_type[idx];
-            if ct == CELL_SOLID || ct == CELL_MOVING_WALL || ct == CELL_INLET {
-                next[idx] = 0.0;
-                continue;
-            }
-            let iz = idx / slice;
-            let rem = idx - iz * slice;
-            let iy = rem / nx;
-            let ix = rem - iy * nx;
-            let d_p = nu0 + fields.eddy_viscosity[idx] / 0.7;
-            let neighbors: [(i32, i32, i32, usize, f32); 6] = [
-                (-1, 0, 0, 0, -1.0),
-                (1, 0, 0, 0, 1.0),
-                (0, -1, 0, 1, -1.0),
-                (0, 1, 0, 1, 1.0),
-                (0, 0, -1, 2, -1.0),
-                (0, 0, 1, 2, 1.0),
-            ];
-            let mut sum_a = 0.0f32;
-            let mut sum_at = 0.0f32;
-            let mut net_f = 0.0f32;
-            for (ox, oy, oz, axis, sign) in neighbors {
-                let (nxi, nyi, nzi) = (ix as i32 + ox, iy as i32 + oy, iz as i32 + oz);
-                if nxi < 0
-                    || nxi >= nx as i32
-                    || nyi < 0
-                    || nyi >= ny as i32
-                    || nzi < 0
-                    || nzi >= nz as i32
-                {
-                    continue;
-                }
-                let nb = (nzi as usize * ny + nyi as usize) * nx + nxi as usize;
-                if grid.cell_type[nb] == CELL_SOLID || grid.cell_type[nb] == CELL_MOVING_WALL {
-                    continue;
-                }
-                let d_face = 0.5 * (d_p + nu0 + fields.eddy_viscosity[nb] / 0.7) * area / dx;
-                let f_face =
-                    0.5 * (fields.velocity[idx][axis] + fields.velocity[nb][axis]) * sign * area;
-                let pe = if d_face > 1e-15 {
-                    (f_face / d_face).abs()
-                } else {
-                    1e6
-                };
-                let w = if pe < 10.0 {
-                    (1.0 - 0.1 * pe).powi(5)
-                } else {
-                    0.0
-                };
-                let a_nb = d_face * w + (-f_face).max(0.0);
-                sum_a += a_nb;
-                sum_at += a_nb * fields.air_age_s[nb];
-                net_f += f_face;
-            }
-            let a_p = sum_a + net_f.max(0.0);
-            next[idx] = if a_p > 1e-15 {
-                0.2 * fields.air_age_s[idx]
-                    + 0.8
-                        * ((sum_at + net_f.max(0.0) * fields.air_age_s[idx] + vol) / a_p)
-                            .clamp(0.0, 7200.0)
-            } else {
-                fields.air_age_s[idx]
-            };
-        }
-        std::mem::swap(&mut fields.air_age_s, &mut next);
-    }
 }

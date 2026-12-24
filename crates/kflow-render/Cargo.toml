@@ -14,5 +14,6 @@ glam.workspace = true
 bytemuck.workspace = true
 wgpu.workspace = true
 pollster.workspace = true
+rayon.workspace = true
 image.workspace = true
 serde.workspace = true

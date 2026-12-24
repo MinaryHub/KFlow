@@ -1398,6 +1398,7 @@ dependencies = [
  "kflow-model",
  "kflow-solver",
  "pollster",
+ "rayon",
  "serde",
  "wgpu",
 ]

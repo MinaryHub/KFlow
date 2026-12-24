@@ -4,6 +4,7 @@ pub mod benchmarks;
 pub mod checkpoint;
 pub mod lbm_cpu;
 pub mod lbm_gpu;
+mod lbm_simd;
 pub mod post;
 pub mod report_html;
 pub mod sweep;
@@ -12,6 +13,7 @@ pub mod voxel;
 use std::sync::Arc;
 
 use kflow_model::{GridPreset, PartRole, Project, SolverBackendPref};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 pub use benchmarks::{
@@ -33,11 +35,11 @@ pub use lbm_gpu::GpuSolver;
 pub use post::{
     analyze_probe_spectrum, cd_realworld_hint, compute_scalar_field, compute_scalar_field_full,
     export_colored_mesh_obj, export_line_rake_csv, export_markdown_report, export_slice_csv,
-    export_vti_xml, export_vtk, extract_isosurface_mesh, populate_probe_spectra, probe_at_point,
-    sample_line_rake, speed_realworld_hint, streamlines_to_tube_mesh, summarize_simulation,
-    trace_streamlines, BottleneckKind, BottleneckPin, ColoredMesh, ColormapKind,
-    EngineeringSignOff, FieldKind, LineRakePoint, OutletFlowSplit, PartFlowSummary, PointProbe,
-    ProbeReading, SafetyVerdict, SimulationSummary, StreamlinePoint,
+    export_vti_xml, export_vtk, extract_isosurface_mesh, finite_range, populate_probe_spectra,
+    probe_at_point, sample_line_rake, speed_realworld_hint, streamlines_to_tube_mesh,
+    summarize_simulation, trace_streamlines, BottleneckKind, BottleneckPin, ColoredMesh,
+    ColormapKind, EngineeringSignOff, FieldKind, LineRakePoint, OutletFlowSplit, PartFlowSummary,
+    PointProbe, ProbeReading, SafetyVerdict, SimulationSummary, StreamlinePoint,
 };
 pub use report_html::{encode_png_base64, export_client_html_report};
 pub use sweep::{
@@ -342,7 +344,8 @@ impl SimulationEngine {
                             ActiveBackend::Gpu(g) => (&g.grid, &g.fields),
                             ActiveBackend::Cpu(c) => (&c.grid, &c.fields),
                         };
-                        let (f2, s2, t2) = scan_amr_metrics(l2_g, l2_f, project.domain.ambient_temp_c);
+                        let (f2, s2, t2) =
+                            scan_amr_metrics(l2_g, l2_f, project.domain.ambient_temp_c);
                         if (f2[0] * f2[0] + f2[1] * f2[1] + f2[2] * f2[2]) > 1e-16 {
                             fine_aero_force_n = f2;
                         }
@@ -507,34 +510,40 @@ impl SimulationEngine {
     fn push_residual(&mut self, vel_res: f32) -> ResidualPoint {
         let fields = self.fields();
         let grid = self.grid();
+        // Peak speed plus pressure sums over the inlet and outlet cells, reduced in fixed chunks so
+        // the result does not depend on the number of threads.
+        const CHUNK: usize = 16 * 1024;
+        let chunks: Vec<(f32, [(f64, usize); 2])> = grid
+            .cell_type
+            .par_chunks(CHUNK)
+            .zip(fields.velocity.par_chunks(CHUNK))
+            .zip(fields.pressure_pa.par_chunks(CHUNK))
+            .map(|((cells, vel), prs)| {
+                let mut max_sq = 0.0f32;
+                let mut port = [(0.0f64, 0usize); 2];
+                for ((&ct, v), &p) in cells.iter().zip(vel).zip(prs) {
+                    if ct != CELL_SOLID && ct != CELL_MOVING_WALL {
+                        max_sq = max_sq.max(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+                    }
+                    if ct == CELL_INLET || ct == CELL_OUTLET {
+                        let slot = &mut port[usize::from(ct == CELL_OUTLET)];
+                        slot.0 += p as f64;
+                        slot.1 += 1;
+                    }
+                }
+                (max_sq.sqrt(), port)
+            })
+            .collect();
         let mut max_sp = 0.0f32;
-        let mut sum_in_p = 0.0f64;
-        let mut cnt_in = 0usize;
-        let mut sum_out_p = 0.0f64;
-        let mut cnt_out = 0usize;
-        for (i, &ct) in grid.cell_type.iter().enumerate() {
-            if ct != CELL_SOLID && ct != CELL_MOVING_WALL {
-                let v = fields.velocity[i];
-                max_sp = max_sp.max((v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt());
-            }
-            if ct == CELL_INLET {
-                sum_in_p += fields.pressure_pa[i] as f64;
-                cnt_in += 1;
-            } else if ct == CELL_OUTLET {
-                sum_out_p += fields.pressure_pa[i] as f64;
-                cnt_out += 1;
+        let mut port = [(0.0f64, 0usize); 2];
+        for (sp, chunk) in chunks {
+            max_sp = max_sp.max(sp);
+            for (a, b) in port.iter_mut().zip(chunk) {
+                a.0 += b.0;
+                a.1 += b.1;
             }
         }
-        let p_in = if cnt_in > 0 {
-            (sum_in_p / cnt_in as f64) as f32
-        } else {
-            0.0
-        };
-        let p_out = if cnt_out > 0 {
-            (sum_out_p / cnt_out as f64) as f32
-        } else {
-            0.0
-        };
+        let [p_in, p_out] = port.map(|(sum, n)| (sum / n.max(1) as f64) as f32);
 
         let pt = ResidualPoint {
             step: self.step_count(),
@@ -688,7 +697,6 @@ fn box_filter_restrict_to_parent(
     fine_grid: &VoxelGrid,
     fine_fields: &MacroFields,
 ) -> MacroFields {
-    let mut updated = parent_fields.clone();
     let [cnx, cny, cnz] = parent_grid.dims;
     let [fnx, fny, fnz] = fine_grid.dims;
     let f_min = fine_grid.origin;
@@ -700,7 +708,10 @@ fn box_filter_restrict_to_parent(
     let inv_fdx = 1.0 / fine_grid.dx.max(1e-6);
     let margin = 1.5 * fine_grid.dx;
 
-    for iz in 1..cnz.saturating_sub(1) {
+    // Restricted `(cell, [u, v, w, p, nu_t] if fluid, temperature)` per parent plane
+    type Restricted = (usize, Option<[f32; 5]>, Option<f32>);
+    let restrict_plane = |iz: usize| -> Vec<Restricted> {
+        let mut out = Vec::new();
         for iy in 1..cny.saturating_sub(1) {
             for ix in 1..cnx.saturating_sub(1) {
                 let ci = parent_grid.idx(ix, iy, iz);
@@ -752,25 +763,34 @@ fn box_filter_restrict_to_parent(
                     }
                 }
 
-                if parent_grid.cell_type[ci] != CELL_SOLID
+                let is_fluid = parent_grid.cell_type[ci] != CELL_SOLID
                     && parent_grid.cell_type[ci] != CELL_MOVING_WALL
-                    && fl_n > 0
-                {
+                    && fl_n > 0;
+                let flow = is_fluid.then(|| {
                     let inv = 1.0 / (fl_n as f64);
-                    let vf = [
-                        (sum_v[0] * inv) as f32,
-                        (sum_v[1] * inv) as f32,
-                        (sum_v[2] * inv) as f32,
-                    ];
-                    updated.velocity[ci] = vf;
-                    updated.mean_velocity[ci] = vf;
-                    updated.pressure_pa[ci] = (sum_p * inv) as f32;
-                    updated.eddy_viscosity[ci] = (sum_nut * inv) as f32;
-                }
-                if ci < updated.temperature_c.len() && t_n > 0 {
-                    updated.temperature_c[ci] = (sum_t / (t_n as f64)) as f32;
-                }
+                    [sum_v[0], sum_v[1], sum_v[2], sum_p, sum_nut].map(|s| (s * inv) as f32)
+                });
+                let temp = (t_n > 0).then(|| (sum_t / (t_n as f64)) as f32);
+                out.push((ci, flow, temp));
             }
+        }
+        out
+    };
+    let planes: Vec<Vec<Restricted>> = (1..cnz.saturating_sub(1))
+        .into_par_iter()
+        .map(restrict_plane)
+        .collect();
+
+    let mut updated = parent_fields.clone();
+    for (ci, flow, temp) in planes.into_iter().flatten() {
+        if let Some([u, v, w, p, nut]) = flow {
+            updated.velocity[ci] = [u, v, w];
+            updated.mean_velocity[ci] = [u, v, w];
+            updated.pressure_pa[ci] = p;
+            updated.eddy_viscosity[ci] = nut;
+        }
+        if let (Some(t), Some(dst)) = (temp, updated.temperature_c.get_mut(ci)) {
+            *dst = t;
         }
     }
     updated

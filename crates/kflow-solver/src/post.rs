@@ -8,6 +8,7 @@ use glam::Vec3;
 use kflow_model::{
     FaceBoundary, FaceId, Language, PartRole, PartShape, PartThermal, Project, ScenarioCategory,
 };
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::checkpoint::ProbeHistoryPoint;
@@ -196,11 +197,14 @@ pub fn compute_scalar_field_full(
     let mut out = vec![0.0f32; total];
     let inv_2dx = 0.5 / grid.dx.max(1e-6);
 
-    for iz in 0..nz {
-        for iy in 0..ny {
-            for ix in 0..nx {
-                let idx = grid.idx(ix, iy, iz);
-                let val = match kind {
+    out.par_chunks_mut(nx)
+        .enumerate()
+        .with_min_len(16)
+        .for_each(|(row, out)| {
+            let (iz, iy) = (row / ny, row % ny);
+            for (ix, out) in out.iter_mut().enumerate() {
+                let idx = row * nx + ix;
+                *out = match kind {
                     FieldKind::VelocityMag => {
                         let v = fields.velocity[idx];
                         (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
@@ -303,28 +307,14 @@ pub fn compute_scalar_field_full(
                         }
                     }
                 };
-                out[idx] = val;
             }
-        }
-    }
+        });
 
-    let mut lo = f32::INFINITY;
-    let mut hi = f32::NEG_INFINITY;
-    for (i, &v) in out.iter().enumerate() {
-        let ct = grid.cell_type[i];
-        let skip = if kind == FieldKind::TemperatureC {
-            (ct == CELL_SOLID || ct == CELL_MOVING_WALL) && grid.part_index[i] == u16::MAX
-        } else {
-            ct == CELL_SOLID || ct == CELL_MOVING_WALL
-        };
-        if skip {
-            continue;
-        }
-        if v.is_finite() {
-            lo = lo.min(v);
-            hi = hi.max(v);
-        }
-    }
+    let (mut lo, mut hi) = finite_range(&out, |i| {
+        let wall = grid.cell_type[i] == CELL_SOLID || grid.cell_type[i] == CELL_MOVING_WALL;
+        // Temperatures inside solid parts belong to the colour range, the outer casing does not
+        !wall || (kind == FieldKind::TemperatureC && grid.part_index[i] != u16::MAX)
+    });
     if kind == FieldKind::LiquidFraction {
         lo = 0.0;
         hi = 1.0;
@@ -340,6 +330,31 @@ pub fn compute_scalar_field_full(
     (out, lo, hi)
 }
 
+/// Cells handled per rayon job in whole-grid reductions. Fixed, so that reductions are summed in
+/// the same order on every machine.
+const REDUCE_CHUNK: usize = 16 * 1024;
+
+/// `(min, max)` of the finite values whose index passes `keep`; `(∞, −∞)` when there are none.
+pub fn finite_range(values: &[f32], keep: impl Fn(usize) -> bool + Sync) -> (f32, f32) {
+    values
+        .par_chunks(REDUCE_CHUNK)
+        .enumerate()
+        .map(|(c, chunk)| {
+            let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+            for (i, &v) in chunk.iter().enumerate() {
+                if v.is_finite() && keep(c * REDUCE_CHUNK + i) {
+                    lo = lo.min(v);
+                    hi = hi.max(v);
+                }
+            }
+            (lo, hi)
+        })
+        .reduce(
+            || (f32::INFINITY, f32::NEG_INFINITY),
+            |a, b| (a.0.min(b.0), a.1.max(b.1)),
+        )
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PointProbe {
     pub position: [f32; 3],
@@ -353,11 +368,15 @@ pub struct PointProbe {
     pub species_ppm: f32,
 }
 
+/// Fractional cell-centre coordinates of a world position, clamped to the grid.
+fn grid_coords(pos: [f32; 3], grid: &VoxelGrid) -> [f32; 3] {
+    std::array::from_fn(|k| {
+        ((pos[k] - grid.origin[k]) / grid.dx - 0.5).clamp(0.0, (grid.dims[k] - 1) as f32)
+    })
+}
+
 pub fn probe_at_point(pos: [f32; 3], grid: &VoxelGrid, fields: &MacroFields) -> PointProbe {
-    let [nx, ny, nz] = grid.dims;
-    let fx = ((pos[0] - grid.origin[0]) / grid.dx - 0.5).clamp(0.0, (nx - 1) as f32);
-    let fy = ((pos[1] - grid.origin[1]) / grid.dx - 0.5).clamp(0.0, (ny - 1) as f32);
-    let fz = ((pos[2] - grid.origin[2]) / grid.dx - 0.5).clamp(0.0, (nz - 1) as f32);
+    let [fx, fy, fz] = grid_coords(pos, grid);
     let ix = fx.round() as usize;
     let iy = fy.round() as usize;
     let iz = fz.round() as usize;
@@ -757,10 +776,11 @@ pub fn trace_streamlines(
     // 2. High-vorticity wake & eddy seeds (~28% quota, traced bidirectionally so vortices form sleek loops)
     let wake_quota = target_lines.saturating_sub(seeds.len());
     if wake_quota > 0 && nx >= 4 && ny >= 4 && nz >= 4 {
-        let mut vort_candidates: Vec<(f32, Vec3)> = Vec::new();
         let inv2dx = 0.5 / dx.max(1e-6);
         let stride = if nx * ny * nz > 120_000 { 2 } else { 1 };
-        for iz in (2..nz.saturating_sub(2)).step_by(stride) {
+        let planes: Vec<usize> = (2..nz.saturating_sub(2)).step_by(stride).collect();
+        let plane_candidates = |&iz: &usize| {
+            let mut found: Vec<(f32, Vec3)> = Vec::new();
             for iy in (2..ny.saturating_sub(2)).step_by(stride) {
                 for ix in (2..nx.saturating_sub(2)).step_by(stride) {
                     let idx = grid.idx(ix, iy, iz);
@@ -783,12 +803,18 @@ pub fn trace_streamlines(
                     let wz = (vxp[1] - vxm[1] - (vyp[0] - vym[0])) * inv2dx;
                     let omega = (wx * wx + wy * wy + wz * wz).sqrt();
                     if omega > 1e-3 {
-                        vort_candidates.push((omega, Vec3::from_array(grid.cell_center(ix, iy, iz))));
+                        found.push((omega, Vec3::from_array(grid.cell_center(ix, iy, iz))));
                     }
                 }
             }
-        }
-        vort_candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
+            found
+        };
+        let mut vort_candidates: Vec<(f32, Vec3)> = planes
+            .par_iter()
+            .map(plane_candidates)
+            .collect::<Vec<_>>()
+            .concat();
+        vort_candidates.par_sort_by(|a, b| b.0.total_cmp(&a.0));
         let min_sep2 = (dx * 2.5).powi(2);
         let mut wake_added = 0usize;
         let mut wake_pts: Vec<Vec3> = Vec::with_capacity(wake_quota);
@@ -875,8 +901,7 @@ pub fn trace_streamlines(
         pts
     };
 
-    let mut lines = Vec::with_capacity(seeds.len());
-    for (seed, bidirectional) in seeds {
+    let trace = |(seed, bidirectional): (Vec3, bool)| {
         let raw = if bidirectional {
             let half = (max_steps / 2).max(24);
             let mut back = integrate_one_dir(seed, -1.0, half);
@@ -896,11 +921,9 @@ pub fn trace_streamlines(
             integrate_one_dir(seed, 1.0, max_steps)
         };
 
-        if raw.len() >= 5 {
-            lines.push(smooth_streamline(raw));
-        }
-    }
-    lines
+        (raw.len() >= 5).then(|| smooth_streamline(raw))
+    };
+    seeds.into_par_iter().filter_map(trace).collect()
 }
 
 /// Converts 3D streamlines into sleek 8-sided parallel-transport fluid filaments with tapered
@@ -913,18 +936,23 @@ pub fn streamlines_to_tube_mesh(
     cmap: ColormapKind,
 ) -> ColoredMesh {
     const SIDES: usize = 8;
-    let mut mesh = ColoredMesh {
-        positions: Vec::new(),
-        normals: Vec::new(),
-        colors: Vec::new(),
-        uvs: Vec::new(),
-        indices: Vec::new(),
-    };
     let denom = (val_max - val_min).abs().max(1e-6);
+    let circle: [(f32, f32); SIDES] = std::array::from_fn(|s| {
+        let ang = (s as f32) * std::f32::consts::TAU / (SIDES as f32);
+        (ang.cos(), ang.sin())
+    });
 
-    for line in lines {
+    let tube = |line: &Vec<StreamlinePoint>| {
+        let n = line.len() * SIDES;
+        let mut mesh = ColoredMesh {
+            positions: Vec::with_capacity(n),
+            normals: Vec::with_capacity(n),
+            colors: Vec::with_capacity(n),
+            uvs: Vec::with_capacity(n),
+            indices: Vec::with_capacity(n * 6),
+        };
         if line.len() < 2 {
-            continue;
+            return mesh;
         }
         let mut arc = Vec::with_capacity(line.len());
         arc.push(0.0f32);
@@ -934,7 +962,6 @@ pub fn streamlines_to_tube_mesh(
         }
         let total_len = arc.last().copied().unwrap_or(1.0).max(1e-6);
 
-        let base_v = mesh.positions.len() as u32;
         let mut prev_up = Vec3::Z;
 
         for (i, pt) in line.iter().enumerate() {
@@ -972,9 +999,8 @@ pub fn streamlines_to_tube_mesh(
             let speed_mod = 0.78 + 0.38 * t;
             let local_r = radius * taper * speed_mod;
 
-            for s in 0..SIDES {
-                let ang = (s as f32) * std::f32::consts::TAU / (SIDES as f32);
-                let n = right * ang.cos() + up * ang.sin();
+            for (cos, sin) in circle {
+                let n = right * cos + up * sin;
                 mesh.positions.push((p + n * local_r).to_array());
                 mesh.normals.push(n.to_array());
                 mesh.colors.push([rgb[0], rgb[1], rgb[2], 0.94]);
@@ -982,9 +1008,9 @@ pub fn streamlines_to_tube_mesh(
             }
         }
 
-        let rings = (mesh.positions.len() as u32 - base_v) / (SIDES as u32);
+        let rings = mesh.positions.len() as u32 / (SIDES as u32);
         for r in 0..rings.saturating_sub(1) {
-            let r0 = base_v + r * (SIDES as u32);
+            let r0 = r * (SIDES as u32);
             let r1 = r0 + (SIDES as u32);
             for s in 0..(SIDES as u32) {
                 let sn = (s + 1) % (SIDES as u32);
@@ -992,6 +1018,25 @@ pub fn streamlines_to_tube_mesh(
                 mesh.indices.extend_from_slice(&[r0 + s, r1 + sn, r0 + sn]);
             }
         }
+        mesh
+    };
+    let tubes: Vec<ColoredMesh> = lines.par_iter().map(tube).collect();
+
+    let n: usize = tubes.iter().map(|t| t.positions.len()).sum();
+    let mut mesh = ColoredMesh {
+        positions: Vec::with_capacity(n),
+        normals: Vec::with_capacity(n),
+        colors: Vec::with_capacity(n),
+        uvs: Vec::with_capacity(n),
+        indices: Vec::with_capacity(tubes.iter().map(|t| t.indices.len()).sum()),
+    };
+    for t in &tubes {
+        let base = mesh.positions.len() as u32;
+        mesh.positions.extend_from_slice(&t.positions);
+        mesh.normals.extend_from_slice(&t.normals);
+        mesh.colors.extend_from_slice(&t.colors);
+        mesh.uvs.extend_from_slice(&t.uvs);
+        mesh.indices.extend(t.indices.iter().map(|i| base + i));
     }
     mesh
 }
@@ -1046,14 +1091,33 @@ pub fn extract_isosurface_mesh(
     let cy_n = ny - 1;
     let cz_n = nz - 1;
     let cube_idx = |cx: usize, cy: usize, cz: usize| -> usize { (cz * cy_n + cy) * cx_n + cx };
-    let mut cube_vert = vec![u32::MAX; cx_n * cy_n * cz_n];
-    let mut positions: Vec<[f32; 3]> = Vec::new();
-    let mut pin_mask: Vec<u8> = Vec::new();
+    // Most of the grid lies entirely on one side of the surface: classify every node once.
+    let mut above = vec![false; nx * ny * nz];
+    above
+        .par_iter_mut()
+        .enumerate()
+        .with_min_len(REDUCE_CHUNK)
+        .for_each(|(i, a)| *a = grid.cell_type[i] != CELL_SOLID && scalar[i] >= threshold);
+    let above = &above;
 
-    // 1. Place one sub-voxel dual vertex inside every 2x2x2 cube containing an iso-crossing
-    for cz in 0..cz_n {
+    // 1. Place one sub-voxel dual vertex inside every 2x2x2 cube containing an iso-crossing.
+    //    Every z-layer numbers its own vertices; the offsets are applied afterwards.
+    let layer_vertices = |(cz, layer): (usize, &mut [u32])| {
+        let mut positions: Vec<[f32; 3]> = Vec::new();
+        let mut pin_mask: Vec<u8> = Vec::new();
         for cy in 0..cy_n {
+            let rows = [
+                grid.idx(0, cy, cz),
+                grid.idx(0, cy + 1, cz),
+                grid.idx(0, cy, cz + 1),
+                grid.idx(0, cy + 1, cz + 1),
+            ]
+            .map(|r| &above[r..r + nx]);
             for cx in 0..cx_n {
+                let first = rows[0][cx];
+                if rows.iter().all(|r| r[cx] == first && r[cx + 1] == first) {
+                    continue;
+                }
                 let mut vals = [0.0f32; 8];
                 let mut mask = 0u8;
                 let mut touches_solid = false;
@@ -1133,14 +1197,34 @@ pub fn extract_isosurface_mesh(
                     pm |= 8;
                 }
                 pin_mask.push(pm);
-                cube_vert[cube_idx(cx, cy, cz)] = id;
+                layer[cy * cx_n + cx] = id;
             }
         }
+        (positions, pin_mask)
+    };
+    let mut cube_vert = vec![u32::MAX; cx_n * cy_n * cz_n];
+    let layers: Vec<(Vec<[f32; 3]>, Vec<u8>)> = cube_vert
+        .par_chunks_mut(cx_n * cy_n)
+        .enumerate()
+        .map(layer_vertices)
+        .collect();
+    let mut positions: Vec<[f32; 3]> = Vec::new();
+    let mut pin_mask: Vec<u8> = Vec::new();
+    let mut layer_base = Vec::with_capacity(cz_n);
+    for (pos, pin) in &layers {
+        layer_base.push(positions.len() as u32);
+        positions.extend_from_slice(pos);
+        pin_mask.extend_from_slice(pin);
     }
+    let vert = |cx: usize, cy: usize, cz: usize| -> u32 {
+        match cube_vert[cube_idx(cx, cy, cz)] {
+            u32::MAX => u32::MAX,
+            local => layer_base[cz] + local,
+        }
+    };
 
     // 2. Emit outward-oriented dual quads for every sign-changing grid edge
-    let mut indices: Vec<u32> = Vec::new();
-    let mut emit_quad = |v0: u32, v1: u32, v2: u32, v3: u32, flip: bool| {
+    let emit_quad = |indices: &mut Vec<u32>, [v0, v1, v2, v3]: [u32; 4], flip: bool| {
         if v0 == u32::MAX || v1 == u32::MAX || v2 == u32::MAX || v3 == u32::MAX {
             return;
         }
@@ -1152,70 +1236,99 @@ pub fn extract_isosurface_mesh(
     };
 
     // X-edges: (x, y, z) -> (x+1, y, z)
-    for z in 1..nz - 1 {
+    let edges_x = (1..nz - 1).into_par_iter().map(|z| {
+        let mut indices = Vec::new();
         for y in 1..ny - 1 {
             for x in 0..nx - 1 {
-                let in0 = sample_val(x, y, z) >= threshold;
-                let in1 = sample_val(x + 1, y, z) >= threshold;
-                if in0 != in1 {
-                    let v0 = cube_vert[cube_idx(x, y - 1, z - 1)];
-                    let v1 = cube_vert[cube_idx(x, y, z - 1)];
-                    let v2 = cube_vert[cube_idx(x, y, z)];
-                    let v3 = cube_vert[cube_idx(x, y - 1, z)];
-                    emit_quad(v0, v1, v2, v3, !in0);
+                let i = grid.idx(x, y, z);
+                let in0 = above[i];
+                if in0 != above[i + 1] {
+                    let quad = [
+                        vert(x, y - 1, z - 1),
+                        vert(x, y, z - 1),
+                        vert(x, y, z),
+                        vert(x, y - 1, z),
+                    ];
+                    emit_quad(&mut indices, quad, !in0);
                 }
             }
         }
-    }
+        indices
+    });
 
     // Y-edges: (x, y, z) -> (x, y+1, z)
-    for z in 1..nz - 1 {
+    let edges_y = (1..nz - 1).into_par_iter().map(|z| {
+        let mut indices = Vec::new();
         for y in 0..ny - 1 {
             for x in 1..nx - 1 {
-                let in0 = sample_val(x, y, z) >= threshold;
-                let in1 = sample_val(x, y + 1, z) >= threshold;
-                if in0 != in1 {
-                    let v0 = cube_vert[cube_idx(x - 1, y, z - 1)];
-                    let v1 = cube_vert[cube_idx(x - 1, y, z)];
-                    let v2 = cube_vert[cube_idx(x, y, z)];
-                    let v3 = cube_vert[cube_idx(x, y, z - 1)];
-                    emit_quad(v0, v1, v2, v3, !in0);
+                let i = grid.idx(x, y, z);
+                let in0 = above[i];
+                if in0 != above[i + nx] {
+                    let quad = [
+                        vert(x - 1, y, z - 1),
+                        vert(x - 1, y, z),
+                        vert(x, y, z),
+                        vert(x, y, z - 1),
+                    ];
+                    emit_quad(&mut indices, quad, !in0);
                 }
             }
         }
-    }
+        indices
+    });
 
     // Z-edges: (x, y, z) -> (x, y, z+1)
-    for z in 0..nz - 1 {
+    let edges_z = (0..nz - 1).into_par_iter().map(|z| {
+        let mut indices = Vec::new();
         for y in 1..ny - 1 {
             for x in 1..nx - 1 {
-                let in0 = sample_val(x, y, z) >= threshold;
-                let in1 = sample_val(x, y, z + 1) >= threshold;
-                if in0 != in1 {
-                    let v0 = cube_vert[cube_idx(x - 1, y - 1, z)];
-                    let v1 = cube_vert[cube_idx(x, y - 1, z)];
-                    let v2 = cube_vert[cube_idx(x, y, z)];
-                    let v3 = cube_vert[cube_idx(x - 1, y, z)];
-                    emit_quad(v0, v1, v2, v3, !in0);
+                let i = grid.idx(x, y, z);
+                let in0 = above[i];
+                if in0 != above[i + nx * ny] {
+                    let quad = [
+                        vert(x - 1, y - 1, z),
+                        vert(x, y - 1, z),
+                        vert(x, y, z),
+                        vert(x - 1, y, z),
+                    ];
+                    emit_quad(&mut indices, quad, !in0);
                 }
             }
         }
-    }
+        indices
+    });
+
+    let indices = edges_x
+        .chain(edges_y)
+        .chain(edges_z)
+        .collect::<Vec<Vec<u32>>>()
+        .concat();
 
     let vcount = positions.len();
     if vcount > 0 && !indices.is_empty() {
-        let mut adj: Vec<Vec<u32>> = vec![Vec::new(); vcount];
+        // Vertex adjacency in compressed rows: every triangle corner contributes two neighbours
+        // at most, duplicates are dropped on insertion.
+        let mut row = vec![0u32; vcount + 1];
+        for &i in &indices {
+            row[i as usize + 1] += 2;
+        }
+        for i in 0..vcount {
+            row[i + 1] += row[i];
+        }
+        let mut nbrs = vec![0u32; row[vcount] as usize];
+        let mut degree = vec![0u32; vcount];
+        let mut link = |a: u32, b: u32| {
+            let (start, n) = (row[a as usize] as usize, &mut degree[a as usize]);
+            let end = start + *n as usize;
+            if !nbrs[start..end].contains(&b) {
+                nbrs[end] = b;
+                *n += 1;
+            }
+        };
         for tri in indices.chunks_exact(3) {
-            let (a, b, c) = (tri[0], tri[1], tri[2]);
-            for &(u, v) in &[(a, b), (b, c), (c, a)] {
-                let lu = &mut adj[u as usize];
-                if !lu.contains(&v) {
-                    lu.push(v);
-                }
-                let lv = &mut adj[v as usize];
-                if !lv.contains(&u) {
-                    lv.push(u);
-                }
+            for (u, v) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+                link(u, v);
+                link(v, u);
             }
         }
 
@@ -1223,11 +1336,12 @@ pub fn extract_isosurface_mesh(
         let mut scratch = positions.clone();
         for _ in 0..3 {
             for &factor in &[0.38f32, -0.40f32] {
-                for i in 0..vcount {
-                    let nbrs = &adj[i];
+                let smooth = |(i, out): (usize, &mut [f32; 3])| {
+                    let start = row[i] as usize;
+                    let nbrs = &nbrs[start..start + degree[i] as usize];
                     if nbrs.is_empty() {
-                        scratch[i] = positions[i];
-                        continue;
+                        *out = positions[i];
+                        return;
                     }
                     let mut avg = Vec3::ZERO;
                     for &nb in nbrs {
@@ -1248,8 +1362,13 @@ pub fn extract_isosurface_mesh(
                     if (mask & 4) != 0 {
                         moved.z = cur.z;
                     }
-                    scratch[i] = moved.to_array();
-                }
+                    *out = moved.to_array();
+                };
+                scratch
+                    .par_iter_mut()
+                    .enumerate()
+                    .with_min_len(2048)
+                    .for_each(smooth);
                 std::mem::swap(&mut positions, &mut scratch);
             }
         }
@@ -1560,6 +1679,189 @@ pub fn cd_realworld_hint(cd: f32, ko: bool) -> &'static str {
     }
 }
 
+/// Whole-grid sums and extrema behind [`summarize_simulation`].
+struct CellTotals {
+    max_vel: f32,
+    sum_vel: f64,
+    min_p: f32,
+    max_p: f32,
+    sum_age: f64,
+    sum_alpha: f64,
+    sum_species: f64,
+    peak_species: f32,
+    sum_temp: f64,
+    max_temp: f32,
+    fl_count: usize,
+    sum_inlet_p: f64,
+    sum_inlet_spd: f64,
+    cnt_inlet: usize,
+    sum_outlet_p: f64,
+    cnt_outlet: usize,
+    inlet_vol_flow: f64,
+    open_inflow_vol: f64,
+    outlet_vol_flow: f64,
+    /// Outflow through the domain faces `[MinX, MaxX, MinY, MaxY, MinZ, MaxZ]`.
+    face_out: [OutletTotals; 6],
+    /// Outflow through `ExhaustVent` parts.
+    part_out: Vec<OutletTotals>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct OutletTotals {
+    vol_flow: f64,
+    sum_p: f64,
+    cells: usize,
+}
+
+impl OutletTotals {
+    fn merge(&mut self, o: &Self) {
+        self.vol_flow += o.vol_flow;
+        self.sum_p += o.sum_p;
+        self.cells += o.cells;
+    }
+}
+
+impl CellTotals {
+    fn new(n_parts: usize) -> Self {
+        Self {
+            max_vel: 0.0,
+            sum_vel: 0.0,
+            min_p: f32::INFINITY,
+            max_p: f32::NEG_INFINITY,
+            sum_age: 0.0,
+            sum_alpha: 0.0,
+            sum_species: 0.0,
+            peak_species: f32::NEG_INFINITY,
+            sum_temp: 0.0,
+            max_temp: f32::NEG_INFINITY,
+            fl_count: 0,
+            sum_inlet_p: 0.0,
+            sum_inlet_spd: 0.0,
+            cnt_inlet: 0,
+            sum_outlet_p: 0.0,
+            cnt_outlet: 0,
+            inlet_vol_flow: 0.0,
+            open_inflow_vol: 0.0,
+            outlet_vol_flow: 0.0,
+            face_out: [OutletTotals::default(); 6],
+            part_out: vec![OutletTotals::default(); n_parts],
+        }
+    }
+
+    fn merge(&mut self, o: &Self) {
+        self.max_vel = self.max_vel.max(o.max_vel);
+        self.sum_vel += o.sum_vel;
+        self.min_p = self.min_p.min(o.min_p);
+        self.max_p = self.max_p.max(o.max_p);
+        self.sum_age += o.sum_age;
+        self.sum_alpha += o.sum_alpha;
+        self.sum_species += o.sum_species;
+        self.peak_species = self.peak_species.max(o.peak_species);
+        self.sum_temp += o.sum_temp;
+        self.max_temp = self.max_temp.max(o.max_temp);
+        self.fl_count += o.fl_count;
+        self.sum_inlet_p += o.sum_inlet_p;
+        self.sum_inlet_spd += o.sum_inlet_spd;
+        self.cnt_inlet += o.cnt_inlet;
+        self.sum_outlet_p += o.sum_outlet_p;
+        self.cnt_outlet += o.cnt_outlet;
+        self.inlet_vol_flow += o.inlet_vol_flow;
+        self.open_inflow_vol += o.open_inflow_vol;
+        self.outlet_vol_flow += o.outlet_vol_flow;
+        for (a, b) in self.face_out.iter_mut().zip(&o.face_out) {
+            a.merge(b);
+        }
+        for (a, b) in self.part_out.iter_mut().zip(&o.part_out) {
+            a.merge(b);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn add(
+        &mut self,
+        ct: u8,
+        i: usize,
+        [nx, ny, nz]: [usize; 3],
+        cell_area: f64,
+        has_temp: bool,
+        grid: &VoxelGrid,
+        fields: &MacroFields,
+    ) {
+        if ct != CELL_SOLID && ct != CELL_MOVING_WALL {
+            let v = fields.velocity[i];
+            let sp = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+            self.max_vel = self.max_vel.max(sp);
+            self.sum_vel += sp as f64;
+            let p = fields.pressure_pa[i];
+            self.min_p = self.min_p.min(p);
+            self.max_p = self.max_p.max(p);
+            self.sum_age += fields.air_age_s[i] as f64;
+            self.sum_alpha += fields.liquid_alpha[i].clamp(0.0, 1.0) as f64;
+            let ppm = fields.species_ppm[i];
+            self.sum_species += ppm as f64;
+            self.peak_species = self.peak_species.max(ppm);
+            if has_temp {
+                let tc = fields.temperature_c[i];
+                self.sum_temp += tc as f64;
+                self.max_temp = self.max_temp.max(tc);
+            }
+            self.fl_count += 1;
+        } else if has_temp && grid.part_index[i] != u16::MAX {
+            // Include CHT / heated solid part junction temperatures in overall max_temp_c!
+            self.max_temp = self.max_temp.max(fields.temperature_c[i]);
+        }
+        if ct == CELL_INLET {
+            self.sum_inlet_p += fields.pressure_pa[i] as f64;
+            self.cnt_inlet += 1;
+            let v = grid.prescribed_vel[i];
+            let sp = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt() as f64;
+            self.sum_inlet_spd += sp;
+            self.inlet_vol_flow += sp * cell_area;
+        } else if ct == CELL_OUTLET {
+            let p = fields.pressure_pa[i] as f64;
+            self.sum_outlet_p += p;
+            self.cnt_outlet += 1;
+            let slice = nx * ny;
+            let (iz, rem) = (i / slice, i % slice);
+            let (iy, ix) = (rem / nx, rem % nx);
+            let v = fields.velocity[i];
+            let speed = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+            let part = self.part_out.get_mut(grid.part_index[i] as usize);
+            let (u_out, slot) = if part.is_some() {
+                (speed, part)
+            } else if ix == nx - 1 {
+                (v[0], Some(&mut self.face_out[1]))
+            } else if ix == 0 {
+                (-v[0], Some(&mut self.face_out[0]))
+            } else if iy == ny - 1 {
+                (v[1], Some(&mut self.face_out[3]))
+            } else if iy == 0 {
+                (-v[1], Some(&mut self.face_out[2]))
+            } else if iz == nz - 1 {
+                (v[2], Some(&mut self.face_out[5]))
+            } else if iz == 0 {
+                (-v[2], Some(&mut self.face_out[4]))
+            } else {
+                (speed, None)
+            };
+            let qv = (u_out as f64) * cell_area;
+            if qv >= 0.0 {
+                self.outlet_vol_flow += qv;
+                if let Some(slot) = slot {
+                    slot.merge(&OutletTotals {
+                        vol_flow: qv,
+                        sum_p: p,
+                        cells: 1,
+                    });
+                }
+            } else {
+                self.open_inflow_vol += -qv;
+            }
+        }
+    }
+}
+
 pub fn summarize_simulation(
     project: &Project,
     grid: &VoxelGrid,
@@ -1570,114 +1872,52 @@ pub fn summarize_simulation(
     let fluid = project.domain.fluid();
     let dx = grid.dx;
     let [nx, ny, nz] = grid.dims;
-    let slice = nx * ny;
     let cell_area = (dx as f64) * (dx as f64);
 
-    let mut max_vel = 0.0f32;
-    let mut sum_vel = 0.0f64;
-    let mut min_p = f32::INFINITY;
-    let mut max_p = f32::NEG_INFINITY;
-    let mut sum_age = 0.0f64;
-    let mut sum_alpha = 0.0f64;
-    let mut sum_species = 0.0f64;
-    let mut peak_species = project.domain.species_ambient_ppm;
-    let mut sum_temp = 0.0f64;
-    let mut max_temp = project.domain.ambient_temp_c;
     let has_temp = fields.temperature_c.len() == grid.cell_type.len();
-    let mut fl_count = 0usize;
-
-    let mut sum_inlet_p = 0.0f64;
-    let mut sum_inlet_spd = 0.0f64;
-    let mut cnt_inlet = 0usize;
-    let mut sum_outlet_p = 0.0f64;
-    let mut cnt_outlet = 0usize;
-    let mut inlet_vol_flow = 0.0f64;
-    let mut open_inflow_vol = 0.0f64;
-    let mut outlet_vol_flow = 0.0f64;
-
-    // Multi-outlet accumulators: 6 domain faces [MinX, MaxX, MinY, MaxY, MinZ, MaxZ] + ExhaustVent parts
     let n_parts = project.parts.len();
-    let mut face_out_vol = [0.0f64; 6];
-    let mut face_out_p = [0.0f64; 6];
-    let mut face_out_cnt = [0usize; 6];
-    let mut part_out_vol = vec![0.0f64; n_parts];
-    let mut part_out_p = vec![0.0f64; n_parts];
-    let mut part_out_cnt = vec![0usize; n_parts];
-
-    for (i, &ct) in grid.cell_type.iter().enumerate() {
-        if ct != CELL_SOLID && ct != CELL_MOVING_WALL {
-            let v = fields.velocity[i];
-            let sp = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-            max_vel = max_vel.max(sp);
-            sum_vel += sp as f64;
-            let p = fields.pressure_pa[i];
-            min_p = min_p.min(p);
-            max_p = max_p.max(p);
-            sum_age += fields.air_age_s[i] as f64;
-            sum_alpha += fields.liquid_alpha[i].clamp(0.0, 1.0) as f64;
-            let sp_ppm = fields.species_ppm[i];
-            sum_species += sp_ppm as f64;
-            peak_species = peak_species.max(sp_ppm);
-            if has_temp {
-                let tc = fields.temperature_c[i];
-                sum_temp += tc as f64;
-                max_temp = max_temp.max(tc);
-            }
-            fl_count += 1;
-        } else if has_temp && grid.part_index[i] != u16::MAX {
-            // Include CHT / heated solid part junction temperatures in overall max_temp_c!
-            max_temp = max_temp.max(fields.temperature_c[i]);
+    let cell_totals = |(c, cells): (usize, &[u8])| {
+        let mut t = CellTotals::new(n_parts);
+        for (i, &ct) in (c * REDUCE_CHUNK..).zip(cells) {
+            t.add(ct, i, [nx, ny, nz], cell_area, has_temp, grid, fields);
         }
-        if ct == CELL_INLET {
-            sum_inlet_p += fields.pressure_pa[i] as f64;
-            cnt_inlet += 1;
-            let v = grid.prescribed_vel[i];
-            let sp = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt() as f64;
-            sum_inlet_spd += sp;
-            inlet_vol_flow += sp * cell_area;
-        } else if ct == CELL_OUTLET {
-            sum_outlet_p += fields.pressure_pa[i] as f64;
-            cnt_outlet += 1;
-            let iz = i / slice;
-            let rem = i - iz * slice;
-            let iy = rem / nx;
-            let ix = rem - iy * nx;
-            let v = fields.velocity[i];
-            let pi = grid.part_index[i] as usize;
-            let (u_out, face_slot) = if pi < n_parts {
-                ((v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt(), None)
-            } else if ix == nx - 1 {
-                (v[0], Some(1usize))
-            } else if ix == 0 {
-                (-v[0], Some(0usize))
-            } else if iy == ny - 1 {
-                (v[1], Some(3usize))
-            } else if iy == 0 {
-                (-v[1], Some(2usize))
-            } else if iz == nz - 1 {
-                (v[2], Some(5usize))
-            } else if iz == 0 {
-                (-v[2], Some(4usize))
-            } else {
-                ((v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt(), None)
-            };
-            let qv = (u_out as f64) * cell_area;
-            if qv >= 0.0 {
-                outlet_vol_flow += qv;
-                if pi < n_parts {
-                    part_out_vol[pi] += qv;
-                    part_out_p[pi] += fields.pressure_pa[i] as f64;
-                    part_out_cnt[pi] += 1;
-                } else if let Some(fs) = face_slot {
-                    face_out_vol[fs] += qv;
-                    face_out_p[fs] += fields.pressure_pa[i] as f64;
-                    face_out_cnt[fs] += 1;
-                }
-            } else {
-                open_inflow_vol += -qv;
-            }
-        }
+        t
+    };
+    let mut totals = CellTotals::new(n_parts);
+    totals.peak_species = project.domain.species_ambient_ppm;
+    totals.max_temp = project.domain.ambient_temp_c;
+    let chunks: Vec<CellTotals> = grid
+        .cell_type
+        .par_chunks(REDUCE_CHUNK)
+        .enumerate()
+        .map(cell_totals)
+        .collect();
+    for c in &chunks {
+        totals.merge(c);
     }
+    let CellTotals {
+        max_vel,
+        sum_vel,
+        mut min_p,
+        mut max_p,
+        sum_age,
+        sum_alpha,
+        sum_species,
+        mut peak_species,
+        sum_temp,
+        max_temp,
+        fl_count,
+        sum_inlet_p,
+        sum_inlet_spd,
+        cnt_inlet,
+        sum_outlet_p,
+        cnt_outlet,
+        mut inlet_vol_flow,
+        open_inflow_vol,
+        outlet_vol_flow,
+        face_out,
+        part_out,
+    } = totals;
 
     if !min_p.is_finite() {
         min_p = 0.0;
@@ -1708,17 +1948,18 @@ pub fn summarize_simulation(
         (project.domain.ambient_temp_c, project.domain.ambient_temp_c)
     };
 
-    let mut stagnant_cnt = 0usize;
     let stag_thresh = (mean_vel * 0.12).max(0.015);
-    for (i, &ct) in grid.cell_type.iter().enumerate() {
-        if ct != CELL_SOLID && ct != CELL_MOVING_WALL {
-            let v = fields.velocity[i];
-            let sp = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-            if sp < stag_thresh {
-                stagnant_cnt += 1;
-            }
-        }
-    }
+    let stagnant_cnt = grid
+        .cell_type
+        .par_iter()
+        .zip(&fields.velocity)
+        .with_min_len(REDUCE_CHUNK)
+        .filter(|(&ct, v)| {
+            ct != CELL_SOLID
+                && ct != CELL_MOVING_WALL
+                && (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt() < stag_thresh
+        })
+        .count();
     let dead_zone_pct = if fl_count > 0 {
         100.0 * stagnant_cnt as f32 / fl_count as f32
     } else {
@@ -1764,8 +2005,8 @@ pub fn summarize_simulation(
             for ix in 0..nx {
                 let idx = grid.idx(ix, iy, iz);
                 let pi = grid.part_index[idx] as usize;
-                let ct = grid.cell_type[idx];
                 if pi < n_parts {
+                    let ct = grid.cell_type[idx];
                     if has_temp {
                         let tc = fields.temperature_c[idx];
                         part_temp_sum[pi] += tc as f64;
@@ -1845,20 +2086,20 @@ pub fn summarize_simulation(
     let mut patch_area_by_part = vec![0.0f64; n_parts];
     let mut patch_p_sum = vec![0.0f64; n_parts];
     let mut patch_p_cnt = vec![0usize; n_parts];
-    for patch in &grid.aero_patches {
+    let patch_pressure: Vec<f32> = grid
+        .aero_patches
+        .par_iter()
+        .with_min_len(1024)
+        .map(|patch| {
+            let at = |k: usize| patch.pos[k] + patch.normal[k] * 0.85 * dx;
+            let [fx, fy, fz] = grid_coords([at(0), at(1), at(2)], grid);
+            sample_trilinear_f32(&fields.pressure_pa, grid.dims, fx, fy, fz)
+        })
+        .collect();
+    for (patch, &p_near) in grid.aero_patches.iter().zip(&patch_pressure) {
         let pi = patch.part_idx as usize;
         if pi < n_parts {
             patch_area_by_part[pi] += patch.area_m2 as f64;
-            let p_near = probe_at_point(
-                [
-                    patch.pos[0] + patch.normal[0] * 0.85 * dx,
-                    patch.pos[1] + patch.normal[1] * 0.85 * dx,
-                    patch.pos[2] + patch.normal[2] * 0.85 * dx,
-                ],
-                grid,
-                fields,
-            )
-            .pressure_pa;
             patch_p_sum[pi] += p_near as f64;
             patch_p_cnt[pi] += 1;
             part_peak_p[pi] = part_peak_p[pi].max(p_near);
@@ -1981,11 +2222,11 @@ pub fn summarize_simulation(
         if matches!(
             project.domain.boundaries.get(*fid),
             FaceBoundary::PressureOutlet { .. }
-        ) && face_out_cnt[fs] > 0
+        ) && face_out[fs].cells > 0
         {
-            let q = face_out_vol[fs] as f32;
+            let q = face_out[fs].vol_flow as f32;
             let share = if outlet_vol_flow > 1e-10 {
-                (face_out_vol[fs] / outlet_vol_flow * 100.0) as f32
+                (face_out[fs].vol_flow / outlet_vol_flow * 100.0) as f32
             } else {
                 0.0
             };
@@ -1996,18 +2237,18 @@ pub fn summarize_simulation(
                 flow_lpm: q * 60_000.0,
                 mass_flow_kg_s: q * fluid.density,
                 share_pct: share,
-                mean_pressure_pa: (face_out_p[fs] / face_out_cnt[fs] as f64) as f32,
+                mean_pressure_pa: (face_out[fs].sum_p / face_out[fs].cells as f64) as f32,
             });
         }
     }
     for (pi, part) in project.parts.iter().enumerate() {
         if part.visible
             && matches!(part.role, PartRole::ExhaustVent { .. })
-            && part_out_cnt[pi] > 0
+            && part_out[pi].cells > 0
         {
-            let q = part_out_vol[pi] as f32;
+            let q = part_out[pi].vol_flow as f32;
             let share = if outlet_vol_flow > 1e-10 {
-                (part_out_vol[pi] / outlet_vol_flow * 100.0) as f32
+                (part_out[pi].vol_flow / outlet_vol_flow * 100.0) as f32
             } else {
                 0.0
             };
@@ -2018,7 +2259,7 @@ pub fn summarize_simulation(
                 flow_lpm: q * 60_000.0,
                 mass_flow_kg_s: q * fluid.density,
                 share_pct: share,
-                mean_pressure_pa: (part_out_p[pi] / part_out_cnt[pi] as f64) as f32,
+                mean_pressure_pa: (part_out[pi].sum_p / part_out[pi].cells as f64) as f32,
             });
         }
     }
