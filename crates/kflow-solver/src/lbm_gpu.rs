@@ -16,7 +16,7 @@ use rayon::prelude::*;
 use wgpu::util::DeviceExt;
 
 use crate::lbm_cpu::{
-    compute_strain_rate_phys, feq, feq27, inlet_ramp_factor, integrate_aero_surface_forces,
+    compute_strain_rate_phys, feq, feq27, inlet_ramp_factor, integrate_aero_surface_forces, outlet_relaxation,
     relax_air_age, step_species_field, step_vof_field, werner_wengle_tau_over_rho, LatticeScaling,
     MacroFields, TransportScratch, CX, CY, CZ, INLET_RAMP_STEPS, Q, WEIGHTS,
 };
@@ -138,7 +138,7 @@ struct GpuParams {
     sim_time_s: f32,
     inlet_turb_pct: f32,
     nu_lb: f32,
-    _pad0: f32,
+    outlet_relax: f32,
 }
 
 pub struct GpuSolver {
@@ -291,7 +291,7 @@ impl GpuSolver {
             sim_time_s: 0.0,
             inlet_turb_pct: scaling.inlet_turbulence_pct,
             nu_lb: scaling.nu_lb,
-            _pad0: 0.0,
+            outlet_relax: outlet_relaxation(&grid),
         };
 
         let mut cell_info_host = vec![[0u32; 4]; total];
@@ -467,7 +467,8 @@ impl GpuSolver {
         });
         let nut_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("kflow nut"),
-            contents: bytemuck::cast_slice(&vec![0.0f32; total]),
+            // Eddy viscosity followed by the packed strain rate (see shader.wgsl)
+            contents: bytemuck::cast_slice(&vec![0.0f32; 4 * total]),
             usage: wgpu::BufferUsages::STORAGE
                 | wgpu::BufferUsages::COPY_SRC
                 | wgpu::BufferUsages::COPY_DST,
@@ -1201,8 +1202,10 @@ impl GpuSolver {
             3,
         );
 
+        // Change per step, the same measure the CPU solver reports: the convergence tolerance must not
+        // depend on how many steps lie between two read-backs.
         if v2 > 1e-18 {
-            (dv2 / v2).sqrt() as f32
+            (dv2 / v2).sqrt() as f32 / batch_steps.max(1) as f32
         } else {
             0.0
         }

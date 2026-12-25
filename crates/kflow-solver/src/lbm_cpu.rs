@@ -548,26 +548,24 @@ pub fn integrate_part_aero_6dof(
     let wall_func_on = scaling.wale_les || scaling.cs_les > 0.0;
 
     let eval_side_shear = |pos: [f32; 3], nrm: [f32; 3], wall_vel: [f32; 3]| -> [f64; 3] {
-        let probe_u = [
-            pos[0] + nrm[0] * d_u,
-            pos[1] + nrm[1] * d_u,
-            pos[2] + nrm[2] * d_u,
-        ];
-        let (u_f, ok) = trilinear_vec3_fluid(grid, velocity, probe_u);
-        if !ok {
+        // Tangential slip velocity relative to the wall at distance `d` along the normal
+        let slip_at = |d: f32| -> Option<[f32; 3]> {
+            let probe = std::array::from_fn(|k| pos[k] + nrm[k] * d);
+            let (u, ok) = trilinear_vec3_fluid(grid, velocity, probe);
+            let rel: [f32; 3] = std::array::from_fn(|k| u[k] - wall_vel[k]);
+            let un = rel[0] * nrm[0] + rel[1] * nrm[1] + rel[2] * nrm[2];
+            ok.then(|| std::array::from_fn(|k| rel[k] - un * nrm[k]))
+        };
+        let Some(mut ut) = slip_at(d_u) else {
             return [0.0; 3];
+        };
+        if !wall_func_on {
+            // Second-order one-sided wall gradient: a boundary layer is curved, so `u(d) / d` alone
+            // underestimates the shear on coarse grids.
+            if let Some(far) = slip_at(2.0 * d_u) {
+                ut = std::array::from_fn(|k| 2.0 * ut[k] - 0.5 * far[k]);
+            }
         }
-        let u_rel = [
-            u_f[0] - wall_vel[0],
-            u_f[1] - wall_vel[1],
-            u_f[2] - wall_vel[2],
-        ];
-        let un = u_rel[0] * nrm[0] + u_rel[1] * nrm[1] + u_rel[2] * nrm[2];
-        let ut = [
-            u_rel[0] - un * nrm[0],
-            u_rel[1] - un * nrm[1],
-            u_rel[2] - un * nrm[2],
-        ];
         let spd_t = (ut[0] * ut[0] + ut[1] * ut[1] + ut[2] * ut[2]).sqrt();
         if spd_t <= 1e-5 {
             return [0.0; 3];
@@ -976,6 +974,50 @@ pub fn compute_strain_rate_phys(
     [s_xx, s_yy, s_zz, s_xy, s_xz, s_yz]
 }
 
+/// Absorbing pressure outlet: one step of the local one-dimensional characteristic (LODI) relations.
+///
+/// The outgoing invariant `J⁺ = c_s ρ' + u_n` is taken from the interior neighbour. The incoming one,
+/// `J⁻ = c_s ρ' - u_n`, keeps its previous value and only drifts slowly towards the prescribed
+/// pressure, so sound waves leave the domain instead of being reflected, while the steady state still
+/// has exactly `ρ = rho_target`. A plain pressure outlet turns every start-up transient into an
+/// organ-pipe oscillation that takes thousands of steps to decay.
+///
+/// `side` is the sign of the outward normal along `axis`, `cells` the domain length along it.
+/// States are `(ρ, u)` in lattice units; the WGSL shaders implement the same relations.
+#[inline]
+fn absorbing_outlet(
+    axis: usize,
+    side: f32,
+    cells: usize,
+    (rho_prev, u_prev): (f32, [f32; 3]),
+    (rho_nb, u_nb): (f32, [f32; 3]),
+    rho_target: f32,
+    strength: f32,
+) -> (f32, [f32; 3]) {
+    const CS: f32 = 0.577_350_26;
+    let relax = strength * CS / cells.max(1) as f32;
+    let out = CS * (rho_nb - 1.0) + u_nb[axis] * side;
+    let back = CS * (rho_prev - 1.0) - u_prev[axis] * side - relax * CS * (rho_prev - rho_target);
+    let mut u: [f32; 3] = std::array::from_fn(|k| 0.30 * u_prev[k] + 0.70 * u_nb[k]);
+    u[axis] = (0.5 * (out - back) * side).clamp(-0.18, 0.18);
+    let rho = (1.0 + 0.5 * (out + back) / CS).clamp(0.85, 1.15);
+    (rho, u)
+}
+
+/// Strength of the pull towards the prescribed outlet pressure (Rudy & Strikwerda's `σ`): larger
+/// values settle the mean pressure faster but reflect more of the long waves.
+///
+/// Behind a velocity inlet the reflections are what keeps the flow from settling. Without one the
+/// domain is open at every port and the flow is driven from inside (fan, buoyancy): there is no
+/// trapped wave, and a stiffer outlet lets the flow rate develop faster.
+pub(crate) fn outlet_relaxation(grid: &VoxelGrid) -> f32 {
+    if grid.cell_type.contains(&CELL_INLET) {
+        1.0
+    } else {
+        4.0
+    }
+}
+
 pub struct CpuSolver {
     pub grid: VoxelGrid,
     pub scaling: LatticeScaling,
@@ -992,6 +1034,7 @@ pub struct CpuSolver {
     body_force: bool,
     /// Momentum-exchange force of the last step, used when the grid has no surface patches.
     link_force_n: [f32; 3],
+    outlet_strength: f32,
     pub fields: MacroFields,
     pub step_count: u64,
 }
@@ -1105,6 +1148,7 @@ impl CpuSolver {
             temp_prev,
             macro_next: MacroBuffers::default(),
             transport: TransportScratch::new(&grid),
+            outlet_strength: outlet_relaxation(&grid),
             body_force,
             link_force_n: [0.0; 3],
             fields: MacroFields {
@@ -1572,7 +1616,7 @@ impl CpuSolver {
                 let p_target = grid.outlet_gauge_pa[idx];
                 let rho_target = (1.0 + p_target / p_scale.max(1e-6)).clamp(0.88, 1.12);
                 let mut u_nb = [0.0f32; 3];
-                let mut interior_nb: Option<usize> = None;
+                let mut interior_nb: Option<(usize, usize, f32)> = None;
                 for &(ox, oy, oz) in &[
                     (-1i32, 0, 0),
                     (1, 0, 0),
@@ -1601,28 +1645,30 @@ impl CpuSolver {
                                 (v_nb[1] * inv_vs).clamp(-0.18, 0.18),
                                 (v_nb[2] * inv_vs).clamp(-0.18, 0.18),
                             ];
-                            interior_nb = Some(nb);
+                            let axis = if ox != 0 { 0 } else { 1 + usize::from(oz != 0) };
+                            interior_nb = Some((nb, axis, -((ox + oy + oz) as f32)));
                             break;
                         }
                     }
                 }
 
-                let u_out_lb = if sc.non_reflecting_outlet {
-                    let prev = [
-                        (old_vel[idx][0] * inv_vs).clamp(-0.18, 0.18),
-                        (old_vel[idx][1] * inv_vs).clamp(-0.18, 0.18),
-                        (old_vel[idx][2] * inv_vs).clamp(-0.18, 0.18),
-                    ];
-                    [
-                        0.30 * prev[0] + 0.70 * u_nb[0],
-                        0.30 * prev[1] + 0.70 * u_nb[1],
-                        0.30 * prev[2] + 0.70 * u_nb[2],
-                    ]
-                } else {
-                    u_nb
+                let (rho_out, u_out_lb) = match interior_nb {
+                    Some((nb, axis, side)) if sc.non_reflecting_outlet => absorbing_outlet(
+                        axis,
+                        side,
+                        grid.dims[axis],
+                        (
+                            1.0 + self.fields.pressure_pa[idx] / p_scale.max(1e-6),
+                            old_vel[idx].map(|v| (v * inv_vs).clamp(-0.18, 0.18)),
+                        ),
+                        (f_curr[nb].iter().sum::<f32>(), u_nb),
+                        rho_target,
+                        self.outlet_strength,
+                    ),
+                    _ => (rho_target, u_nb),
                 };
 
-                if let Some(nb) = interior_nb {
+                if let Some((nb, _, _)) = interior_nb {
                     let rho_nb = f_curr[nb].iter().sum::<f32>().clamp(0.85, 1.15);
                     let mut p_xx = 0.0f32;
                     let mut p_yy = 0.0f32;
@@ -1648,11 +1694,11 @@ impl CpuSolver {
                                 + (cy * cy - 1.0 / 3.0) * p_yy
                                 + (cz * cz - 1.0 / 3.0) * p_zz
                                 + 2.0 * (cx * cy * p_xy + cx * cz * p_xz + cy * cz * p_yz));
-                        f_out[k] = (feq(k, rho_target, u_out_lb) + 0.85 * f_reg1).max(0.0);
+                        f_out[k] = (feq(k, rho_out, u_out_lb) + 0.85 * f_reg1).max(0.0);
                     }
                 } else {
                     for k in 0..Q {
-                        f_out[k] = feq(k, rho_target, u_out_lb);
+                        f_out[k] = feq(k, rho_out, u_out_lb);
                     }
                 }
                 *v_out = [
@@ -1660,7 +1706,7 @@ impl CpuSolver {
                     u_out_lb[1] * sc.vel_scale,
                     u_out_lb[2] * sc.vel_scale,
                 ];
-                *p_out = p_target;
+                *p_out = (rho_out - 1.0) * p_scale;
                 *nut_out = 0.0;
                 (0.0, 0.0, f_aero)
             }
@@ -2048,7 +2094,7 @@ impl CpuSolver {
                 let p_target = grid.outlet_gauge_pa[idx];
                 let rho_target = (1.0 + p_target / p_scale.max(1e-6)).clamp(0.88, 1.12);
                 let mut u_nb = [0.0f32; 3];
-                let mut interior_nb: Option<usize> = None;
+                let mut interior_nb: Option<(usize, usize, f32)> = None;
                 for &(ox, oy, oz) in &[
                     (-1i32, 0, 0),
                     (1, 0, 0),
@@ -2077,27 +2123,29 @@ impl CpuSolver {
                                 (v_nb[1] * inv_vs).clamp(-0.18, 0.18),
                                 (v_nb[2] * inv_vs).clamp(-0.18, 0.18),
                             ];
-                            interior_nb = Some(nb);
+                            let axis = if ox != 0 { 0 } else { 1 + usize::from(oz != 0) };
+                            interior_nb = Some((nb, axis, -((ox + oy + oz) as f32)));
                             break;
                         }
                     }
                 }
-                let u_out_lb = if sc.non_reflecting_outlet {
-                    let prev = [
-                        (old_vel[idx][0] * inv_vs).clamp(-0.18, 0.18),
-                        (old_vel[idx][1] * inv_vs).clamp(-0.18, 0.18),
-                        (old_vel[idx][2] * inv_vs).clamp(-0.18, 0.18),
-                    ];
-                    [
-                        0.30 * prev[0] + 0.70 * u_nb[0],
-                        0.30 * prev[1] + 0.70 * u_nb[1],
-                        0.30 * prev[2] + 0.70 * u_nb[2],
-                    ]
-                } else {
-                    u_nb
+                let (rho_out, u_out_lb) = match interior_nb {
+                    Some((nb, axis, side)) if sc.non_reflecting_outlet => absorbing_outlet(
+                        axis,
+                        side,
+                        grid.dims[axis],
+                        (
+                            1.0 + self.fields.pressure_pa[idx] / p_scale.max(1e-6),
+                            old_vel[idx].map(|v| (v * inv_vs).clamp(-0.18, 0.18)),
+                        ),
+                        (f_curr[nb].iter().sum::<f32>(), u_nb),
+                        rho_target,
+                        self.outlet_strength,
+                    ),
+                    _ => (rho_target, u_nb),
                 };
 
-                if let Some(nb) = interior_nb {
+                if let Some((nb, _, _)) = interior_nb {
                     let rho_nb = f_curr[nb].iter().sum::<f32>().clamp(0.85, 1.15);
                     let mut p_xx = 0.0f32;
                     let mut p_yy = 0.0f32;
@@ -2125,11 +2173,11 @@ impl CpuSolver {
                                 + (cy * cy - 1.0 / 3.0) * p_yy
                                 + (cz * cz - 1.0 / 3.0) * p_zz
                                 + 2.0 * (cx * cy * p_xy + cx * cz * p_xz + cy * cz * p_yz));
-                        f_out[k] = (feq27(k, rho_target, u_out_lb) + 0.85 * f_reg1).max(0.0);
+                        f_out[k] = (feq27(k, rho_out, u_out_lb) + 0.85 * f_reg1).max(0.0);
                     }
                 } else {
                     for k in 0..Q27 {
-                        f_out[k] = feq27(k, rho_target, u_out_lb);
+                        f_out[k] = feq27(k, rho_out, u_out_lb);
                     }
                 }
                 *v_out = [
@@ -2137,7 +2185,7 @@ impl CpuSolver {
                     u_out_lb[1] * sc.vel_scale,
                     u_out_lb[2] * sc.vel_scale,
                 ];
-                *p_out = p_target;
+                *p_out = (rho_out - 1.0) * p_scale;
                 *nut_out = 0.0;
                 (0.0, 0.0, f_aero)
             }

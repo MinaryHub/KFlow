@@ -2523,7 +2523,13 @@ pub fn summarize_simulation(
         )
     };
 
-    let step_score = ((steps as f32) / 140.0).clamp(0.0, 1.0) * 45.0;
+    // Development of the flow: a through-flow says little before it has crossed the domain once.
+    let mut developed = steps as f32 / 140.0;
+    if max_mflow > 1e-7 {
+        let length = nx.max(ny).max(nz) as f32 * grid.dx;
+        developed = developed.min(fields.sim_time_s * max_vel / length.max(1e-6));
+    }
+    let step_score = developed.clamp(0.0, 1.0) * 45.0;
     let avg_bonus = ((fields.avg_samples as f32) / 10.0).clamp(0.0, 1.0) * 15.0;
     let mass_score = if max_mflow > 1e-7 {
         (1.0 - (mass_balance_err_pct / 25.0).clamp(0.0, 1.0)) * 25.0

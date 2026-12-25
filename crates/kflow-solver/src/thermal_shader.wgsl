@@ -39,7 +39,7 @@ struct Params {
     sim_time_s: f32,
     inlet_turb_pct: f32,
     nu_lb: f32,
-    _pad0: f32,
+    outlet_relax: f32,
 }
 
 @group(0) @binding(0) var<uniform> params: Params;

@@ -39,7 +39,7 @@ struct Params {
     sim_time_s: f32,
     inlet_turb_pct: f32,
     nu_lb: f32,
-    _pad0: f32,
+    outlet_relax: f32,
 }
 
 @group(0) @binding(0) var<uniform> params: Params;
@@ -580,6 +580,7 @@ fn lbm_step(@builtin(global_invocation_id) gid: vec3<u32>) {
         var u_nb = vec3<f32>(0.0);
         var has_nb = false;
         var nb_idx = 0u;
+        var normal = vec3<f32>(0.0);
         for (var k: u32 = 1u; k < 7u; k = k + 1u) {
             let c = dir_c(k);
             let nxi = i32(gid.x) + c.x;
@@ -592,15 +593,29 @@ fn lbm_step(@builtin(global_invocation_id) gid: vec3<u32>) {
                     u_nb = clamp(macro_vel_p[nb].xyz * inv_vs, vec3<f32>(-0.18), vec3<f32>(0.18));
                     has_nb = true;
                     nb_idx = nb;
+                    normal = -vec3<f32>(c);
                     break;
                 }
             }
         }
-        let cbc_on = (params.flags & 4u) != 0u;
+        // Absorbing outlet: see `absorbing_outlet` in lbm_cpu.rs (keep both in step).
         var u_out_lb = u_nb;
-        if cbc_on {
-            let prev = clamp(macro_vel_p[idx].xyz * inv_vs, vec3<f32>(-0.18), vec3<f32>(0.18));
-            u_out_lb = 0.30 * prev + 0.70 * u_nb;
+        var rho_out = rho_target;
+        if has_nb && (params.flags & 4u) != 0u {
+            let cs = 0.57735026;
+            let cells = dot(abs(normal), vec3<f32>(f32(params.nx), f32(params.ny), f32(params.nz)));
+            let relax = params.outlet_relax * cs / max(cells, 1.0);
+            let prev = macro_vel_p[idx];
+            let u_prev = clamp(prev.xyz * inv_vs, vec3<f32>(-0.18), vec3<f32>(0.18));
+            let rho_prev = 1.0 + prev.w / max(p_scale, 1e-6);
+            var rho_in = 0.0;
+            for (var qk: u32 = 0u; qk < Q27; qk = qk + 1u) { rho_in = rho_in + read_f(nb_idx, qk); }
+            let out = cs * (rho_in - 1.0) + dot(u_nb, normal);
+            let back = cs * (rho_prev - 1.0) - dot(u_prev, normal) - relax * cs * (rho_prev - rho_target);
+            let blend = 0.30 * u_prev + 0.70 * u_nb;
+            let u_n = clamp(0.5 * (out - back), -0.18, 0.18);
+            u_out_lb = blend + normal * (u_n - dot(blend, normal));
+            rho_out = clamp(1.0 + 0.5 * (out + back) / cs, 0.85, 1.15);
         }
         let base = idx * Q27;
         if has_nb {
@@ -627,12 +642,12 @@ fn lbm_step(@builtin(global_invocation_id) gid: vec3<u32>) {
                     (cf.z * cf.z - 1.0 / 3.0) * p_zz +
                     2.0 * (cf.x * cf.y * p_xy + cf.x * cf.z * p_xz + cf.y * cf.z * p_yz)
                 );
-                f_dst[base + k] = max(feq27(k, rho_target, u_out_lb) + 0.85 * f_reg1, 0.0);
+                f_dst[base + k] = max(feq27(k, rho_out, u_out_lb) + 0.85 * f_reg1, 0.0);
             }
         } else {
-            write_eq_cell(idx, rho_target, u_out_lb);
+            write_eq_cell(idx, rho_out, u_out_lb);
         }
-        macro_vel_p[idx] = vec4<f32>(u_out_lb * params.vel_scale, p_target);
+        macro_vel_p[idx] = vec4<f32>(u_out_lb * params.vel_scale, (rho_out - 1.0) * p_scale);
         nut_buf[idx] = 0.0;
         return;
     }

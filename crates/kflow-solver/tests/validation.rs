@@ -1,6 +1,6 @@
 use std::sync::atomic::AtomicBool;
 
-use kflow_model::{preset_by_id, GridPreset, PartRole};
+use kflow_model::{preset_by_id, GridPreset, PartRole, SolverBackendPref};
 use kflow_solver::{
     export_sweep_csv, load_checkpoint_bytes, run_grid_independence_study, run_parametric_sweep,
     save_checkpoint_bytes, CpuSolver, GpuSolver, SimulationEngine, SweepParam, VoxelGrid,
@@ -46,12 +46,19 @@ fn test_axial_fan_pq_and_swirl() {
     proj.domain.custom_cells = [36, 22, 20];
 
     let mut sim = SimulationEngine::new_cpu(&proj);
-    sim.step_n(160);
+    // Long enough for the duct flow to develop; it then stays at the fan's operating point.
+    sim.step_n(1000);
     let sum = sim.summary(&proj);
-
     assert!(
-        sum.fan_flow_cfm > 5.0,
-        "Rotating axial fan should generate positive airflow through duct, got {:.2} CFM",
+        (7.0..9.5).contains(&sum.fan_flow_cfm),
+        "Rotating axial fan should settle near 8 CFM through the duct, got {:.2} CFM",
+        sum.fan_flow_cfm
+    );
+    sim.step_n(500);
+    let later = sim.summary(&proj).fan_flow_cfm;
+    assert!(
+        (later - sum.fan_flow_cfm).abs() < 0.05 * sum.fan_flow_cfm,
+        "Fan flow must not keep oscillating: {:.2} -> {later:.2} CFM",
         sum.fan_flow_cfm
     );
 
@@ -369,7 +376,15 @@ fn test_multigrid_warm_start_prolongation() {
     sim.step_n(20);
     let fine_sum = sim.summary(&proj);
     assert!(fine_sum.max_velocity_m_s.is_finite() && fine_sum.max_velocity_m_s > 1.5);
-    assert!(fine_sum.confidence_pct > 40.0);
+    // Confidence grows once the flow has crossed the refined domain
+    sim.step_n(400);
+    let settled = sim.summary(&proj);
+    assert!(
+        settled.confidence_pct > 60.0 && settled.confidence_pct > fine_sum.confidence_pct,
+        "confidence {:.0}% -> {:.0}%",
+        fine_sum.confidence_pct,
+        settled.confidence_pct
+    );
 }
 
 #[test]
@@ -1190,4 +1205,56 @@ fn test_rotating_zone_mrf_real_blades_4to1_amr_and_probe_fft() {
             && ci95 > 0.0,
         "Probe FFT must recover f={f_target} Hz accurately: got f={freq:.3} Hz, St={st:.4}, rms={rms:.3}, ci95={ci95:.4}"
     );
+}
+
+/// The default wind tunnel must settle: no two-step oscillation of the cells next to the walls, no
+/// organ-pipe pressure wave between inlet and outlet, and no "converged" before the flow has crossed
+/// the domain.
+#[test]
+fn test_wind_tunnel_settles_without_wall_or_outlet_oscillation() {
+    let mut proj = preset_by_id("wind_tunnel");
+    proj.domain.backend_pref = SolverBackendPref::Cpu;
+    let mut sim = SimulationEngine::new_cpu(&proj);
+    let length = proj.domain.max[0] - proj.domain.min[0];
+    let mut drops = Vec::new();
+    let mut converged_at = None;
+    for _ in 0..60 {
+        let r = sim.step_n_fast(20, true).expect("CPU steps always report");
+        if converged_at.is_none() && sim.is_converged(&proj) {
+            converged_at = Some(sim.fields().sim_time_s);
+        }
+        if sim.step_count() > 900 {
+            assert!(
+                r.velocity_residual < 3e-3,
+                "step {}: residual {:.2e}",
+                sim.step_count(),
+                r.velocity_residual
+            );
+            drops.push(r.pressure_drop_pa);
+        }
+    }
+
+    let before: Vec<[f32; 3]> = sim.fields().velocity.clone();
+    sim.step_n(1);
+    let jump = sim
+        .fields()
+        .velocity
+        .iter()
+        .zip(&before)
+        .flat_map(|(a, b)| (0..3).map(move |k| (a[k] - b[k]).abs()))
+        .fold(0.0f32, f32::max);
+    assert!(jump < 1.0, "a cell changes by {jump:.1} m/s in one step");
+
+    let (lo, hi) = drops
+        .iter()
+        .fold((f32::MAX, f32::MIN), |(lo, hi), &p| (lo.min(p), hi.max(p)));
+    let dynamic = 0.5 * sim.scaling().rho_phys * 15.0 * 15.0;
+    assert!(
+        hi - lo < 2.0 * dynamic && hi < 3.0 * dynamic,
+        "pressure drop still rings: {lo:.0} .. {hi:.0} Pa (dynamic pressure {dynamic:.0} Pa)"
+    );
+
+    let t = converged_at.expect("the default case must reach the residual tolerance");
+    let peak = sim.history.iter().map(|h| h.max_speed_m_s).fold(0.0, f32::max);
+    assert!(t >= length / peak, "converged after {t:.3} s, before one flow-through");
 }

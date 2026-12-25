@@ -465,9 +465,16 @@ impl SimulationEngine {
     }
 
     /// Returns `true` when steady-state velocity residual stays below tolerance
-    /// for at least 3 consecutive batches after warm-up (`step >= 40`).
+    /// for at least 3 consecutive batches, once the flow has had time to cross the domain.
     pub fn is_converged(&self, project: &Project) -> bool {
         if project.domain.multiphase_vof || self.step_count() < 40 || self.history.len() < 3 {
+            return false;
+        }
+        // Before the first flow-through the residual is small only because the inflow has not
+        // reached the outlet yet.
+        let length = self.grid().dims.into_iter().max().unwrap_or(1) as f32 * self.scaling().dx;
+        let peak = self.history.last().map_or(0.0, |pt| pt.max_speed_m_s);
+        if self.fields().sim_time_s * peak < length {
             return false;
         }
         let v_tol = project.domain.convergence_vel_tol.max(1e-5);

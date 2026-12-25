@@ -42,7 +42,7 @@ struct Params {
     sim_time_s: f32,
     inlet_turb_pct: f32,
     nu_lb: f32,
-    _pad0: f32,
+    outlet_relax: f32,
 }
 
 @group(0) @binding(0) var<uniform> params: Params;
@@ -60,7 +60,9 @@ struct Params {
 @group(0) @binding(4) var<storage, read> f_src: array<u32>;
 @group(0) @binding(5) var<storage, read_write> f_dst: array<u32>;
 @group(0) @binding(6) var<storage, read_write> macro_vel_p: array<vec4<f32>>;
-@group(0) @binding(7) var<storage, read_write> nut_buf: array<f32>;
+// [0, N): eddy viscosity in m²/s, read back by the host.
+// [N, 4N): strain rate of every cell from `wale_prepass` as six packed half floats.
+@group(0) @binding(7) var<storage, read_write> nut_buf: array<u32>;
 @group(0) @binding(8) var<storage, read> fan_swirl_alpha: array<vec4<f32>>;
 
 const Q: u32 = 19u;
@@ -346,6 +348,8 @@ fn sample_u_lb(ix: u32, iy: u32, iz: u32, inv_vs: f32) -> vec3<f32> {
     return macro_vel_p[i].xyz * inv_vs;
 }
 
+const WALL_STRESS_FD: f32 = 0.1;
+
 @compute @workgroup_size(4, 4, 4)
 fn wale_prepass(@builtin(global_invocation_id) gid: vec3<u32>) {
     if gid.x >= params.nx || gid.y >= params.ny || gid.z >= params.nz {
@@ -354,7 +358,7 @@ fn wale_prepass(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = cell_idx(gid.x, gid.y, gid.z);
     let ct = cell_info[idx].x & 0xffu;
     if ct == 1u || ct == 2u || ct == 3u || ct == 6u {
-        nut_buf[idx] = 0.0;
+        nut_buf[idx] = 0u;
         return;
     }
 
@@ -403,7 +407,12 @@ fn wale_prepass(@builtin(global_invocation_id) gid: vec3<u32>) {
             nu_t_lb = clamp(0.105625 * pow(sd2, 1.5) / denom, 0.0, 0.25);
         }
     }
-    nut_buf[idx] = nu_t_lb * (params.dx * params.vel_scale);
+    nut_buf[idx] = bitcast<u32>(nu_t_lb * (params.dx * params.vel_scale));
+
+    let strain = params.nx * params.ny * params.nz + 3u * idx;
+    nut_buf[strain] = pack2x16float(vec2<f32>(g00, g11));
+    nut_buf[strain + 1u] = pack2x16float(vec2<f32>(g22, 0.5 * s01));
+    nut_buf[strain + 2u] = pack2x16float(vec2<f32>(0.5 * s02, 0.5 * s12));
 }
 
 @compute @workgroup_size(4, 4, 4)
@@ -423,7 +432,7 @@ fn lbm_step(@builtin(global_invocation_id) gid: vec3<u32>) {
         write_eq_cell(idx, 1.0, vec3<f32>(0.0));
         let v_wall = select(vec3<f32>(0.0), presc_i.xyz, ct == 6u);
         macro_vel_p[idx] = vec4<f32>(v_wall, 0.0);
-        nut_buf[idx] = 0.0;
+        nut_buf[idx] = 0u;
         return;
     }
 
@@ -567,7 +576,7 @@ fn lbm_step(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         write_f_array(idx, &f_bc);
         macro_vel_p[idx] = vec4<f32>(vp, (rho - 1.0) * p_scale);
-        nut_buf[idx] = 0.0;
+        nut_buf[idx] = 0u;
         return;
     }
 
@@ -578,6 +587,7 @@ fn lbm_step(@builtin(global_invocation_id) gid: vec3<u32>) {
         var u_nb = vec3<f32>(0.0);
         var has_nb = false;
         var nb_idx = 0u;
+        var normal = vec3<f32>(0.0);
         for (var k: u32 = 1u; k < 7u; k = k + 1u) {
             let c = dir_c(k);
             let nxi = i32(gid.x) + c.x;
@@ -590,15 +600,29 @@ fn lbm_step(@builtin(global_invocation_id) gid: vec3<u32>) {
                     u_nb = clamp(macro_vel_p[nb].xyz * inv_vs, vec3<f32>(-0.18), vec3<f32>(0.18));
                     has_nb = true;
                     nb_idx = nb;
+                    normal = -vec3<f32>(c);
                     break;
                 }
             }
         }
-        let cbc_on = (params.flags & 4u) != 0u;
+        // Absorbing outlet: see `absorbing_outlet` in lbm_cpu.rs (keep both in step).
         var u_out_lb = u_nb;
-        if cbc_on {
-            let prev = clamp(macro_vel_p[idx].xyz * inv_vs, vec3<f32>(-0.18), vec3<f32>(0.18));
-            u_out_lb = 0.30 * prev + 0.70 * u_nb;
+        var rho_out = rho_target;
+        if has_nb && (params.flags & 4u) != 0u {
+            let cs = 0.57735026;
+            let cells = dot(abs(normal), vec3<f32>(f32(params.nx), f32(params.ny), f32(params.nz)));
+            let relax = params.outlet_relax * cs / max(cells, 1.0);
+            let prev = macro_vel_p[idx];
+            let u_prev = clamp(prev.xyz * inv_vs, vec3<f32>(-0.18), vec3<f32>(0.18));
+            let rho_prev = 1.0 + prev.w / max(p_scale, 1e-6);
+            var rho_in = 0.0;
+            for (var qk: u32 = 0u; qk < Q; qk = qk + 1u) { rho_in = rho_in + read_f(nb_idx, qk); }
+            let out = cs * (rho_in - 1.0) + dot(u_nb, normal);
+            let back = cs * (rho_prev - 1.0) - dot(u_prev, normal) - relax * cs * (rho_prev - rho_target);
+            let blend = 0.30 * u_prev + 0.70 * u_nb;
+            let u_n = clamp(0.5 * (out - back), -0.18, 0.18);
+            u_out_lb = blend + normal * (u_n - dot(blend, normal));
+            rho_out = clamp(1.0 + 0.5 * (out + back) / cs, 0.85, 1.15);
         }
         if has_nb {
             var rho_nb = 0.0;
@@ -625,14 +649,14 @@ fn lbm_step(@builtin(global_invocation_id) gid: vec3<u32>) {
                     (cf.z * cf.z - 1.0 / 3.0) * p_zz +
                     2.0 * (cf.x * cf.y * p_xy + cf.x * cf.z * p_xz + cf.y * cf.z * p_yz)
                 );
-                f_cbc[k] = max(feq(k, rho_target, u_out_lb) + 0.85 * f_reg1, 0.0);
+                f_cbc[k] = max(feq(k, rho_out, u_out_lb) + 0.85 * f_reg1, 0.0);
             }
             write_f_array(idx, &f_cbc);
         } else {
-            write_eq_cell(idx, rho_target, u_out_lb);
+            write_eq_cell(idx, rho_out, u_out_lb);
         }
-        macro_vel_p[idx] = vec4<f32>(u_out_lb * params.vel_scale, p_target);
-        nut_buf[idx] = 0.0;
+        macro_vel_p[idx] = vec4<f32>(u_out_lb * params.vel_scale, (rho_out - 1.0) * p_scale);
+        nut_buf[idx] = 0u;
         return;
     }
 
@@ -772,7 +796,7 @@ fn lbm_step(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     var tau_eff = tau_mol;
     if (params.flags & 2u) != 0u {
-        let nu_t_lb = nut_buf[idx] / nu_scale;
+        let nu_t_lb = bitcast<f32>(nut_buf[idx]) / nu_scale;
         tau_eff = tau_mol + 3.0 * nu_t_lb;
     } else if params.cs_les > 0.0 {
         let pi_norm = sqrt(p_xx * p_xx + p_yy * p_yy + p_zz * p_zz + 2.0 * (p_xy * p_xy + p_xz * p_xz + p_yz * p_yz));
@@ -794,7 +818,7 @@ fn lbm_step(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
     let nu_t_lb = max((tau_eff - tau_mol) / 3.0, 0.0);
-    nut_buf[idx] = nu_t_lb * nu_scale;
+    nut_buf[idx] = bitcast<u32>(nu_t_lb * nu_scale);
 
     if (params.flags & 64u) != 0u {
         let sp_q = info_v.w >> 27u;
@@ -802,6 +826,21 @@ fn lbm_step(@builtin(global_invocation_id) gid: vec3<u32>) {
             let high_re_w = clamp((0.56 - tau_mol) / 0.06, 0.0, 1.0);
             tau_eff = tau_eff + (f32(sp_q) / 31.0) * 0.36 * high_re_w;
         }
+    }
+
+    // Hybrid regularisation of wall-adjacent cells: see `damp_wall_stress` in lbm_simd.rs.
+    if touched_solid && (params.flags & 2u) != 0u {
+        let strain = params.nx * params.ny * params.nz + 3u * idx;
+        let s_a = unpack2x16float(nut_buf[strain]);
+        let s_b = unpack2x16float(nut_buf[strain + 1u]);
+        let s_c = unpack2x16float(nut_buf[strain + 2u]);
+        let c = -WALL_STRESS_FD * rho * tau_eff * (2.0 / 3.0);
+        p_xx = (1.0 - WALL_STRESS_FD) * p_xx + c * s_a.x;
+        p_yy = (1.0 - WALL_STRESS_FD) * p_yy + c * s_a.y;
+        p_zz = (1.0 - WALL_STRESS_FD) * p_zz + c * s_b.x;
+        p_xy = (1.0 - WALL_STRESS_FD) * p_xy + c * s_b.y;
+        p_xz = (1.0 - WALL_STRESS_FD) * p_xz + c * s_c.x;
+        p_yz = (1.0 - WALL_STRESS_FD) * p_yz + c * s_c.y;
     }
 
     let omega = 1.0 / tau_eff;

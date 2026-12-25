@@ -587,6 +587,33 @@ fn wall_model_tau(
     tau_eff.max(tau_mol + 3.0 * nu_wall_lb)
 }
 
+/// Share of the finite-difference stress blended into wall-adjacent cells by [`damp_wall_stress`].
+const WALL_STRESS_FD: f32 = 0.1;
+
+/// Hybrid recursive regularisation (Jacob, Malaspinas & Sagaut 2018) of the cells next to a wall.
+///
+/// At high Reynolds number the relaxation time approaches 1/2, so the non-equilibrium stress changes
+/// sign every step almost undamped. Together with bounce-back this excites a two-step oscillation of
+/// the first cell row (± the free-stream speed on a coarse grid). Blending in a small share of the
+/// stress `-2/3 ρ τ S` obtained from the velocity field removes that mode without adding viscosity.
+#[inline(never)]
+fn damp_wall_stress<const N: usize>(s: &mut FlowScratch<N>, n: usize) {
+    for l in 0..n.min(LANES) {
+        if s.touched & (1 << l) == 0 {
+            continue;
+        }
+        let g: [f32; 9] = std::array::from_fn(|k| s.grad[k][l]);
+        let c = -WALL_STRESS_FD * s.rho[l] * s.tau_eff[l] / 3.0;
+        for (t, (a, b)) in [(0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2)]
+            .into_iter()
+            .enumerate()
+        {
+            let fd = c * (g[3 * a + b] + g[3 * b + a]);
+            s.p[t][l] = (1.0 - WALL_STRESS_FD) * s.p[t][l] + fd;
+        }
+    }
+}
+
 /// Writes velocity / pressure and returns `(Σ|Δu|², Σ|u|²)` for the residual.
 #[inline(always)]
 fn store_macro<const N: usize>(
@@ -807,6 +834,9 @@ fn flow19_impl<const FORCE: bool>(
 
     // 4. Relaxation time (LES + wall model + sponge)
     relaxation_time(ctx, s, base, n, nut_out);
+    if ctx.sc.wale_les && s.touched != 0 {
+        damp_wall_stress(s, n);
+    }
 
     // 5. 3rd-order recursive-regularised projection + Guo forcing
     let mut omo = [0.0f32; LANES];
