@@ -6,8 +6,8 @@
 //! - Multiple Reference Frame (`RotatingZoneMrf`) 3D Rotor Blades & Coriolis Wake Turning
 //! - 2nd-Order Van Leer TVD Thermal Advection + Kader (1981) `T⁺` + Stefan-Boltzmann Radiation + TIM Contact Resistance + `ν(T), k_f(T)`
 
-use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytemuck::{Pod, Zeroable};
@@ -179,31 +179,67 @@ pub struct GpuSolver {
     pub step_count: u64,
 }
 
+/// The window-less wgpu device, shared by every solver of this process.
+#[derive(Clone)]
+pub(crate) struct HeadlessDevice {
+    device: Arc<wgpu::Device>,
+    queue: Arc<wgpu::Queue>,
+    adapter_name: String,
+    /// The adapter is a CPU rasteriser such as llvmpipe or WARP.
+    pub(crate) software: bool,
+    lost: Arc<AtomicBool>,
+}
+
+/// Opens the best GPU, or returns the one opened earlier. Sweeps and design studies create many
+/// solvers in a row, and opening a device takes much longer than building one.
+pub(crate) fn headless_device() -> Result<HeadlessDevice, String> {
+    static DEVICE: Mutex<Option<HeadlessDevice>> = Mutex::new(None);
+    let mut slot = DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(gpu) = slot.as_ref().filter(|g| !g.lost.load(Ordering::Relaxed)) {
+        return Ok(gpu.clone());
+    }
+    *slot = None;
+
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = wgpu::Backends::PRIMARY;
+    let instance = wgpu::Instance::new(desc.with_env());
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        compatible_surface: None,
+        force_fallback_adapter: false,
+    }))
+    .map_err(|e| format!("no GPU adapter available: {e}"))?;
+
+    let info = adapter.get_info();
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("kflow compute device"),
+        required_features: wgpu::Features::empty(),
+        experimental_features: wgpu::ExperimentalFeatures::disabled(),
+        required_limits: adapter.limits(),
+        memory_hints: wgpu::MemoryHints::Performance,
+        ..Default::default()
+    }))
+    .map_err(|e| format!("GPU device request failed: {e}"))?;
+
+    let lost = Arc::new(AtomicBool::new(false));
+    let flag = lost.clone();
+    device.set_device_lost_callback(move |_, _| flag.store(true, Ordering::Relaxed));
+    let gpu = HeadlessDevice {
+        device: Arc::new(device),
+        queue: Arc::new(queue),
+        adapter_name: format!("{} ({:?})", info.name, info.backend),
+        software: info.device_type == wgpu::DeviceType::Cpu,
+        lost,
+    };
+    *slot = Some(gpu.clone());
+    Ok(gpu)
+}
+
 impl GpuSolver {
+    /// Creates a solver on a device of its own, for use without a window.
     pub fn try_new_headless(project: &Project, grid: VoxelGrid) -> Result<Self, String> {
-        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-        desc.backends = wgpu::Backends::PRIMARY;
-        let instance = wgpu::Instance::new(desc.with_env());
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: None,
-            force_fallback_adapter: false,
-        }))
-        .map_err(|e| format!("no GPU adapter available: {e}"))?;
-
-        let info = adapter.get_info();
-        let adapter_name = format!("{} ({:?})", info.name, info.backend);
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("kflow compute device"),
-            required_features: wgpu::Features::empty(),
-            experimental_features: wgpu::ExperimentalFeatures::disabled(),
-            required_limits: adapter.limits(),
-            memory_hints: wgpu::MemoryHints::Performance,
-            ..Default::default()
-        }))
-        .map_err(|e| format!("GPU device request failed: {e}"))?;
-
-        Self::with_device(Arc::new(device), Arc::new(queue), adapter_name, project, grid)
+        let gpu = headless_device()?;
+        Self::with_device(gpu.device, gpu.queue, gpu.adapter_name, project, grid)
     }
 
     pub fn with_device(
@@ -968,6 +1004,11 @@ impl GpuSolver {
 
     pub fn step_n(&mut self, n_steps: usize) -> f32 {
         self.step_n_throttled(n_steps, true).unwrap_or(0.0)
+    }
+
+    /// The device this solver runs on, for creating further solvers on it.
+    pub fn shared_device(&self) -> (Arc<wgpu::Device>, Arc<wgpu::Queue>, String) {
+        (self.device.clone(), self.queue.clone(), self.adapter_name.clone())
     }
 
     /// `true` once a read-back failed because the GPU device was lost.

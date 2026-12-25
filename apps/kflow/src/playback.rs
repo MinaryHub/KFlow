@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use kflow_model::Language;
 use kflow_render::ViewportSettings;
 use kflow_solver::MacroFields;
 use serde::{Deserialize, Serialize};
@@ -152,18 +153,29 @@ impl FrameRecorder {
         (self.budget_bytes / bytes.max(1)).clamp(8, 600)
     }
 
+    /// First solver step that is due for the next capture.
+    pub fn next_due_step(&self) -> u64 {
+        self.frames.last().map_or(0, |f| f.step + self.interval)
+    }
+
     /// Records `fields` when at least `interval` steps passed since the previous capture.
     pub fn maybe_capture(&mut self, step: u64, fields: &MacroFields) -> bool {
-        if let Some(last) = self.frames.last() {
-            if step < last.step {
-                // Solver was reset underneath us: start a fresh timeline
-                let base = self.interval;
-                self.clear(base);
-            } else if step < last.step + self.interval {
-                return false;
-            }
+        let restarted = self.frames.last().is_some_and(|last| step < last.step);
+        if !restarted && step < self.next_due_step() {
+            return false;
         }
-        let cap = self.capacity_for(fields);
+        self.push(step, fields.clone());
+        true
+    }
+
+    /// Appends an already copied frame, thinning the timeline when the memory budget is used up.
+    pub fn push(&mut self, step: u64, fields: MacroFields) {
+        if self.frames.last().is_some_and(|last| step < last.step) {
+            // Solver was reset underneath us: start a fresh timeline
+            let base = self.interval;
+            self.clear(base);
+        }
+        let cap = self.capacity_for(&fields);
         if self.frames.len() >= cap {
             let mut i = 0usize;
             self.frames.retain(|_| {
@@ -174,11 +186,7 @@ impl FrameRecorder {
             self.interval = self.interval.saturating_mul(2);
             self.blend_key = None;
         }
-        self.frames.push(RecordedFrame {
-            step,
-            fields: fields.clone(),
-        });
-        true
+        self.frames.push(RecordedFrame { step, fields });
     }
 
     /// Solver steps between the frames bracketing replay position `pos`.
@@ -305,6 +313,12 @@ pub struct ViewPrefs {
     pub slice_flow_texture: bool,
     #[serde(default = "default_true")]
     pub trace_color_by_field: bool,
+    #[serde(default)]
+    pub lang: Language,
+    #[serde(default = "default_true")]
+    pub dark: bool,
+    #[serde(default = "default_true")]
+    pub easy_mode: bool,
 }
 
 impl Default for ViewPrefs {
@@ -317,6 +331,9 @@ impl Default for ViewPrefs {
             streamline_count: None,
             slice_flow_texture: true,
             trace_color_by_field: true,
+            lang: Language::default(),
+            dark: true,
+            easy_mode: true,
         }
     }
 }
@@ -352,6 +369,9 @@ impl ViewPrefs {
             streamline_count: Some(view.streamline_count),
             slice_flow_texture: view.slice_flow_texture,
             trace_color_by_field: view.trace_color_by_field,
+            lang: state.lang,
+            dark: state.dark,
+            easy_mode: state.easy_mode,
         }
     }
 
@@ -369,12 +389,30 @@ impl ViewPrefs {
         }
         view.slice_flow_texture = self.slice_flow_texture;
         view.trace_color_by_field = self.trace_color_by_field;
+        state.lang = self.lang;
+        state.dark = self.dark;
+        view.dark_background = self.dark;
+        state.easy_mode = self.easy_mode;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preferences_of_older_versions_still_load() {
+        let old: ViewPrefs = serde_json::from_str(r#"{"playback_speed":2.0}"#).unwrap();
+        assert_eq!(old.playback_speed, 2.0);
+        assert!(old.lang == Language::Ko && old.dark && old.easy_mode);
+
+        let prefs = ViewPrefs { lang: Language::En, dark: false, easy_mode: false, ..old };
+        let (mut state, mut view) = (UiState::default(), ViewportSettings::default());
+        prefs.apply(&mut state, &mut view);
+        assert!(state.lang == Language::En && !state.dark && !state.easy_mode);
+        assert!(!view.dark_background);
+        assert_eq!(ViewPrefs::capture(&state, &view).lang, Language::En);
+    }
 
     fn fields(n: usize, v: f32) -> MacroFields {
         MacroFields {

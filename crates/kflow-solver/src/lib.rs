@@ -29,7 +29,7 @@ pub use checkpoint::{
 pub use lbm_cpu::{
     inlet_ramp_factor, integrate_aero_surface_forces, integrate_part_aero_6dof,
     kader_solid_fluid_h_conv, solid_fluid_h_conv, step_temperature_field,
-    werner_wengle_tau_over_rho, CpuSolver, LatticeScaling, MacroFields,
+    werner_wengle_tau_over_rho, CpuSolver, LatticeScaling, MacroFields, MAX_U_LB,
 };
 pub use lbm_gpu::GpuSolver;
 pub use post::{
@@ -101,21 +101,9 @@ impl SimulationEngine {
             "D3Q19·FP16S"
         };
         if project.domain.backend_pref == SolverBackendPref::AutoGpu {
-            if let Some((dev, queue, name)) = shared_gpu {
-                if let Ok(gpu) =
-                    GpuSolver::with_device(dev, queue, name.clone(), project, grid.clone())
-                {
-                    return Self {
-                        backend_label: format!("GPU ({tier_tag}) · {name}"),
-                        backend: ActiveBackend::Gpu(Box::new(gpu)),
-                        history: Vec::new(),
-                        probe_history: Vec::new(),
-                    };
-                }
-            } else if let Ok(gpu) = GpuSolver::try_new_headless(project, grid.clone()) {
-                let label = format!("GPU ({tier_tag}) · {}", gpu.adapter_name());
+            if let Some(gpu) = auto_gpu_solver(project, &grid, shared_gpu) {
                 return Self {
-                    backend_label: label,
+                    backend_label: format!("GPU ({tier_tag}) · {}", gpu.adapter_name()),
                     backend: ActiveBackend::Gpu(Box::new(gpu)),
                     history: Vec::new(),
                     probe_history: Vec::new(),
@@ -398,6 +386,23 @@ impl SimulationEngine {
         matches!(self.backend, ActiveBackend::Gpu(_))
     }
 
+    /// `true` once the GPU device this solver runs on is gone (driver reset, GPU unplugged).
+    pub fn gpu_lost(&self) -> bool {
+        matches!(&self.backend, ActiveBackend::Gpu(g) if g.is_lost())
+    }
+
+    /// Continues on the CPU from the last fields that were read back.
+    pub fn move_to_cpu(&mut self, project: &Project) {
+        let mut next = Self::new_cpu(project);
+        let step = self.step_count();
+        if let ActiveBackend::Cpu(c) = &mut next.backend {
+            c.restore_state(self.fields().clone(), step);
+        }
+        next.history = std::mem::take(&mut self.history);
+        next.probe_history = std::mem::take(&mut self.probe_history);
+        *self = next;
+    }
+
     pub fn step_count(&self) -> u64 {
         match &self.backend {
             ActiveBackend::Gpu(g) => g.step_count,
@@ -464,25 +469,37 @@ impl SimulationEngine {
         }
     }
 
-    /// Returns `true` when steady-state velocity residual stays below tolerance
-    /// for at least 3 consecutive batches, once the flow has had time to cross the domain.
+    /// Returns `true` once the flow has crossed the domain, its velocity hardly changes any more and
+    /// pressure drop and peak speed have stayed level for half a crossing.
     pub fn is_converged(&self, project: &Project) -> bool {
-        if project.domain.multiphase_vof || self.step_count() < 40 || self.history.len() < 3 {
+        let steps = self.step_count();
+        if project.domain.multiphase_vof || steps < 40 || self.history.len() < 3 {
             return false;
         }
         // Before the first flow-through the residual is small only because the inflow has not
         // reached the outlet yet.
         let length = self.grid().dims.into_iter().max().unwrap_or(1) as f32 * self.scaling().dx;
         let peak = self.history.last().map_or(0.0, |pt| pt.max_speed_m_s);
-        if self.fields().sim_time_s * peak < length {
+        let crossings = self.fields().sim_time_s * peak / length;
+        if crossings < 1.0 {
             return false;
         }
         let v_tol = project.domain.convergence_vel_tol.max(1e-5);
-        self.history
-            .iter()
-            .rev()
-            .take(3)
-            .all(|pt| pt.velocity_residual <= v_tol)
+        if !self.history.iter().rev().take(3).all(|pt| pt.velocity_residual <= v_tol) {
+            return false;
+        }
+        // Pressure waves from the start-up fade much more slowly than the velocity residual
+        let since = steps - (0.5 * steps as f32 / crossings) as u64;
+        let (mut drop, mut speed) = ((f32::MAX, f32::MIN), (f32::MAX, f32::MIN));
+        for (i, pt) in self.history.iter().rev().enumerate() {
+            if i >= 3 && pt.step < since {
+                break;
+            }
+            drop = (drop.0.min(pt.pressure_drop_pa), drop.1.max(pt.pressure_drop_pa));
+            speed = (speed.0.min(pt.max_speed_m_s), speed.1.max(pt.max_speed_m_s));
+        }
+        let dynamic = 0.5 * self.scaling().rho_phys * peak * peak;
+        drop.1 - drop.0 <= 0.05 * dynamic.max(drop.1) && speed.1 - speed.0 <= 0.03 * speed.1
     }
 
     /// Resets running time-averaging (`ū`, `p̄`) and RMS turbulence (`u'_rms`) statistics.
@@ -572,6 +589,7 @@ impl SimulationEngine {
             self.fields(),
             self.step_count(),
             &self.backend_label,
+            lbm_cpu::MAX_U_LB * self.scaling().vel_scale,
         );
         populate_probe_spectra(
             &mut sum.probe_readings,
@@ -585,6 +603,22 @@ impl SimulationEngine {
         }
         sum
     }
+}
+
+/// A GPU solver on the window's device or, without one, on a hardware GPU of its own.
+fn auto_gpu_solver(
+    project: &Project,
+    grid: &VoxelGrid,
+    shared_gpu: Option<(Arc<wgpu::Device>, Arc<wgpu::Queue>, String)>,
+) -> Option<GpuSolver> {
+    if let Some((dev, queue, name)) = shared_gpu {
+        return GpuSolver::with_device(dev, queue, name, project, grid.clone()).ok();
+    }
+    // The CPU solver is many times faster than compute shaders on an emulated GPU
+    if lbm_gpu::headless_device().ok()?.software {
+        return None;
+    }
+    GpuSolver::try_new_headless(project, grid.clone()).ok()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -675,12 +709,7 @@ fn build_amr_level_solver(
     let dims = sub_grid.dims;
     let dx = sub_grid.dx;
     let backend = if project.domain.backend_pref == SolverBackendPref::AutoGpu {
-        let gpu_opt = if let Some((dev, queue, name)) = shared_gpu {
-            GpuSolver::with_device(dev, queue, name, &sub_proj, sub_grid.clone()).ok()
-        } else {
-            GpuSolver::try_new_headless(&sub_proj, sub_grid.clone()).ok()
-        };
-        if let Some(mut gpu) = gpu_opt {
+        if let Some(mut gpu) = auto_gpu_solver(&sub_proj, &sub_grid, shared_gpu) {
             gpu.restore_state(prolonged, 64);
             ActiveBackend::Gpu(Box::new(gpu))
         } else {

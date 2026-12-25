@@ -349,6 +349,7 @@ fn sample_u_lb(ix: u32, iy: u32, iz: u32, inv_vs: f32) -> vec3<f32> {
 }
 
 const WALL_STRESS_FD: f32 = 0.1;
+const BULK_STRESS_FD: f32 = 0.02;
 
 @compute @workgroup_size(4, 4, 4)
 fn wale_prepass(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -763,12 +764,15 @@ fn lbm_step(@builtin(global_invocation_id) gid: vec3<u32>) {
     var u = (mom + 0.5 * force) * inv_rho;
 
     if ct == 4u {
-        let k_lin = props_i.x;
-        let c2_xy = unpack2x16float(info_v.y);
-        let c2_z = unpack2x16float(info_v.z).x;
-        let c2 = vec3<f32>(c2_xy.x, c2_xy.y, c2_z);
-        let spd_phys = length(u) * params.vel_scale;
-        u = u / (vec3<f32>(1.0) + 0.5 * (vec3<f32>(k_lin) + 0.5 * c2 * spd_phys) * params.dx);
+        // Implicit drag of porous cells: solves v (1 + a |v|) = u with a = (K + C2) dx / 2
+        let c2 = vec3<f32>(unpack2x16float(info_v.y), unpack2x16float(info_v.z).x);
+        let loss = 0.5 * (vec3<f32>(props_i.x) + c2) * params.dx;
+        let u2 = dot(u, u);
+        if u2 > 0.0 {
+            let along = dot(loss, u * u) / u2;
+            let spd = sqrt(u2);
+            u = u / (vec3<f32>(1.0) + loss * (2.0 * spd / (1.0 + sqrt(1.0 + 4.0 * along * spd))));
+        }
     }
 
     let u_mag = length(u);
@@ -828,19 +832,20 @@ fn lbm_step(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
-    // Hybrid regularisation of wall-adjacent cells: see `damp_wall_stress` in lbm_simd.rs.
-    if touched_solid && (params.flags & 2u) != 0u {
+    // Hybrid regularisation: see `damp_stress` in lbm_simd.rs.
+    if (params.flags & 2u) != 0u {
         let strain = params.nx * params.ny * params.nz + 3u * idx;
         let s_a = unpack2x16float(nut_buf[strain]);
         let s_b = unpack2x16float(nut_buf[strain + 1u]);
         let s_c = unpack2x16float(nut_buf[strain + 2u]);
-        let c = -WALL_STRESS_FD * rho * tau_eff * (2.0 / 3.0);
-        p_xx = (1.0 - WALL_STRESS_FD) * p_xx + c * s_a.x;
-        p_yy = (1.0 - WALL_STRESS_FD) * p_yy + c * s_a.y;
-        p_zz = (1.0 - WALL_STRESS_FD) * p_zz + c * s_b.x;
-        p_xy = (1.0 - WALL_STRESS_FD) * p_xy + c * s_b.y;
-        p_xz = (1.0 - WALL_STRESS_FD) * p_xz + c * s_c.x;
-        p_yz = (1.0 - WALL_STRESS_FD) * p_yz + c * s_c.y;
+        let share = select(BULK_STRESS_FD, WALL_STRESS_FD, touched_solid);
+        let c = -rho * tau_eff * (2.0 / 3.0);
+        p_xx = mix(p_xx, c * s_a.x, share);
+        p_yy = mix(p_yy, c * s_a.y, share);
+        p_zz = mix(p_zz, c * s_b.x, share);
+        p_xy = mix(p_xy, c * s_b.y, share);
+        p_xz = mix(p_xz, c * s_c.x, share);
+        p_yz = mix(p_yz, c * s_c.y, share);
     }
 
     let omega = 1.0 / tau_eff;

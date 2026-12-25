@@ -296,6 +296,38 @@ pub struct LatticeScaling {
     pub thermal_expansion_beta: f32,
 }
 
+/// Lattice speed limit of the solver (Mach 0.33); faster cells are slowed down to it.
+pub const MAX_U_LB: f32 = 0.19;
+
+/// Mean speed [m/s] through the narrowest cross-section between inlet faces and their opposite side.
+fn peak_section_speed(grid: &VoxelGrid) -> f32 {
+    let mut peak = 0.0f32;
+    for axis in 0..3 {
+        let n = grid.dims[axis];
+        let mut open = vec![0u32; n];
+        let mut inflow = [0.0f32; 2];
+        for (i, &ct) in grid.cell_type.iter().enumerate() {
+            let at = match axis {
+                0 => i % grid.dims[0],
+                1 => (i / grid.dims[0]) % grid.dims[1],
+                _ => i / (grid.dims[0] * grid.dims[1]),
+            };
+            open[at] += u32::from(ct != CELL_SOLID && ct != CELL_MOVING_WALL);
+            if ct == CELL_INLET && (at == 0 || at == n - 1) {
+                let v = grid.prescribed_vel[i][axis];
+                let side = usize::from(at != 0);
+                inflow[side] += if side == 0 { v } else { -v }.max(0.0);
+            }
+        }
+        let flow = inflow[0].max(inflow[1]);
+        // The first and last planes are boundary cells
+        if let Some(narrowest) = open[1..n - 1].iter().copied().filter(|&c| c > 0).min() {
+            peak = peak.max(flow / narrowest as f32);
+        }
+    }
+    peak
+}
+
 impl LatticeScaling {
     pub fn from_project(project: &Project, grid: &VoxelGrid) -> Self {
         let fluid = project.domain.fluid();
@@ -345,7 +377,11 @@ impl LatticeScaling {
         } else {
             0.065f32
         };
-        let vel_scale = (u_char / target_u_lb).max(fluid.kinematic_viscosity / (dx * 0.14));
+        // Constrictions speed the flow up; its peak (up to ~2.5 x the mean speed of the narrowest
+        // section) has to stay below the lattice speed limit.
+        let vel_scale = (u_char / target_u_lb)
+            .max(2.5 * peak_section_speed(grid) / (0.95 * MAX_U_LB))
+            .max(fluid.kinematic_viscosity / (dx * 0.14));
         let dt = dx / vel_scale;
         let nu_lb = fluid.kinematic_viscosity * dt / (dx * dx);
         let precision_mode = project.domain.precision_mode;

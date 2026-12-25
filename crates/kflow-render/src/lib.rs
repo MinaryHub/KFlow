@@ -221,9 +221,21 @@ impl OrbitCamera {
                 self.yaw = 0.0;
                 self.pitch = 0.04;
             }
+            "back" => {
+                self.yaw = std::f32::consts::FRAC_PI_2;
+                self.pitch = 0.04;
+            }
+            "left" => {
+                self.yaw = std::f32::consts::PI;
+                self.pitch = 0.04;
+            }
             "top" => {
                 self.yaw = -std::f32::consts::FRAC_PI_2;
                 self.pitch = 1.48;
+            }
+            "bottom" => {
+                self.yaw = -std::f32::consts::FRAC_PI_2;
+                self.pitch = -1.48;
             }
             _ => {
                 self.yaw = -0.82;
@@ -2043,7 +2055,7 @@ fn tessellate_part_shape(shape: &PartShape) -> (Vec<[f32; 3]>, Vec<[f32; 3]>, Ve
         } => {
             let mut nrm = vec![Vec3::ZERO; vertices.len()];
             let mut flat_idx = Vec::with_capacity(indices.len() * 3);
-            for tri in indices {
+            for tri in indices.iter() {
                 let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
                 if i0 >= vertices.len() || i1 >= vertices.len() || i2 >= vertices.len() {
                     continue;
@@ -2061,7 +2073,7 @@ fn tessellate_part_shape(shape: &PartShape) -> (Vec<[f32; 3]>, Vec<[f32; 3]>, Ve
                 .into_iter()
                 .map(|n| n.normalize_or(Vec3::Z).to_array())
                 .collect();
-            (vertices.clone(), normals, flat_idx)
+            (vertices.to_vec(), normals, flat_idx)
         }
     }
 }

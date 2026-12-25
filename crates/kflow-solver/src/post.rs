@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 
 use glam::Vec3;
 use kflow_model::{
-    FaceBoundary, FaceId, Language, PartRole, PartShape, PartThermal, Project, ScenarioCategory,
+    display_name, FaceBoundary, FaceId, Language, PartRole, PartShape, PartThermal, Project, ScenarioCategory,
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -1487,10 +1487,10 @@ impl BottleneckKind {
         match (self, ko) {
             (Self::PressureLossCore, true) => "🔴 차압 병목",
             (Self::PressureLossCore, false) => "🔴 ΔP Choke",
-            (Self::RecirculationVortex, true) => "🟠 박리 와류",
-            (Self::RecirculationVortex, false) => "🟠 Wake Vortex",
-            (Self::DeadZonePocket, true) => "🟠 정체 사각지대",
-            (Self::DeadZonePocket, false) => "🟠 Dead-Zone",
+            (Self::RecirculationVortex, true) => "🔶 박리 와류",
+            (Self::RecirculationVortex, false) => "🔶 Wake Vortex",
+            (Self::DeadZonePocket, true) => "🔶 정체 사각지대",
+            (Self::DeadZonePocket, false) => "🔶 Dead-Zone",
             (Self::ThermalHotspot, true) => "🔴 과열 집중점",
             (Self::ThermalHotspot, false) => "🔴 Thermal Hotspot",
         }
@@ -1533,6 +1533,9 @@ pub struct ProbeReading {
 pub struct SimulationSummary {
     pub steps: u64,
     pub sim_time_s: f32,
+    /// How many times the fastest flow has crossed the longest side of the domain so far.
+    #[serde(default)]
+    pub flow_throughs: f32,
     pub converged: bool,
     pub backend_name: String,
     /// Active discretization & precision tier (`D3Q19 RR-LBM · FP16S` or `D3Q27 Cumulant · FP32`).
@@ -1868,6 +1871,7 @@ pub fn summarize_simulation(
     fields: &MacroFields,
     steps: u64,
     backend_name: &str,
+    speed_limit: f32,
 ) -> SimulationSummary {
     let fluid = project.domain.fluid();
     let dx = grid.dx;
@@ -2524,10 +2528,11 @@ pub fn summarize_simulation(
     };
 
     // Development of the flow: a through-flow says little before it has crossed the domain once.
+    let length = nx.max(ny).max(nz) as f32 * grid.dx;
+    let flow_throughs = fields.sim_time_s * max_vel / length.max(1e-6);
     let mut developed = steps as f32 / 140.0;
     if max_mflow > 1e-7 {
-        let length = nx.max(ny).max(nz) as f32 * grid.dx;
-        developed = developed.min(fields.sim_time_s * max_vel / length.max(1e-6));
+        developed = developed.min(flow_throughs);
     }
     let step_score = developed.clamp(0.0, 1.0) * 45.0;
     let avg_bonus = ((fields.avg_samples as f32) / 10.0).clamp(0.0, 1.0) * 15.0;
@@ -2555,6 +2560,7 @@ pub fn summarize_simulation(
         mass_balance_err_pct,
         min_dim,
         mean_y_plus,
+        max_vel >= 0.99 * speed_limit,
         overall_verdict,
     );
     let bottlenecks = detect_3d_bottlenecks(
@@ -2576,6 +2582,7 @@ pub fn summarize_simulation(
     SimulationSummary {
         steps,
         sim_time_s: fields.sim_time_s,
+        flow_throughs,
         converged: false,
         backend_name: backend_name.to_string(),
         precision_tier_label,
@@ -2833,12 +2840,13 @@ fn build_engineering_sign_off(
     mass_balance_err_pct: f32,
     min_dim: usize,
     mean_y_plus: f32,
+    speed_limited: bool,
     verdict: SafetyVerdict,
 ) -> EngineeringSignOff {
     let c_steps = steps >= 140;
     let c_mass = max_mflow <= 1e-7 || mass_balance_err_pct <= 8.0;
     let c_grid = min_dim >= 24 && (mean_y_plus <= 250.0 || mean_y_plus == 0.0);
-    let c_mach = true; // LatticeScaling enforces Ma <= 0.19
+    let c_mach = !speed_limited;
     let c_safe = verdict != SafetyVerdict::Critical;
 
     let checks_ko = vec![
@@ -2856,7 +2864,7 @@ fn build_engineering_sign_off(
         ),
         (
             c_mach,
-            "저마하 비압축성 안정 한계 준수 (RR-LBM Ma ≤ 0.19)".to_string(),
+            "최고 유속이 솔버 속도 한계 이내 (저마하 비압축성 가정)".to_string(),
         ),
         (
             c_safe,
@@ -2878,7 +2886,7 @@ fn build_engineering_sign_off(
         ),
         (
             c_mach,
-            "Low-Mach weakly-compressible bound satisfied (RR-LBM Ma ≤ 0.19)".to_string(),
+            "Peak speed below the solver's limit (low-Mach assumption)".to_string(),
         ),
         (
             c_safe,
@@ -2964,7 +2972,9 @@ fn detect_3d_bottlenecks(
                 ),
                 title_en: format!(
                     "{} Peak {:.1}°C{}",
-                    hot_part.name, hot_part.max_temp_c, rth_note_en
+                    display_name(&hot_part.name, false),
+                    hot_part.max_temp_c,
+                    rth_note_en
                 ),
                 fix_ko: "방열판 재질을 구리(C1100)로 상향하거나 냉각 팬 풍량을 25% 증대하세요.".into(),
                 fix_en: "Upgrade heatsink to Copper (C1100) or boost local fan airflow by +25%.".into(),
@@ -3609,7 +3619,7 @@ pub fn export_markdown_report(project: &Project, sum: &SimulationSummary, lang: 
             "\n---\n*면책 고지: 본 해석 결과는 설계 검토 및 공학적 참고용이며, 최종 안전·인증 판단은 자격을 갖춘 엔지니어의 검증을 거쳐야 합니다.*"
         );
     } else {
-        let _ = writeln!(md, "# KFlow 3D Fluid Dynamics (CFD) Report — {}", project.name);
+        let _ = writeln!(md, "# KFlow 3D Fluid Dynamics (CFD) Report — {}", display_name(&project.name, false));
         let _ = writeln!(
             md,
             "\n> **Verdict**: **{}** — {}\n",

@@ -751,12 +751,15 @@ fn lbm_step(@builtin(global_invocation_id) gid: vec3<u32>) {
     var u = (mom + 0.5 * force) * inv_rho;
 
     if ct == 4u {
-        let k_lin = props_i.x;
-        let c2_xy = unpack2x16float(info_v.y);
-        let c2_z = unpack2x16float(info_v.z).x;
-        let c2 = vec3<f32>(c2_xy.x, c2_xy.y, c2_z);
-        let spd_phys = length(u) * params.vel_scale;
-        u = u / (vec3<f32>(1.0) + 0.5 * (vec3<f32>(k_lin) + 0.5 * c2 * spd_phys) * params.dx);
+        // Implicit drag of porous cells: solves v (1 + a |v|) = u with a = (K + C2) dx / 2
+        let c2 = vec3<f32>(unpack2x16float(info_v.y), unpack2x16float(info_v.z).x);
+        let loss = 0.5 * (vec3<f32>(props_i.x) + c2) * params.dx;
+        let u2 = dot(u, u);
+        if u2 > 0.0 {
+            let along = dot(loss, u * u) / u2;
+            let spd = sqrt(u2);
+            u = u / (vec3<f32>(1.0) + loss * (2.0 * spd / (1.0 + sqrt(1.0 + 4.0 * along * spd))));
+        }
     }
 
     let u_mag = length(u);

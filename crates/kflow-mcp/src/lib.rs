@@ -223,8 +223,7 @@ pub fn execute_on_parts(
                     .and_then(|s| s.to_str())
                     .unwrap_or("Imported Model")
                     .to_string();
-                project.parts = parts;
-                project.next_part_id = project.parts.len() as u64 + 1;
+                project.replace_parts(parts);
                 project.fit_domain_around_parts(0.6, 1.4, 0.5);
                 camera.fit_bounds(project.domain.min, project.domain.max);
                 *engine = SimulationEngine::new(project, None);
@@ -527,7 +526,7 @@ pub fn execute_on_parts(
                         loss_coeff: params
                             .get("loss_coeff")
                             .and_then(Value::as_f64)
-                            .unwrap_or(20.0) as f32,
+                            .unwrap_or(300.0) as f32,
                     },
                     "liquid_region" => PartRole::LiquidRegion,
                     "species_source" => PartRole::SpeciesSource {
@@ -960,7 +959,7 @@ pub fn tools_schema() -> Value {
                     "max_pressure_pa": { "type": "number" },
                     "max_flow_m3s": { "type": "number" },
                     "rpm": { "type": "number" },
-                    "loss_coeff": { "type": "number" },
+                    "loss_coeff": { "type": "number", "description": "Filter resistance K [1/m]: pressure drop = K * thickness * 0.5 * density * speed^2" },
                     "emission_rate_ppm_m3s": { "type": "number" }
                 }
             }

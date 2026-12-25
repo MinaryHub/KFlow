@@ -136,9 +136,9 @@ pub struct VoxelGrid {
     pub prescribed_vel: Vec<[f32; 3]>,
     /// Target static gauge pressure [Pa] for `CELL_OUTLET`.
     pub outlet_gauge_pa: Vec<f32>,
-    /// Porous Darcy viscous/linear resistance `K` [1/m] for `CELL_POROUS`.
+    /// Loss coefficient per metre `K` [1/m] of `CELL_POROUS`: `Δp = K · L · ½ρu²`.
     pub porous_loss: Vec<f32>,
-    /// Anisotropic Forchheimer inertial quadratic loss `[C2_x, C2_y, C2_z]` [1/m] for `CELL_POROUS`.
+    /// Additional loss coefficient per axis `[C2_x, C2_y, C2_z]` [1/m] of `CELL_POROUS`.
     pub porous_c2: Vec<[f32; 3]>,
     /// Per-cell axial fan P-Q parameters `[a_max_m_s2, u_max_m_s]` for `CELL_FAN_DISK`.
     pub fan_pq: Vec<[f32; 2]>,
@@ -1656,7 +1656,7 @@ fn build_aero_surface_patches(
                 let double_sided = part.thin_baffle || !has_solid_interior;
                 let max_patch_area = (dx * dx).max(1e-8);
 
-                for tri in indices {
+                for tri in indices.iter() {
                     let (Some(&va), Some(&vb), Some(&vc)) = (
                         vertices.get(tri[0] as usize),
                         vertices.get(tri[1] as usize),

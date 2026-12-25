@@ -65,14 +65,11 @@ pub fn parts_from_document(
             .map(|c| [c[0], c[1], c[2]])
             .collect();
 
+        let shape = PartShape::tri_mesh(vertices, indices, source_label);
+
         let mut role = infer_role_from_name(&obj.name);
         if let PartRole::RotatingZoneMrf { axis, center, rpm } = &mut role {
-            let lo_hi = PartShape::TriMesh {
-                vertices: vertices.clone(),
-                indices: indices.clone(),
-                source_label: String::new(),
-            }
-            .bounds();
+            let lo_hi = shape.bounds();
             *center = [
                 0.5 * (lo_hi.0[0] + lo_hi.1[0]),
                 0.5 * (lo_hi.0[1] + lo_hi.1[1]),
@@ -91,11 +88,7 @@ pub fn parts_from_document(
             id: next_id,
             name: obj.name.clone(),
             visible: true,
-            shape: PartShape::TriMesh {
-                vertices,
-                indices,
-                source_label: source_label.to_string(),
-            },
+            shape,
             role,
             thermal,
             fan_curve_pts: Vec::new(),
@@ -143,7 +136,7 @@ fn infer_role_from_name(name: &str) -> PartRole {
         };
     }
     if lower.contains("filter") || lower.contains("porous") || lower.contains("mesh") || name.contains("필터") {
-        return PartRole::PorousFilter { loss_coeff: 20.0 };
+        return PartRole::PorousFilter { loss_coeff: 300.0 };
     }
     if lower.contains("water") || lower.contains("liquid") || name.contains("물") || name.contains("액체") {
         return PartRole::LiquidRegion;

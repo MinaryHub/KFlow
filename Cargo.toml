@@ -48,7 +48,7 @@ glam       = { version = "0.30", features = ["bytemuck", "serde"] }
 bytemuck   = { version = "=1.25.0", features = ["derive"] }
 rayon      = "1.10"
 pollster   = "0.4"
-serde      = { version = "1", features = ["derive"] }
+serde      = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 thiserror  = "2.0"
 tracing    = "0.1"

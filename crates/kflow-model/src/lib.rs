@@ -6,7 +6,7 @@ pub mod presets;
 pub mod project;
 pub mod units;
 
-pub use i18n::{help_topic, HelpTopic, Language};
+pub use i18n::{display_name, help_topic, HelpTopic, Language};
 pub use materials::{
     altitude_density_factor, builtin_fan_datasheets, builtin_fluids, builtin_solids,
     builtin_thermal_presets, eval_fan_pq_pressure, find_fluid, find_solid,
@@ -18,6 +18,6 @@ pub use project::{
     AblTerrain, DetectedCadPort, DomainBoundaries, DomainConfig, FaceBoundary, FaceId,
     FlowDirection, FlowRateUnit, GridPreset, MonitorProbe, PartRole, PartShape, PartThermal,
     Project, ScenarioCategory, ScenePart, SetupWarning, SimulationGoal, SolverBackendPref,
-    SolverPrecisionMode, TurbulenceModel, WarningSeverity,
+    SolverPrecisionMode, TurbulenceModel, WarningSeverity, PROJECT_FORMAT,
 };
 pub use units::{parse_quantity, QuantityKind};

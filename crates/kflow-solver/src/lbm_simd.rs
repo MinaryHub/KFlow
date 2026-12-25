@@ -12,7 +12,8 @@
 //! No fused multiply-add is used, so results do not depend on the CPU the simulation runs on.
 
 use crate::lbm_cpu::{
-    compute_cell_body_force_lb, werner_wengle_tau_over_rho, LatticeScaling, CX, CY, CZ, Q, WEIGHTS,
+    compute_cell_body_force_lb, werner_wengle_tau_over_rho, LatticeScaling, CX, CY, CZ, MAX_U_LB, Q,
+    WEIGHTS,
 };
 use crate::voxel::{
     VoxelGrid, CELL_FAN_DISK, CELL_FLUID, CELL_INLET, CELL_MOVING_WALL, CELL_POROUS, CELL_SOLID,
@@ -452,23 +453,28 @@ fn moments_and_velocity<const N: usize>(
     }
 
     if s.special {
-        // Implicit Darcy-Forchheimer drag of porous cells
+        // Implicit drag of porous cells: solves v (1 + a |v|) = u with a = (K + C2) dx / 2
         for l in 0..n.min(LANES) {
             if ctx.grid.cell_type[base + l] != CELL_POROUS {
                 continue;
             }
-            let k_lin = ctx.grid.porous_loss[base + l];
-            let c2 = ctx.grid.porous_c2[base + l];
-            let [ux, uy, uz] = [s.u[0][l], s.u[1][l], s.u[2][l]];
-            let speed = (ux * ux + uy * uy + uz * uz).sqrt() * ctx.sc.vel_scale;
-            for a in 0..3 {
-                s.u[a][l] /= 1.0 + 0.5 * (k_lin + 0.5 * c2[a] * speed) * ctx.sc.dx;
+            let loss = ctx.grid.porous_c2[base + l]
+                .map(|c2| 0.5 * (ctx.grid.porous_loss[base + l] + c2) * ctx.sc.dx);
+            let sq: [f32; 3] = std::array::from_fn(|a| s.u[a][l] * s.u[a][l]);
+            let u2 = sq[0] + sq[1] + sq[2];
+            if u2 > 0.0 {
+                // Resistance along the flow
+                let along = (loss[0] * sq[0] + loss[1] * sq[1] + loss[2] * sq[2]) / u2;
+                let u = u2.sqrt();
+                let speed = 2.0 * u / (1.0 + (1.0 + 4.0 * along * u).sqrt());
+                for a in 0..3 {
+                    s.u[a][l] /= 1.0 + loss[a] * speed;
+                }
             }
         }
     }
 
     // Mach limiter: rare, so only evaluated when a lane needs it.
-    const MAX_U_LB: f32 = 0.19;
     let mut u2_max = 0.0f32;
     for l in 0..m {
         let u2 = s.u[0][l] * s.u[0][l] + s.u[1][l] * s.u[1][l] + s.u[2][l] * s.u[2][l];
@@ -587,29 +593,36 @@ fn wall_model_tau(
     tau_eff.max(tau_mol + 3.0 * nu_wall_lb)
 }
 
-/// Share of the finite-difference stress blended into wall-adjacent cells by [`damp_wall_stress`].
+/// Share of the finite-difference stress that [`damp_stress`] blends into cells next to a wall.
 const WALL_STRESS_FD: f32 = 0.1;
+/// The same for all other cells.
+const BULK_STRESS_FD: f32 = 0.02;
 
-/// Hybrid recursive regularisation (Jacob, Malaspinas & Sagaut 2018) of the cells next to a wall.
+/// Hybrid recursive regularisation (Jacob, Malaspinas & Sagaut 2018).
 ///
 /// At high Reynolds number the relaxation time approaches 1/2, so the non-equilibrium stress changes
-/// sign every step almost undamped. Together with bounce-back this excites a two-step oscillation of
-/// the first cell row (± the free-stream speed on a coarse grid). Blending in a small share of the
-/// stress `-2/3 ρ τ S` obtained from the velocity field removes that mode without adding viscosity.
-#[inline(never)]
-fn damp_wall_stress<const N: usize>(s: &mut FlowScratch<N>, n: usize) {
-    for l in 0..n.min(LANES) {
-        if s.touched & (1 << l) == 0 {
-            continue;
+/// sign every step almost undamped. This excites a two-step oscillation: strongly next to bounce-back
+/// walls (± the free-stream speed on a coarse grid), slowly growing in free shear layers. Blending in
+/// a small share of the stress `-2/3 ρ τ S` obtained from the velocity field removes those modes
+/// without adding viscosity.
+#[inline(always)]
+fn damp_stress<const N: usize>(s: &mut FlowScratch<N>, m: usize) {
+    let mut share = [BULK_STRESS_FD; LANES];
+    if s.touched != 0 {
+        for (l, w) in share.iter_mut().enumerate() {
+            if s.touched & (1 << l) != 0 {
+                *w = WALL_STRESS_FD;
+            }
         }
-        let g: [f32; 9] = std::array::from_fn(|k| s.grad[k][l]);
-        let c = -WALL_STRESS_FD * s.rho[l] * s.tau_eff[l] / 3.0;
-        for (t, (a, b)) in [(0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2)]
-            .into_iter()
-            .enumerate()
-        {
-            let fd = c * (g[3 * a + b] + g[3 * b + a]);
-            s.p[t][l] = (1.0 - WALL_STRESS_FD) * s.p[t][l] + fd;
+    }
+    let g = &s.grad;
+    for (t, (a, b)) in [(0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2)]
+        .into_iter()
+        .enumerate()
+    {
+        for l in 0..m {
+            let fd = -s.rho[l] * s.tau_eff[l] / 3.0 * (g[3 * a + b][l] + g[3 * b + a][l]);
+            s.p[t][l] += share[l] * (fd - s.p[t][l]);
         }
     }
 }
@@ -834,8 +847,8 @@ fn flow19_impl<const FORCE: bool>(
 
     // 4. Relaxation time (LES + wall model + sponge)
     relaxation_time(ctx, s, base, n, nut_out);
-    if ctx.sc.wale_les && s.touched != 0 {
-        damp_wall_stress(s, n);
+    if ctx.sc.wale_les {
+        damp_stress(s, m);
     }
 
     // 5. 3rd-order recursive-regularised projection + Guo forcing

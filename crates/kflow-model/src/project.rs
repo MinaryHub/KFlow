@@ -2,11 +2,13 @@
 
 use std::io::{Cursor, Read, Write};
 use std::path::Path;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use zip::write::SimpleFileOptions;
 use zip::CompressionMethod;
 
+use crate::i18n::display_name;
 use crate::materials::{altitude_density_factor, find_fluid, FluidMaterial};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -271,7 +273,7 @@ impl AblTerrain {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum FaceBoundary {
     /// Prescribed velocity vector `[ux, uy, uz]` [m/s].
     VelocityInlet { velocity: [f32; 3] },
@@ -334,7 +336,7 @@ impl FaceBoundary {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DomainBoundaries {
     pub min_x: FaceBoundary,
     pub max_x: FaceBoundary,
@@ -420,7 +422,7 @@ fn default_amr_levels() -> u8 {
     1
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DomainConfig {
     /// Minimum corner `[x, y, z]` in world metres (Z is up, matching Kreate).
     pub min: [f32; 3],
@@ -600,7 +602,7 @@ fn default_obstacle_color() -> [f32; 3] {
     [0.64, 0.70, 0.78]
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum PartRole {
     /// Impermeable no-slip solid body / obstacle / baffle / building / chassis.
     SolidObstacle {
@@ -628,7 +630,8 @@ pub enum PartRole {
     },
     /// Internal pressure sink / return exhaust grille.
     ExhaustVent { gauge_pa: f32 },
-    /// Porous medium (filter, perforated grill) with Darcy-Forchheimer loss coefficient `loss_coeff` [1/m].
+    /// Porous medium (filter, perforated grill) that costs `loss_coeff` [1/m] dynamic pressures per
+    /// metre: `Δp = loss_coeff · L · ½ρu²`.
     PorousFilter { loss_coeff: f32 },
     /// Initial liquid volume (`α = 1.0`) for 3D VOF free-surface / dam-break / sloshing simulation.
     LiquidRegion,
@@ -707,7 +710,7 @@ impl PartRole {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum PartShape {
     Box {
         min: [f32; 3],
@@ -723,14 +726,28 @@ pub enum PartShape {
         radius: f32,
     },
     /// Arbitrary 3D triangle mesh imported from Kreate (`.kreate`, bridge, collab session) or CAD files.
+    ///
+    /// The buffers are shared: cloning a project (undo history, solver thread) does not copy them.
     TriMesh {
-        vertices: Vec<[f32; 3]>,
-        indices: Vec<[u32; 3]>,
+        vertices: Arc<Vec<[f32; 3]>>,
+        indices: Arc<Vec<[u32; 3]>>,
         source_label: String,
     },
 }
 
 impl PartShape {
+    pub fn tri_mesh(
+        vertices: Vec<[f32; 3]>,
+        indices: Vec<[u32; 3]>,
+        source_label: impl Into<String>,
+    ) -> Self {
+        Self::TriMesh {
+            vertices: Arc::new(vertices),
+            indices: Arc::new(indices),
+            source_label: source_label.into(),
+        }
+    }
+
     pub fn bounds(&self) -> ([f32; 3], [f32; 3]) {
         match self {
             Self::Box { min, max } => (*min, *max),
@@ -760,7 +777,7 @@ impl PartShape {
                 }
                 let mut lo = [f32::INFINITY; 3];
                 let mut hi = [f32::NEG_INFINITY; 3];
-                for v in vertices {
+                for v in vertices.iter() {
                     for k in 0..3 {
                         lo[k] = lo[k].min(v[k]);
                         hi[k] = hi[k].max(v[k]);
@@ -793,7 +810,7 @@ impl PartShape {
             }
             Self::TriMesh { vertices, indices, .. } => {
                 let mut signed = 0.0f64;
-                for tri in indices {
+                for tri in indices.iter() {
                     let Some(&a) = vertices.get(tri[0] as usize) else { continue };
                     let Some(&b) = vertices.get(tri[1] as usize) else { continue };
                     let Some(&c) = vertices.get(tri[2] as usize) else { continue };
@@ -841,7 +858,7 @@ impl PartShape {
                 }
             }
             Self::TriMesh { vertices, .. } => {
-                for v in vertices {
+                for v in Arc::make_mut(vertices) {
                     for k in 0..3 {
                         v[k] += delta[k];
                     }
@@ -905,7 +922,7 @@ impl PartShape {
                 *radius *= f;
             }
             Self::TriMesh { vertices, .. } => {
-                for v in vertices {
+                for v in Arc::make_mut(vertices) {
                     for k in 0..3 {
                         v[k] *= f;
                     }
@@ -942,7 +959,7 @@ impl PartShape {
             }
             Self::Sphere { .. } => {}
             Self::TriMesh { vertices, .. } => {
-                for v in vertices {
+                for v in Arc::make_mut(vertices) {
                     rot(v);
                 }
             }
@@ -995,21 +1012,21 @@ impl PartThermal {
                 format!("🔥 {watts:.1} W ({material_id} · Limit {max_safe_temp_c:.0}°C)")
             }),
             Self::FixedTempC { temp_c } => Some(if ko {
-                format!("🌡 고정 온도 {temp_c:.1} °C")
+                format!("🔥 고정 온도 {temp_c:.1} °C")
             } else {
-                format!("🌡 Fixed {temp_c:.1} °C")
+                format!("🔥 Fixed {temp_c:.1} °C")
             }),
             Self::ConductingSolid { material_id } => Some(if ko {
-                format!("🧊 열전도 고체 ({material_id})")
+                format!("❄ 열전도 고체 ({material_id})")
             } else {
-                format!("🧊 CHT Solid ({material_id})")
+                format!("❄ CHT Solid ({material_id})")
             }),
         }
     }
 }
 
 /// Auto-detected open boundary port (circular/planar rim opening) on an imported 3D CAD mesh.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DetectedCadPort {
     pub index: usize,
     pub part_id: u64,
@@ -1025,7 +1042,7 @@ fn default_part_emissivity() -> f32 {
     0.85
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ScenePart {
     pub id: u64,
     pub name: String,
@@ -1038,7 +1055,7 @@ pub struct ScenePart {
     /// Optional multi-point fan datasheet P-Q curve `[(q_m3_s, dp_pa)]` when `role` is `AxialFan`.
     #[serde(default)]
     pub fan_curve_pts: Vec<[f32; 2]>,
-    /// Optional anisotropic Forchheimer quadratic inertial resistance `[C2_x, C2_y, C2_z]` `[1/m]` for `PorousFilter`.
+    /// Resistance per axis `[C2_x, C2_y, C2_z]` [1/m] that a `PorousFilter` has on top of `loss_coeff`.
     #[serde(default)]
     pub porous_inertial_c2: [f32; 3],
     /// Surface infrared emissivity `ε ∈ [0, 1]` for Stefan-Boltzmann thermal radiation (`q_rad = ε σ (T_s⁴ - T_amb⁴)`).
@@ -1076,7 +1093,7 @@ impl ScenePart {
 }
 
 /// Pinned 3D virtual anemometer / pressure / species monitor probe.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MonitorProbe {
     pub id: u64,
     pub name: String,
@@ -1195,7 +1212,7 @@ impl FlowDirection {
 }
 
 /// Pre-flight CAD/grid/boundary diagnostic warning for real-world CFD reliability.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SetupWarning {
     pub severity: WarningSeverity,
     pub message_ko: String,
@@ -1209,7 +1226,10 @@ fn default_next_probe_id() -> u64 {
     1
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// Version of the project format that this program writes.
+pub const PROJECT_FORMAT: u32 = 3;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Project {
     pub format_version: u32,
     pub name: String,
@@ -1232,6 +1252,12 @@ impl Default for Project {
 }
 
 impl Project {
+    /// Replaces the scene, keeping the ids handed out later distinct from the imported ones.
+    pub fn replace_parts(&mut self, parts: Vec<ScenePart>) {
+        self.next_part_id = parts.iter().map(|p| p.id).max().unwrap_or(0) + 1;
+        self.parts = parts;
+    }
+
     pub fn add_part(&mut self, name: impl Into<String>, shape: PartShape, role: PartRole) -> u64 {
         let id = self.next_part_id;
         self.next_part_id += 1;
@@ -1364,7 +1390,7 @@ impl Project {
             let mut welded_pos: Vec<[f32; 3]> = Vec::new();
             let mut vert_map: HashMap<(i64, i64, i64), usize> = HashMap::new();
             let mut remap = Vec::with_capacity(vertices.len());
-            for &v in vertices {
+            for &v in vertices.iter() {
                 let key = (
                     (v[0] * inv_tol).round() as i64,
                     (v[1] * inv_tol).round() as i64,
@@ -1379,7 +1405,7 @@ impl Project {
             }
 
             let mut edge_counts: HashMap<(usize, usize), u32> = HashMap::new();
-            for tri in indices {
+            for tri in indices.iter() {
                 let (Some(&a), Some(&b), Some(&c)) = (
                     remap.get(tri[0] as usize),
                     remap.get(tri[1] as usize),
@@ -1650,17 +1676,22 @@ impl Project {
             }
         }
         if !thin_names.is_empty() {
-            let sample = thin_names.iter().take(2).cloned().collect::<Vec<_>>().join(", ");
+            let sample = |ko: bool| {
+                let names: Vec<_> = thin_names.iter().take(2).map(|n| display_name(n, ko)).collect();
+                names.join(", ")
+            };
             out.push(SetupWarning {
                 severity: WarningSeverity::Info,
                 message_ko: format!(
-                    "격자 간격(Δx = {:.2} mm)보다 얇은 부품 {}개({sample} 등)가 있습니다. '정밀' 격자 또는 자동 정밀 집중(Auto-Focus)을 권장합니다.",
+                    "격자 간격(Δx = {:.2} mm)보다 얇은 부품 {}개({} 등)가 있습니다. '정밀' 격자 또는 자동 정밀 집중(Auto-Focus)을 권장합니다.",
                     dx * 1000.0,
-                    thin_names.len()
+                    thin_names.len(),
+                    sample(true)
                 ),
                 message_en: format!(
-                    "{} part(s) ({sample}) are thinner than cell size Δx = {:.2} mm; consider Fine grid or Auto-Focus ROI.",
+                    "{} part(s) ({}) are thinner than cell size Δx = {:.2} mm; consider Fine grid or Auto-Focus ROI.",
                     thin_names.len(),
+                    sample(false),
                     dx * 1000.0
                 ),
                 suggest_mm_to_m: false,
@@ -1887,8 +1918,23 @@ impl Project {
         Ok(cursor.into_inner())
     }
 
+    /// Brings a project written by an older version up to date.
+    fn upgrade(mut self) -> Self {
+        if self.format_version < 3 {
+            // Up to format 2 the filter resistance was multiplied by the solver's velocity scale
+            // (reference speed / 0.065); now it is the loss coefficient per metre it claims to be.
+            for part in &mut self.parts {
+                if let PartRole::PorousFilter { loss_coeff } = &mut part.role {
+                    *loss_coeff /= 0.065;
+                }
+            }
+            self.format_version = PROJECT_FORMAT;
+        }
+        self
+    }
+
     pub fn load_bytes(bytes: &[u8]) -> Result<Self, String> {
-        if bytes.starts_with(b"PK") {
+        let project: Self = if bytes.starts_with(b"PK") {
             let mut archive =
                 zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| e.to_string())?;
             let entry = archive
@@ -1902,10 +1948,12 @@ impl Project {
                 .take(256 << 20)
                 .read_to_end(&mut json_bytes)
                 .map_err(|e| e.to_string())?;
-            serde_json::from_slice(&json_bytes).map_err(|e| e.to_string())
+            serde_json::from_slice(&json_bytes)
         } else {
-            serde_json::from_slice(bytes).map_err(|e| e.to_string())
+            serde_json::from_slice(bytes)
         }
+        .map_err(|e| e.to_string())?;
+        Ok(project.upgrade())
     }
 
     pub fn save_file(&self, path: &Path) -> Result<(), String> {

@@ -1,6 +1,6 @@
 use std::sync::atomic::AtomicBool;
 
-use kflow_model::{preset_by_id, GridPreset, PartRole, SolverBackendPref};
+use kflow_model::{preset_by_id, FaceBoundary, GridPreset, PartRole, PartShape, SolverBackendPref};
 use kflow_solver::{
     export_sweep_csv, load_checkpoint_bytes, run_grid_independence_study, run_parametric_sweep,
     save_checkpoint_bytes, CpuSolver, GpuSolver, SimulationEngine, SweepParam, VoxelGrid,
@@ -164,38 +164,45 @@ fn test_co2_species_ventilation_dilution() {
     );
 }
 
+/// A filter across a frictionless duct costs `K · L · ½ρu²`, whatever the numerical time step.
 #[test]
-fn test_porous_filter_increases_pressure_drop() {
-    let mut clean = preset_by_id("pipe_manifold");
-    clean.domain.fluid_id = "air_20c".into();
-    clean.domain.grid_preset = GridPreset::Custom;
-    clean.domain.custom_cells = [32, 16, 12];
-    clean.parts.retain(|p| matches!(p.role, PartRole::PorousFilter { .. }));
-    for p in &mut clean.parts {
-        if let PartRole::PorousFilter { loss_coeff } = &mut p.role {
-            *loss_coeff = 0.0;
-        }
+fn test_porous_filter_pressure_drop_matches_its_loss_coefficient() {
+    let mut duct = preset_by_id("pipe_manifold");
+    duct.domain.fluid_id = "air_20c".into();
+    duct.domain.grid_preset = GridPreset::Custom;
+    duct.domain.custom_cells = [48, 16, 12];
+    let b = &mut duct.domain.boundaries;
+    for wall in [&mut b.min_y, &mut b.max_y, &mut b.min_z, &mut b.max_z] {
+        *wall = FaceBoundary::FreeSlipSymmetry;
     }
+    duct.parts.retain(|p| matches!(p.role, PartRole::PorousFilter { .. }));
+    let filter = &mut duct.parts[0];
+    // Eight cells thick and across the whole duct
+    let (lo, hi) = (duct.domain.min, duct.domain.max);
+    let dx = (hi[0] - lo[0]) / 48.0;
+    let length = 8.0 * dx;
+    filter.shape = PartShape::Box {
+        min: [lo[0] + 16.0 * dx, lo[1] - dx, lo[2] - dx],
+        max: [lo[0] + 24.0 * dx, hi[1] + dx, hi[2] + dx],
+    };
 
-    let mut dense = clean.clone();
-    for p in &mut dense.parts {
-        if let PartRole::PorousFilter { loss_coeff } = &mut p.role {
-            *loss_coeff = 180.0;
-        }
+    let speed = 0.65f32;
+    let mut drop = |k: f32, c2: f32| {
+        duct.parts[0].role = PartRole::PorousFilter { loss_coeff: k };
+        duct.parts[0].porous_inertial_c2 = [c2, 0.0, 0.0];
+        let mut sim = SimulationEngine::new_cpu(&duct);
+        sim.step_n(1500);
+        sim.summary(&duct).pressure_drop_pa
+    };
+    let clean = drop(0.0, 0.0);
+    let expected = 1500.0 * length * 0.5 * 1.204 * speed * speed;
+    for (k, c2) in [(1500.0, 0.0), (500.0, 1000.0)] {
+        let dp = drop(k, c2) - clean;
+        assert!(
+            (dp / expected - 1.0).abs() < 0.10,
+            "K = {k}, C2 = {c2}: {dp:.2} Pa, expected {expected:.2} Pa"
+        );
     }
-
-    let mut sim_clean = SimulationEngine::new_cpu(&clean);
-    sim_clean.step_n(100);
-    let dp_clean = sim_clean.summary(&clean).pressure_drop_pa;
-
-    let mut sim_dense = SimulationEngine::new_cpu(&dense);
-    sim_dense.step_n(100);
-    let dp_dense = sim_dense.summary(&dense).pressure_drop_pa;
-
-    assert!(
-        dp_dense > dp_clean + 0.05,
-        "Dense porous filter should increase static pressure drop: clean={dp_clean:.3} Pa, dense={dp_dense:.3} Pa"
-    );
 }
 
 #[test]
@@ -581,8 +588,8 @@ fn test_cht_power_watts_copper_vs_fr4_and_gpu_parity() {
 
     // Verify GPU executes 3D CHT natively (no CPU fallback!) and matches CPU CHT closely
     let grid = VoxelGrid::build(&proj_cu);
-    if GpuSolver::try_new_headless(&proj_cu, grid).is_ok() {
-        let mut auto_eng = SimulationEngine::new(&proj_cu, None);
+    if let Ok(gpu) = GpuSolver::try_new_headless(&proj_cu, grid) {
+        let mut auto_eng = SimulationEngine::new(&proj_cu, Some(gpu.shared_device()));
         assert!(
             auto_eng.is_gpu(),
             "SimulationEngine::new with thermal_enabled=true must stay on GPU (got {})",
@@ -661,11 +668,7 @@ fn test_field_flow_units_abl_and_open_cad_port_snapper() {
     pipe_proj.parts.clear();
     pipe_proj.add_part(
         "OpenDuctCAD",
-        kflow_model::PartShape::TriMesh {
-            vertices,
-            indices,
-            source_label: "open_duct.stl".into(),
-        },
+        kflow_model::PartShape::tri_mesh(vertices, indices, "open_duct.stl"),
         PartRole::SolidObstacle {
             color_rgb: [0.6, 0.65, 0.72],
         },
@@ -881,11 +884,7 @@ fn test_flat_bvh_trimesh_link_q_and_zero_bloat_thin_baffle() {
     mesh_proj.parts.clear();
     mesh_proj.add_part(
         "High-Poly TriMesh Sphere",
-        kflow_model::PartShape::TriMesh {
-            vertices: verts,
-            indices: tris,
-            source_label: String::new(),
-        },
+        kflow_model::PartShape::tri_mesh(verts, tris, ""),
         PartRole::SolidObstacle {
             color_rgb: [0.65, 0.72, 0.80],
         },
@@ -1104,11 +1103,7 @@ fn test_rotating_zone_mrf_real_blades_4to1_amr_and_probe_fft() {
     let blade_tris = vec![[0, 1, 2], [0, 2, 3], [4, 5, 6], [4, 6, 7]];
     let bid = mrf_proj.add_part(
         "Pitched 3D Impeller Blades",
-        kflow_model::PartShape::TriMesh {
-            vertices: blade_verts,
-            indices: blade_tris,
-            source_label: String::new(),
-        },
+        kflow_model::PartShape::tri_mesh(blade_verts, blade_tris, ""),
         PartRole::SolidObstacle {
             color_rgb: [0.75, 0.78, 0.84],
         },
@@ -1207,32 +1202,19 @@ fn test_rotating_zone_mrf_real_blades_4to1_amr_and_probe_fft() {
     );
 }
 
-/// The default wind tunnel must settle: no two-step oscillation of the cells next to the walls, no
-/// organ-pipe pressure wave between inlet and outlet, and no "converged" before the flow has crossed
-/// the domain.
+/// The default wind tunnel must settle: no two-step oscillation of the cells next to the walls, and
+/// "converged" only once the pressure wave of the start-up has faded.
 #[test]
 fn test_wind_tunnel_settles_without_wall_or_outlet_oscillation() {
     let mut proj = preset_by_id("wind_tunnel");
     proj.domain.backend_pref = SolverBackendPref::Cpu;
     let mut sim = SimulationEngine::new_cpu(&proj);
-    let length = proj.domain.max[0] - proj.domain.min[0];
-    let mut drops = Vec::new();
-    let mut converged_at = None;
-    for _ in 0..60 {
-        let r = sim.step_n_fast(20, true).expect("CPU steps always report");
-        if converged_at.is_none() && sim.is_converged(&proj) {
-            converged_at = Some(sim.fields().sim_time_s);
-        }
-        if sim.step_count() > 900 {
-            assert!(
-                r.velocity_residual < 3e-3,
-                "step {}: residual {:.2e}",
-                sim.step_count(),
-                r.velocity_residual
-            );
-            drops.push(r.pressure_drop_pa);
-        }
+    let run = |sim: &mut SimulationEngine| sim.step_n_fast(20, true).expect("CPU steps report");
+    while !sim.is_converged(&proj) {
+        assert!(sim.step_count() < 4000, "the default case never converges");
+        run(&mut sim);
     }
+    assert!(sim.summary(&proj).flow_throughs >= 1.0);
 
     let before: Vec<[f32; 3]> = sim.fields().velocity.clone();
     sim.step_n(1);
@@ -1245,16 +1227,30 @@ fn test_wind_tunnel_settles_without_wall_or_outlet_oscillation() {
         .fold(0.0f32, f32::max);
     assert!(jump < 1.0, "a cell changes by {jump:.1} m/s in one step");
 
-    let (lo, hi) = drops
-        .iter()
-        .fold((f32::MAX, f32::MIN), |(lo, hi), &p| (lo.min(p), hi.max(p)));
+    // What was reported as converged stays that way
+    let drops: Vec<f32> = (0..30).map(|_| run(&mut sim).pressure_drop_pa).collect();
+    let lo = drops.iter().copied().fold(f32::MAX, f32::min);
+    let hi = drops.iter().copied().fold(f32::MIN, f32::max);
     let dynamic = 0.5 * sim.scaling().rho_phys * 15.0 * 15.0;
     assert!(
-        hi - lo < 2.0 * dynamic && hi < 3.0 * dynamic,
+        hi - lo < 0.25 * dynamic,
         "pressure drop still rings: {lo:.0} .. {hi:.0} Pa (dynamic pressure {dynamic:.0} Pa)"
     );
+}
 
-    let t = converged_at.expect("the default case must reach the residual tolerance");
-    let peak = sim.history.iter().map(|h| h.max_speed_m_s).fold(0.0, f32::max);
-    assert!(t >= length / peak, "converged after {t:.3} s, before one flow-through");
+/// The high-Reynolds pin channel used to grow a two-step oscillation in its free shear layers.
+#[test]
+fn test_pin_channel_stays_free_of_two_step_oscillation() {
+    let mut proj = preset_by_id("pipe_manifold");
+    proj.domain.backend_pref = SolverBackendPref::Cpu;
+    let mut sim = SimulationEngine::new_cpu(&proj);
+    let last = sim.step_n(5000);
+    assert!(last.velocity_residual < 1e-3, "residual {:.1e}", last.velocity_residual);
+    let sum = sim.summary(&proj);
+    let limit = kflow_solver::MAX_U_LB * sim.scaling().vel_scale;
+    assert!(
+        sum.max_velocity_m_s < 0.98 * limit,
+        "peak speed {:.2} m/s is cut off at {limit:.2} m/s",
+        sum.max_velocity_m_s
+    );
 }

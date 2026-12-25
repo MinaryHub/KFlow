@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::project::{
     DomainBoundaries, DomainConfig, FaceBoundary, GridPreset, PartRole, PartShape, Project,
-    ScenarioCategory, SolverBackendPref, TurbulenceModel,
+    ScenarioCategory, SolverBackendPref, TurbulenceModel, PROJECT_FORMAT,
 };
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -83,7 +83,7 @@ pub fn preset_by_id(id: &str) -> Project {
 
 fn build_wind_tunnel() -> Project {
     let mut proj = Project {
-        format_version: 2,
+        format_version: PROJECT_FORMAT,
         name: "3D 외부 풍동 실험 (공력 항력·후류 와류)".into(),
         description: "15 m/s 풍동 내 유선형 테스트 바디(Ahmed/EV 프로파일) 주위 속도장, 정압 분포 및 후류 와류(Vorticity) 해석".into(),
         preset_id: Some("wind_tunnel".into()),
@@ -170,7 +170,7 @@ fn build_wind_tunnel() -> Project {
 
 fn build_axial_fan_duct() -> Project {
     let mut proj = Project {
-        format_version: 2,
+        format_version: PROJECT_FORMAT,
         name: "덕트 회전 축류팬 유동 (P-Q + 선회 스월)".into(),
         description: "4200 RPM 축류팬의 P-Q 성능 곡선·선회류(Swirl), 전면 다공성 필터 저항 및 내부 유동 가이드 베인 통과 유량·차압 해석".into(),
         preset_id: Some("axial_fan_duct".into()),
@@ -246,7 +246,7 @@ fn build_axial_fan_duct() -> Project {
             min: [0.005, -0.048, 0.004],
             max: [0.011, 0.048, 0.044],
         },
-        PartRole::PorousFilter { loss_coeff: 18.0 },
+        PartRole::PorousFilter { loss_coeff: 280.0 },
     );
 
     // 5 Internal Straightening Flow Guide Vanes
@@ -272,7 +272,7 @@ fn build_axial_fan_duct() -> Project {
 
 fn build_dam_break_tank() -> Project {
     let mut proj = Project {
-        format_version: 2,
+        format_version: PROJECT_FORMAT,
         name: "3D 댐 붕괴 · 수조 자유표면 수류 (VOF 다상)".into(),
         description: "좌측 물기둥(α=1.0)이 중력으로 붕괴하며 우측 수조 내 교각 장애물과 충돌하는 3D 자유표면(VOF + CSF 표면장력) 시뮬레이션".into(),
         preset_id: Some("dam_break_tank".into()),
@@ -333,7 +333,7 @@ fn build_dam_break_tank() -> Project {
 
 fn build_room_ventilation() -> Project {
     let mut proj = Project {
-        format_version: 2,
+        format_version: PROJECT_FORMAT,
         name: "실내 환기 · CO₂ 희석 / 공기연령 해석".into(),
         description: "4.0 m × 3.0 m × 2.6 m 실내 공간의 천장 급기 디퓨저, 벽면 배기 그릴, 재실자 호흡 CO₂ 확산 및 공기연령(Air Age) 환기 효율 해석".into(),
         preset_id: Some("room_ventilation".into()),
@@ -445,7 +445,7 @@ fn build_room_ventilation() -> Project {
 
 fn build_pipe_manifold() -> Project {
     let mut proj = Project {
-        format_version: 2,
+        format_version: PROJECT_FORMAT,
         name: "내부 유로 · 다공성 필터 & 핀배플 차압 해석".into(),
         description: "0.65 m/s 물 유로 내부의 지그재그 실린더 핀배플 및 다공성 스크린 통과 시 정압 강하(ΔP)와 유동 균일도 해석".into(),
         preset_id: Some("pipe_manifold".into()),
@@ -485,7 +485,7 @@ fn build_pipe_manifold() -> Project {
             min: [0.008, -0.028, 0.001],
             max: [0.013, 0.028, 0.021],
         },
-        PartRole::PorousFilter { loss_coeff: 24.0 },
+        PartRole::PorousFilter { loss_coeff: 370.0 },
     );
 
     // Staggered Cylindrical Pin-Baffles
@@ -518,7 +518,7 @@ fn build_pipe_manifold() -> Project {
 
 fn build_urban_wind() -> Project {
     let mut proj = Project {
-        format_version: 2,
+        format_version: PROJECT_FORMAT,
         name: "도심 빌딩군 풍환경 · 보행자 돌풍 해석".into(),
         description: "10 m/s 대기 횡풍이 고층 빌딩군을 통과할 때 발생하는 벤츄리 협곡 돌풍과 건물 후면 재순환 와류 해석".into(),
         preset_id: Some("urban_wind".into()),

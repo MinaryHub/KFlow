@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use egui::{Align, Color32, CornerRadius, Frame, Layout, Margin, Rect, RichText, Sense, Stroke, Vec2};
 use kflow_model::{
     altitude_density_factor, builtin_fan_datasheets, builtin_fluids, builtin_solids,
-    builtin_thermal_presets, find_solid, help_topic, list_presets, parse_quantity, AblTerrain,
+    builtin_thermal_presets, display_name, find_solid, help_topic, list_presets, parse_quantity, AblTerrain,
     FaceBoundary, FaceId, FlowDirection, FlowRateUnit, GridPreset, Language, PartRole, PartShape,
     PartThermal, Project, QuantityKind, SimulationGoal, SolverBackendPref, SolverPrecisionMode,
     TurbulenceModel, WarningSeverity,
@@ -70,6 +70,8 @@ pub enum AutoSolvePhase {
     Warmup,
     Stabilizing,
     TimeAveraging,
+    /// The focus refinement that follows the averaging.
+    Refining,
     Completed,
 }
 
@@ -82,45 +84,100 @@ impl AutoSolvePhase {
             (Self::Stabilizing, false) => "2/3 Stabilizing Flow…",
             (Self::TimeAveraging, true) => "3/3 정밀 시간 평균화 수집 중…",
             (Self::TimeAveraging, false) => "3/3 Collecting Time-Averaged Stats…",
+            (Self::Refining, true) => "마무리: 관심 영역 정밀 해석 중…",
+            (Self::Refining, false) => "Finishing: refining the region of interest…",
             (Self::Completed, true) => "✅ 자동 해석 완료!",
             (Self::Completed, false) => "✅ Auto-Solve Complete!",
         }
     }
 }
 
+/// What the app has to do after [`AutoSolveState::advance`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AutoSolveEvent {
+    None,
+    /// The start-up transient is over: time averages start from here.
+    StartAveraging,
+    Finished,
+}
+
+/// Progress of the one-click solution.
+///
+/// Phases follow how often the flow has crossed the domain, not a fixed number of steps: until the
+/// first crossing the outlet does not even know about the inflow.
 #[derive(Clone, Debug)]
 pub struct AutoSolveState {
     pub phase: AutoSolvePhase,
-    pub start_step: u64,
-    pub warmup_target: u64,
-    pub stabilize_target: u64,
-    pub avg_target: u64,
-    pub washout_reset_done: bool,
+    start_steps: u64,
+    start_crossings: f32,
+    /// Crossings and steps when averaging started.
+    averaging_from: (f32, u64),
+    progress: f32,
 }
 
 impl AutoSolveState {
-    pub fn new(current_step: u64, grid: GridPreset) -> Self {
-        let (w, s, a) = match grid {
-            GridPreset::Fast => (36, 90, 140),
-            GridPreset::Standard | GridPreset::Custom => (40, 110, 170),
-            GridPreset::Fine => (44, 130, 200),
-            GridPreset::Ultra => (48, 150, 220),
-            GridPreset::Contract => (52, 165, 240),
-        };
+    /// Crossings after which an unsteady flow counts as developed even if it never converges.
+    const DEVELOPED: f32 = 3.0;
+    /// Crossings that the averages cover.
+    const AVERAGED: f32 = 0.5;
+    /// Averages also need a minimum number of samples.
+    const MIN_SAMPLES: u32 = 12;
+
+    pub fn new(summary: &SimulationSummary) -> Self {
         Self {
             phase: AutoSolvePhase::Warmup,
-            start_step: current_step,
-            warmup_target: current_step + w,
-            stabilize_target: current_step + s,
-            avg_target: current_step + a,
-            washout_reset_done: false,
+            start_steps: summary.steps,
+            start_crossings: summary.flow_throughs,
+            averaging_from: (0.0, 0),
+            progress: 0.0,
         }
     }
 
-    pub fn progress(&self, current_step: u64) -> f32 {
-        let span = self.avg_target.saturating_sub(self.start_step).max(1) as f32;
-        let done = current_step.saturating_sub(self.start_step) as f32;
-        (done / span).clamp(0.0, 1.0)
+    pub fn advance(&mut self, s: &SimulationSummary) -> AutoSolveEvent {
+        let steps = s.steps.saturating_sub(self.start_steps);
+        // A very slow or resting flow would never cross the domain
+        let step_limit = 40 * s.grid_dims.into_iter().max().unwrap_or(1).max(16) as u64;
+        let crossed = s.flow_throughs;
+        let mut event = AutoSolveEvent::None;
+        let target = match self.phase {
+            AutoSolvePhase::Warmup => {
+                let by_steps = 2.0 * steps as f32 / step_limit as f32;
+                if (crossed >= 1.0 && s.steps >= 40) || by_steps >= 1.0 {
+                    self.phase = AutoSolvePhase::Stabilizing;
+                }
+                0.4 * crossed.max(by_steps).min(1.0)
+            }
+            AutoSolvePhase::Stabilizing => {
+                // Continuing a developed run still gets one more crossing to settle
+                let goal = Self::DEVELOPED.max(self.start_crossings + 1.0);
+                if s.converged || crossed >= goal || steps >= step_limit {
+                    self.phase = AutoSolvePhase::TimeAveraging;
+                    self.averaging_from = (crossed, s.steps);
+                    event = AutoSolveEvent::StartAveraging;
+                }
+                0.4 + 0.35 * ((crossed - 1.0) / (goal - 1.0)).max(steps as f32 / step_limit as f32)
+            }
+            AutoSolvePhase::TimeAveraging => {
+                let (from, from_step) = self.averaging_from;
+                let covered = ((crossed - from) / Self::AVERAGED)
+                    .max(5.0 * s.steps.saturating_sub(from_step) as f32 / step_limit as f32);
+                if covered >= 1.0 && s.avg_samples >= Self::MIN_SAMPLES {
+                    event = AutoSolveEvent::Finished;
+                }
+                0.75 + 0.25 * covered.min(1.0)
+            }
+            AutoSolvePhase::Refining | AutoSolvePhase::Completed => 1.0,
+        };
+        self.progress = self.progress.max(target.clamp(0.0, 1.0));
+        event
+    }
+
+    pub fn progress(&self) -> f32 {
+        if self.phase == AutoSolvePhase::Completed {
+            1.0
+        } else {
+            self.progress.min(0.99)
+        }
     }
 }
 
@@ -141,7 +198,7 @@ pub struct BaselineSnapshot {
 impl BaselineSnapshot {
     pub fn capture(project: &Project, summary: &SimulationSummary, ko: bool) -> Self {
         Self {
-            label: project.name.clone(),
+            label: display_name(&project.name, ko).into_owned(),
             grid_label: format!(
                 "{} ({}×{}×{})",
                 project.domain.grid_preset.label(ko),
@@ -217,7 +274,17 @@ impl WizardStep {
     }
 }
 
+/// What to do with unsaved changes when the window closes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExitChoice {
+    Save,
+    Discard,
+    Cancel,
+}
+
 pub enum UiAction {
+    /// Answer to the unsaved-changes question
+    ResolveExit(ExitChoice),
     LoadPreset(String),
     OpenFileDialog,
     SaveProjectDialog,
@@ -349,12 +416,16 @@ pub struct UiState {
     pub wizard_speed: f32,
     pub wizard_quality: GridPreset,
     pub auto_solve: Option<AutoSolveState>,
+    /// A focus refinement is being computed.
+    pub roi_running: bool,
     pub baseline_a: Option<BaselineSnapshot>,
     pub kreate_session_addr: String,
     pub kreate_session_key: String,
     pub kreate_session_active: bool,
     pub kreate_status: String,
     pub status_banner: String,
+    /// The unsaved-changes question is on screen.
+    pub confirm_exit: bool,
     pub active_help: Option<&'static str>,
     pub expr_buf: String,
     pub bridge_port: Option<u16>,
@@ -430,6 +501,29 @@ pub struct UiState {
     pub replay_range: (u64, u64),
 }
 
+impl UiState {
+    /// `true` while Auto-Solve is stepping or refining.
+    pub fn auto_solve_active(&self) -> bool {
+        self.auto_solve
+            .as_ref()
+            .is_some_and(|a| !matches!(a.phase, AutoSolvePhase::Completed | AutoSolvePhase::Refining))
+    }
+
+    /// Switches between Korean and English; the last status message is in the old language, so it goes.
+    pub fn toggle_language(&mut self) {
+        self.lang = if self.lang.is_ko() { Language::En } else { Language::Ko };
+        self.status_banner.clear();
+    }
+
+    /// Runs or pauses the solver; pausing also ends Auto-Solve.
+    pub fn toggle_running(&mut self) {
+        self.running = !self.running;
+        if !self.running && self.auto_solve_active() {
+            self.auto_solve = None;
+        }
+    }
+}
+
 impl Default for UiState {
     fn default() -> Self {
         Self {
@@ -447,12 +541,14 @@ impl Default for UiState {
             wizard_speed: SimulationGoal::WindTunnel.default_speed(),
             wizard_quality: GridPreset::Standard,
             auto_solve: None,
+            roi_running: false,
             baseline_a: None,
             kreate_session_addr: "127.0.0.1:7878".into(),
             kreate_session_key: String::new(),
             kreate_session_active: false,
             kreate_status: String::new(),
-            status_banner: "프리셋이 준비되었습니다 — '원클릭 자동 해석' 또는 실시간 3D 유동을 확인하세요.".into(),
+            status_banner: String::new(),
+            confirm_exit: false,
             active_help: None,
             expr_buf: String::new(),
             bridge_port: None,
@@ -590,7 +686,9 @@ fn handle_shortcuts(ui: &egui::Ui, state: &mut UiState, actions: &mut Vec<UiActi
         state.show_shortcuts = !state.show_shortcuts;
     }
     if !typing && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-        if state.show_shortcuts {
+        if state.confirm_exit {
+            actions.push(UiAction::ResolveExit(ExitChoice::Cancel));
+        } else if state.show_shortcuts {
             state.show_shortcuts = false;
         } else if state.active_help.is_some() {
             state.active_help = None;
@@ -636,7 +734,7 @@ fn handle_shortcuts(ui: &egui::Ui, state: &mut UiState, actions: &mut Vec<UiActi
             }
         }
         if i.consume_key(Modifiers::NONE, Key::Space) {
-            state.running = !state.running;
+            state.toggle_running();
         }
         if i.consume_key(Modifiers::NONE, Key::N) {
             actions.push(UiAction::StepOnce(50));
@@ -683,6 +781,65 @@ fn handle_shortcuts(ui: &egui::Ui, state: &mut UiState, actions: &mut Vec<UiActi
 }
 
 /// Keyboard shortcut reference window (F1).
+/// Asks what to do with unsaved changes before the window closes.
+fn draw_exit_modal(
+    ctx: &egui::Context,
+    pal: Palette,
+    project: &Project,
+    actions: &mut Vec<UiAction>,
+    ko: bool,
+    total_w: f32,
+) {
+    let modal = egui::Modal::new(egui::Id::new("kflow_exit_modal")).show(ctx, |ui| {
+        ui.set_width((total_w - 48.0).clamp(240.0, 400.0));
+        ui.label(
+            RichText::new(if ko {
+                "저장하지 않은 변경 사항이 있습니다"
+            } else {
+                "You have unsaved changes"
+            })
+            .strong()
+            .size(16.0),
+        );
+        ui.add_space(4.0);
+        let name = display_name(&project.name, ko);
+        ui.label(
+            RichText::new(if ko {
+                format!("닫기 전에 '{name}' 프로젝트를 저장할까요?")
+            } else {
+                format!("Save “{name}” before closing?")
+            })
+            .color(pal.text_muted),
+        );
+        ui.add_space(12.0);
+        ui.horizontal_wrapped(|ui| {
+            let size = Vec2::new(96.0, 32.0);
+            let save = egui::Button::new(
+                RichText::new(if ko { "저장" } else { "Save" }).strong().color(pal.on_accent),
+            )
+            .fill(pal.accent)
+            .min_size(size);
+            if ui.add(save).clicked() {
+                actions.push(UiAction::ResolveExit(ExitChoice::Save));
+            }
+            let discard = egui::Button::new(
+                RichText::new(if ko { "저장 안 함" } else { "Don't save" }).color(pal.critical),
+            )
+            .min_size(size);
+            if ui.add(discard).clicked() {
+                actions.push(UiAction::ResolveExit(ExitChoice::Discard));
+            }
+            let cancel = egui::Button::new(if ko { "취소" } else { "Cancel" }).min_size(size);
+            if ui.add(cancel).clicked() {
+                actions.push(UiAction::ResolveExit(ExitChoice::Cancel));
+            }
+        });
+    });
+    if modal.backdrop_response.clicked() {
+        actions.push(UiAction::ResolveExit(ExitChoice::Cancel));
+    }
+}
+
 fn draw_shortcuts_window(ctx: &egui::Context, pal: Palette, state: &mut UiState, ko: bool) {
     let mut open = state.show_shortcuts;
     let rows: &[(&str, &str, &str)] = &[
@@ -851,6 +1008,10 @@ pub fn draw_shell(
         draw_goal_wizard_modal(ui.ctx(), pal, state, actions, ko, total_w);
     }
 
+    if state.confirm_exit {
+        draw_exit_modal(ui.ctx(), pal, project, actions, ko, total_w);
+    }
+
     viewport_rect
 }
 
@@ -987,15 +1148,12 @@ fn draw_desktop_shell(
                     .on_hover_text(tip(ko, "실시간 3D 유동 해석 실행/일시정지", "Run / pause live solver", "Space"))
                     .clicked()
                 {
-                    state.running = !state.running;
-                    if !state.running {
-                        state.auto_solve = None;
-                    }
+                    state.toggle_running();
                 }
                 if toolbar_button(
                     ui,
                     pal,
-                    "🪄",
+                    "🎯",
                     if ko { "자동 설정" } else { "Auto" },
                     compact,
                     if ko {
@@ -1046,7 +1204,7 @@ fn draw_desktop_shell(
                 // Quick Preset Picker
                 egui::ComboBox::from_id_salt("top_preset")
                     .selected_text(
-                        RichText::new(format!("📦 {}", project.name)).color(pal.text),
+                        RichText::new(format!("📦 {}", display_name(&project.name, ko))).color(pal.text),
                     )
                     .width(if compact { 150.0 } else { 205.0 })
                     .truncate()
@@ -1108,7 +1266,7 @@ fn draw_desktop_shell(
                         .on_hover_text(if ko { "Switch to English" } else { "한국어로 전환" })
                         .clicked()
                     {
-                        state.lang = if ko { Language::En } else { Language::Ko };
+                        state.toggle_language();
                     }
                     // Manual Check-for-Updates Button
                     if toolbar_icon(
@@ -1156,7 +1314,7 @@ fn draw_desktop_shell(
                     };
                     Frame::NONE
                         .fill(pal.tint(v_col))
-                        .stroke(Stroke::new(1.0, v_col.linear_multiply(0.8)))
+                        .stroke(Stroke::new(1.0, v_col.gamma_multiply(0.8)))
                         .corner_radius(CornerRadius::same(12))
                         .inner_margin(Margin::symmetric(10, 3))
                         .show(ui, |ui| {
@@ -1191,26 +1349,23 @@ fn draw_desktop_shell(
             )
             .show(ui, |ui| {
                 if state.easy_mode {
-                    egui::Grid::new("easy_nav_grid")
-                        .num_columns(3)
-                        .spacing([4.0, 4.0])
-                        .show(ui, |ui| {
-                            for step in EasyStep::ALL {
-                                let active = state.easy_step == step;
-                                let btn = egui::Button::new(
-                                    RichText::new(step.label(ko))
-                                        .size(12.5)
-                                        .strong()
-                                        .color(if active { pal.on_accent } else { pal.text }),
-                                )
-                                .fill(if active { pal.accent } else { pal.bg_card })
-                                .min_size(Vec2::new(102.0, 30.0));
-                                if ui.add(btn).clicked() {
-                                    state.easy_step = step;
-                                }
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let width = (ui.available_width() - 8.0) / 3.0;
+                        for step in EasyStep::ALL {
+                            let active = state.easy_step == step;
+                            let btn = egui::Button::new(
+                                RichText::new(step.label(ko))
+                                    .size(12.5)
+                                    .strong()
+                                    .color(if active { pal.on_accent } else { pal.text }),
+                            )
+                            .fill(if active { pal.accent } else { pal.bg_card });
+                            if ui.add_sized([width, 30.0], btn).clicked() {
+                                state.easy_step = step;
                             }
-                            ui.end_row();
-                        });
+                        }
+                    });
                     ui.add_space(6.0);
                     ui.separator();
                     egui::ScrollArea::vertical()
@@ -1283,8 +1438,8 @@ fn draw_desktop_shell(
             draw_viewport_3d_labels(ui, pal, rect, state, view, camera, summary);
             handle_viewport_gestures(ui, rect, &resp, state, camera, actions, false);
 
-            draw_viewport_hud(ui, pal, rect, state, view, actions, ko, false);
-            draw_orientation_gizmo(ui, pal, rect, camera, actions);
+            draw_viewport_hud(ui, pal, rect, state, view, actions, ko);
+            draw_orientation_gizmo(ui, pal, rect, camera, actions, ko);
             draw_probe_hud(ui, pal, rect, state, view, actions, ko, false);
             draw_colorbar_hud(
                 ui,
@@ -1384,7 +1539,7 @@ fn draw_mobile_shell(
                 // Compact Preset Dropdown with trimmed label so it never crowds right controls
                 let combo_w = (total_w - 255.0).clamp(84.0, 195.0);
                 egui::ComboBox::from_id_salt("mobile_top_preset")
-                    .selected_text(format!("📦 {}", short_mobile_title(&project.name)))
+                    .selected_text(format!("📦 {}", short_mobile_title(&display_name(&project.name, ko))))
                     .width(combo_w)
                     .show_ui(ui, |ui| {
                         for p in list_presets() {
@@ -1401,11 +1556,11 @@ fn draw_mobile_shell(
 
                     // Overflow Menu Button (Version / Theme / Lang / Update / File / Undo / Desktop Mode)
                     let menu_btn = egui::Button::new(
-                        RichText::new("⋮")
+                        RichText::new("≡")
                             .strong()
                             .size(18.0)
                             .color(if state.mobile_menu_open {
-                                Color32::WHITE
+                                pal.on_accent
                             } else {
                                 pal.text
                             }),
@@ -1427,7 +1582,7 @@ fn draw_mobile_shell(
                             RichText::new("⏸")
                                 .strong()
                                 .size(15.5)
-                                .color(Color32::WHITE),
+                                .color(pal.on_accent),
                         )
                         .fill(pal.caution)
                         .corner_radius(CornerRadius::same(10))
@@ -1437,14 +1592,14 @@ fn draw_mobile_shell(
                             RichText::new("▶")
                                 .strong()
                                 .size(15.5)
-                                .color(Color32::WHITE),
+                                .color(pal.on_accent),
                         )
                         .fill(pal.accent)
                         .corner_radius(CornerRadius::same(10))
                         .min_size(Vec2::new(42.0, 36.0))
                     };
                     if ui.add(run_btn).clicked() {
-                        state.running = !state.running;
+                        state.toggle_running();
                     }
 
                     // Update available pill (if any)
@@ -1474,7 +1629,7 @@ fn draw_mobile_shell(
                     let active = state.mobile_tab == tab;
                     let text = format!("{}\n{}", tab.icon(), tab.label(ko));
                     let fill = if active {
-                        pal.accent.linear_multiply(0.20)
+                        pal.accent.gamma_multiply(0.20)
                     } else {
                         Color32::TRANSPARENT
                     };
@@ -1487,7 +1642,7 @@ fn draw_mobile_shell(
                     )
                     .fill(fill)
                     .stroke(if active {
-                        Stroke::new(1.0, pal.accent.linear_multiply(0.55))
+                        Stroke::new(1.0, pal.accent.gamma_multiply(0.55))
                     } else {
                         Stroke::NONE
                     })
@@ -1581,7 +1736,7 @@ fn draw_mobile_shell(
                 let pill_col = if handle_resp.hovered() {
                     pal.accent
                 } else {
-                    pal.text_muted.linear_multiply(0.55)
+                    pal.text_muted.gamma_multiply(0.55)
                 };
                 ui.painter().rect_filled(pill, CornerRadius::same(3), pill_col);
                 if handle_resp.clicked() {
@@ -1602,7 +1757,7 @@ fn draw_mobile_shell(
                                     RichText::new(if ko { lbl_ko } else { lbl_en })
                                         .strong()
                                         .size(12.5)
-                                        .color(if sel { Color32::WHITE } else { pal.text }),
+                                        .color(if sel { pal.on_accent } else { pal.text }),
                                 )
                                 .fill(if sel { pal.accent } else { pal.bg_card })
                                 .corner_radius(CornerRadius::same(10))
@@ -1622,7 +1777,7 @@ fn draw_mobile_shell(
                                     RichText::new(if ko { lbl_ko } else { lbl_en })
                                         .strong()
                                         .size(12.5)
-                                        .color(if sel { Color32::WHITE } else { pal.text }),
+                                        .color(if sel { pal.on_accent } else { pal.text }),
                                 )
                                 .fill(if sel { pal.accent } else { pal.bg_card })
                                 .corner_radius(CornerRadius::same(10))
@@ -1658,7 +1813,7 @@ fn draw_mobile_shell(
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let close_btn = egui::Button::new(RichText::new("✕").size(13.0))
+                        let close_btn = egui::Button::new(RichText::new("✖").size(13.0))
                             .fill(pal.bg_card)
                             .corner_radius(CornerRadius::same(8))
                             .min_size(Vec2::new(32.0, 30.0));
@@ -1835,7 +1990,7 @@ fn draw_update_badge_pill(ui: &mut egui::Ui, pal: Palette, state: &mut UiState, 
                 RichText::new(pill_lbl)
                     .size(11.5)
                     .strong()
-                    .color(Color32::WHITE),
+                    .color(pal.on_accent),
             )
             .fill(pal.safe)
             .corner_radius(CornerRadius::same(12));
@@ -1854,7 +2009,7 @@ fn draw_update_badge_pill(ui: &mut egui::Ui, pal: Palette, state: &mut UiState, 
                 RichText::new(format!("⬇ {pct}"))
                     .size(11.5)
                     .strong()
-                    .color(Color32::WHITE),
+                    .color(pal.on_accent),
             )
             .fill(pal.accent)
             .corner_radius(CornerRadius::same(12));
@@ -1875,7 +2030,7 @@ fn draw_update_badge_pill(ui: &mut egui::Ui, pal: Palette, state: &mut UiState, 
                 RichText::new(lbl)
                     .size(11.5)
                     .strong()
-                    .color(Color32::WHITE),
+                    .color(pal.on_accent),
             )
             .fill(pal.safe)
             .corner_radius(CornerRadius::same(12));
@@ -1931,7 +2086,7 @@ fn draw_playback_bar(
             ))
             .clicked()
         {
-            state.running = !state.running;
+            state.toggle_running();
         }
         if ui
             .add(egui::Button::new("⏭").min_size(Vec2::new(28.0, 24.0)))
@@ -2124,20 +2279,36 @@ fn chevron_toggle(ui: &mut egui::Ui, open: bool, color: Color32, hover: Color32)
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// Nudge a label rect upward until it no longer overlaps previously placed labels.
-fn place_label(mut pill: Rect, placed: &mut Vec<Rect>, bounds: Rect) -> Rect {
-    for _ in 0..8 {
-        let Some(hit) = placed.iter().find(|r| r.expand(2.0).intersects(pill)) else {
-            break;
-        };
-        let dy = pill.bottom() - hit.top() + 3.0;
-        pill = pill.translate(Vec2::new(0.0, -dy));
-    }
-    if pill.top() < bounds.top() + 2.0 {
-        pill = pill.translate(Vec2::new(0.0, bounds.top() + 2.0 - pill.top()));
-    }
-    placed.push(pill);
-    pill
+/// Moves a label to the free spot nearest to where it wants to be: up and down first, then to the
+/// sides. Without a free spot it stays put, inside `bounds`.
+fn place_label(pill: Rect, placed: &mut Vec<Rect>, bounds: Rect) -> Rect {
+    let area = bounds.shrink(3.0);
+    let keep_inside = |r: Rect| {
+        let dx = (area.left() - r.left()).max(0.0) - (r.right() - area.right()).max(0.0);
+        let dy = (area.top() - r.top()).max(0.0) - (r.bottom() - area.bottom()).max(0.0);
+        r.translate(Vec2::new(dx, dy))
+    };
+    let step = pill.height() + 4.0;
+    let side = pill.width() * 0.5 + 12.0;
+    let spot = [0.0, -side, side]
+        .into_iter()
+        .flat_map(|dx| {
+            (0..15).map(move |i| {
+                let k = ((i + 1) / 2) as f32;
+                Vec2::new(dx, if i % 2 == 1 { -k * step } else { k * step })
+            })
+        })
+        .map(|offset| keep_inside(pill.translate(offset)))
+        .find(|r| !placed.iter().any(|p| p.expand(2.0).intersects(*r)))
+        .unwrap_or_else(|| keep_inside(pill));
+    placed.push(spot);
+    spot
+}
+
+/// Shortest line from an anchor to its label, or none when the label sits right at it.
+fn label_leader(anchor: egui::Pos2, pill: Rect, stroke: Stroke) -> Option<egui::Shape> {
+    let end = pill.clamp(anchor);
+    (end.distance(anchor) > 10.0).then(|| egui::Shape::line_segment([anchor, end], stroke))
 }
 
 fn draw_viewport_3d_labels(
@@ -2151,22 +2322,37 @@ fn draw_viewport_3d_labels(
 ) {
     let aspect = rect.width() / rect.height().max(1.0);
     let painter = ui.painter().with_clip_rect(rect);
-    let mut placed: Vec<Rect> = Vec::new();
+    let ko = state.lang.is_ko();
+    // Lines and markers are drawn below every label, whichever label they belong to
+    let line_layer = painter.add(egui::Shape::Noop);
+    let mut lines = Vec::new();
+    // Labels keep clear of the floating panels
+    let mut placed: Vec<Rect> = ["kflow_vp_hud", "kflow_orient_gizmo", "kflow_colorbar", "kflow_probe_hud"]
+        .into_iter()
+        .filter_map(|id| ui.ctx().memory(|m| m.area_rect(egui::Id::new(id))))
+        .collect();
     // Peak label is placed first so probe pills move out of its way (it is the more transient one)
     if view.show_peak {
         if let Some(hp) = state.peak_pos {
             if let Some(uv) = camera.project_to_uv(hp, aspect) {
                 let px = rect.left() + uv[0] * rect.width();
                 let py = rect.top() + uv[1] * rect.height() - 20.0;
-                let text = format!("Peak {:.2} {}", state.peak_value, view.field.unit());
+                let text = format!(
+                    "{} {:.2} {}",
+                    if ko { "최댓값" } else { "Peak" },
+                    state.peak_value,
+                    view.field.unit()
+                );
                 let galley = painter.layout_no_wrap(
                     text,
-                    egui::FontId::monospace(11.0),
+                    egui::FontId::proportional(11.5),
                     Color32::WHITE,
                 );
                 let pad = Vec2::new(6.0, 3.0);
                 let pill = Rect::from_center_size(egui::pos2(px, py), galley.size() + pad * 2.0);
                 let pill = place_label(pill, &mut placed, rect);
+                let anchor = egui::pos2(px, py + 20.0);
+                lines.extend(label_leader(anchor, pill, Stroke::new(1.0, Color32::from_rgb(96, 214, 255))));
                 painter.rect_filled(
                     pill,
                     CornerRadius::same(4),
@@ -2183,39 +2369,33 @@ fn draw_viewport_3d_labels(
         }
     }
     if view.show_probes && !summary.probe_readings.is_empty() {
-        for pr in &summary.probe_readings {
+        for (idx, pr) in summary.probe_readings.iter().enumerate() {
             if let Some(uv) = camera.project_to_uv(pr.probe.position, aspect) {
                 let px = rect.left() + uv[0] * rect.width();
                 let py = rect.top() + uv[1] * rect.height() - 18.0;
-                let text = if pr.dominant_freq_hz > 0.0 {
-                    format!(
-                        "{}: {:.2} m/s ({:.1} Pa · {:.1}Hz St={:.3})",
-                        pr.name,
-                        pr.probe.speed,
-                        pr.probe.pressure_pa,
-                        pr.dominant_freq_hz,
-                        pr.strouhal_number
-                    )
-                } else {
-                    format!(
-                        "{}: {:.2} m/s ({:.1} Pa)",
-                        pr.name, pr.probe.speed, pr.probe.pressure_pa
-                    )
-                };
+                let name = display_name(&pr.name, ko);
+                let text = format!(
+                    "{name} · {:.2} m/s · {:.1} Pa",
+                    pr.probe.speed, pr.probe.pressure_pa
+                );
                 let galley = painter.layout_no_wrap(
                     text,
-                    egui::FontId::monospace(11.0),
+                    egui::FontId::proportional(11.5),
                     pal.text,
                 );
                 let pad = Vec2::new(7.0, 3.0);
                 let anchor = egui::pos2(px, py + 18.0);
-                let pill0 = Rect::from_center_size(egui::pos2(px, py), galley.size() + pad * 2.0);
-                let pill = place_label(pill0, &mut placed, rect);
-                if pill != pill0 {
-                    painter.line_segment(
-                        [anchor, egui::pos2(px, pill.bottom())],
-                        Stroke::new(1.0, pal.accent.linear_multiply(0.7)),
-                    );
+                let pill = Rect::from_center_size(egui::pos2(px, py), galley.size() + pad * 2.0);
+                let pill = place_label(pill, &mut placed, rect);
+                lines.extend(label_leader(anchor, pill, Stroke::new(1.0, pal.accent.gamma_multiply(0.7))));
+                if pr.dominant_freq_hz > 0.0 {
+                    ui.interact(pill, egui::Id::new(("kflow_probe_pill", idx)), Sense::hover())
+                        .on_hover_text(format!(
+                            "{name}\n{}: {:.1} Hz · St = {:.3}",
+                            if ko { "주 진동수" } else { "Dominant frequency" },
+                            pr.dominant_freq_hz,
+                            pr.strouhal_number
+                        ));
                 }
                 painter.rect_filled(pill.translate(Vec2::new(0.0, 1.5)), CornerRadius::same(6), pal.shadow);
                 painter.rect_filled(pill, CornerRadius::same(6), pal.hud_fill);
@@ -2230,9 +2410,9 @@ fn draw_viewport_3d_labels(
         }
     }
 
-    // Top-3 3D Bottleneck Diagnostic Pins (🔴/🟠) with leader lines & actionable engineering hover tooltips
-    if state.show_bottleneck_pins && summary.steps >= 20 && !summary.bottlenecks.is_empty() {
-        let ko = state.lang.is_ko();
+    // Top-3 3D Bottleneck Diagnostic Pins (red / amber) with leader lines & actionable engineering hover tooltips
+    // (only once the flow has crossed the domain: before that they mark the start-up transient)
+    if state.show_bottleneck_pins && summary.flow_throughs >= 1.0 && !summary.bottlenecks.is_empty() {
         for (idx, pin) in summary.bottlenecks.iter().enumerate() {
             if let Some(uv) = camera.project_to_uv(pin.position, aspect) {
                 let px = rect.left() + uv[0] * rect.width();
@@ -2253,7 +2433,7 @@ fn draw_viewport_3d_labels(
                 let short_txt = format!("#{} {}", idx + 1, title);
                 let galley = painter.layout_no_wrap(
                     short_txt,
-                    egui::FontId::proportional(11.0),
+                    egui::FontId::proportional(11.5),
                     Color32::WHITE,
                 );
                 let pad = Vec2::new(7.0, 3.5);
@@ -2262,12 +2442,9 @@ fn draw_viewport_3d_labels(
                     galley.size() + pad * 2.0,
                 );
                 let pill = place_label(pill0, &mut placed, rect);
-                painter.circle_filled(anchor, 4.5, border_col);
-                painter.circle_stroke(anchor, 6.5, Stroke::new(1.2, Color32::WHITE));
-                painter.line_segment(
-                    [anchor, egui::pos2(pill.center().x, pill.bottom())],
-                    Stroke::new(1.2, border_col),
-                );
+                lines.extend(label_leader(anchor, pill, Stroke::new(1.2, border_col)));
+                lines.push(egui::Shape::circle_filled(anchor, 4.5, border_col));
+                lines.push(egui::Shape::circle_stroke(anchor, 6.5, Stroke::new(1.2, Color32::WHITE)));
                 painter.rect_filled(
                     pill.translate(Vec2::new(0.0, 1.5)),
                     CornerRadius::same(7),
@@ -2300,6 +2477,7 @@ fn draw_viewport_3d_labels(
             }
         }
     }
+    painter.set(line_layer, egui::Shape::Vec(lines));
 }
 
 /// Unified Desktop Mouse + Mobile Multi-Touch camera & picking gestures.
@@ -2390,7 +2568,7 @@ fn draw_mobile_telemetry_pill(
         .show(ui.ctx(), |ui| {
             let resp = Frame::NONE
                 .fill(pal.hud_fill)
-                .stroke(Stroke::new(1.0, v_col.linear_multiply(0.75)))
+                .stroke(Stroke::new(1.0, v_col.gamma_multiply(0.75)))
                 .corner_radius(CornerRadius::same(12))
                 .inner_margin(Margin::symmetric(10, 6))
                 .show(ui, |ui| {
@@ -2457,8 +2635,8 @@ fn draw_mobile_toast(
         .fixed_pos(pos)
         .show(ui.ctx(), |ui| {
             Frame::NONE
-                .fill(pal.bg_card.linear_multiply(0.92))
-                .stroke(Stroke::new(1.0, pal.accent.linear_multiply(0.65)))
+                .fill(pal.bg_card.gamma_multiply(0.92))
+                .stroke(Stroke::new(1.0, pal.accent.gamma_multiply(0.65)))
                 .corner_radius(CornerRadius::same(10))
                 .inner_margin(Margin::symmetric(9, 5))
                 .show(ui, |ui| {
@@ -2469,7 +2647,7 @@ fn draw_mobile_toast(
                                 .size(11.0)
                                 .color(pal.text),
                         );
-                        if ui.small_button("✕").clicked() {
+                        if ui.small_button("✖").clicked() {
                             state.status_banner.clear();
                         }
                     });
@@ -2508,7 +2686,7 @@ fn draw_mobile_action_rail(
                                 0.0,
                                 egui::TextFormat {
                                     font_id: egui::FontId::proportional(14.5),
-                                    color: if active { Color32::WHITE } else { pal.text },
+                                    color: if active { pal.on_accent } else { pal.text },
                                     ..Default::default()
                                 },
                             );
@@ -2517,7 +2695,7 @@ fn draw_mobile_action_rail(
                                 0.0,
                                 egui::TextFormat {
                                     font_id: egui::FontId::proportional(9.5),
-                                    color: if active { Color32::WHITE } else { pal.text_muted },
+                                    color: if active { pal.on_accent } else { pal.text_muted },
                                     ..Default::default()
                                 },
                             );
@@ -2564,7 +2742,7 @@ fn draw_mobile_action_rail(
                         if rail_btn(ui, "🎯", if ko { "맞춤" } else { "Fit" }, false) {
                             actions.push(UiAction::FitCamera);
                         }
-                        if rail_btn(ui, "🧭", if ko { "시점" } else { "View" }, false) {
+                        if rail_btn(ui, "🌐", if ko { "시점" } else { "View" }, false) {
                             let views = ["iso", "front", "top", "right"];
                             state.mobile_view_cycle = (state.mobile_view_cycle + 1) % views.len();
                             actions.push(UiAction::StandardView(views[state.mobile_view_cycle]));
@@ -2608,7 +2786,7 @@ fn draw_mobile_viz_sheet(
                                 .color(pal.accent),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let close_btn = egui::Button::new(RichText::new("✕").size(12.0))
+                            let close_btn = egui::Button::new(RichText::new("✖").size(12.0))
                                 .fill(pal.bg_panel)
                                 .corner_radius(CornerRadius::same(8))
                                 .min_size(Vec2::new(28.0, 26.0));
@@ -2888,9 +3066,9 @@ fn draw_mobile_overflow_menu(
                     if item(
                         ui,
                         if ko {
-                            "🪄 목적별 자동 설정 마법사"
+                            "🎯 목적별 자동 설정 마법사"
                         } else {
-                            "🪄 Goal Auto-Setup Wizard"
+                            "🎯 Goal Auto-Setup Wizard"
                         },
                     ) {
                         state.goal_wizard_open = true;
@@ -2977,7 +3155,7 @@ fn draw_mobile_overflow_menu(
                         ui,
                         if ko { "🌐 English로 전환" } else { "🌐 한국어로 전환" },
                     ) {
-                        state.lang = if ko { Language::En } else { Language::Ko };
+                        state.toggle_language();
                         state.mobile_menu_open = false;
                     }
                     if item(
@@ -3008,7 +3186,7 @@ fn draw_mobile_overflow_menu(
                     }
                 });
         });
-    // Tap anywhere outside the menu closes it (except the ⋮ button itself, handled by its toggle)
+    // Tap anywhere outside the menu closes it (except the ≡ button itself, handled by its toggle)
     let clicked_outside = ctx.input(|i| {
         i.pointer.any_click()
             && i
@@ -3089,7 +3267,7 @@ fn draw_update_modal(
                 }
                 UpdateUiStatus::UpToDate { latest, html_url } => {
                     Frame::NONE
-                        .fill(pal.safe.linear_multiply(0.14))
+                        .fill(pal.safe.gamma_multiply(0.14))
                         .stroke(Stroke::new(1.0, pal.safe))
                         .corner_radius(CornerRadius::same(6))
                         .inner_margin(Margin::same(10))
@@ -3123,7 +3301,7 @@ fn draw_update_modal(
                 }
                 UpdateUiStatus::Available(rel) => {
                     Frame::NONE
-                        .fill(pal.accent.linear_multiply(0.14))
+                        .fill(pal.accent.gamma_multiply(0.14))
                         .stroke(Stroke::new(1.2, pal.accent))
                         .corner_radius(CornerRadius::same(6))
                         .inner_margin(Margin::same(10))
@@ -3189,7 +3367,7 @@ fn draw_update_modal(
                                 "⬇ Download & Install"
                             })
                             .strong()
-                            .color(Color32::WHITE),
+                            .color(pal.on_accent),
                         )
                         .fill(pal.accent);
                         if ui.add_enabled(has_asset, install_btn).clicked() {
@@ -3259,7 +3437,7 @@ fn draw_update_modal(
                         sha256,
                     } => {
                         Frame::NONE
-                            .fill(pal.safe.linear_multiply(0.14))
+                            .fill(pal.safe.gamma_multiply(0.14))
                             .stroke(Stroke::new(1.2, pal.safe))
                             .corner_radius(CornerRadius::same(6))
                             .inner_margin(Margin::same(10))
@@ -3304,7 +3482,7 @@ fn draw_update_modal(
                                     "🔄 Restart Now"
                                 })
                                 .strong()
-                                .color(Color32::WHITE),
+                                .color(pal.on_accent),
                             )
                             .fill(pal.safe);
                             if ui.add(restart_btn).clicked() {
@@ -3353,7 +3531,7 @@ fn draw_update_modal(
                                     "📲 Install Update Now"
                                 })
                                 .strong()
-                                .color(Color32::WHITE),
+                                .color(pal.on_accent),
                             )
                             .fill(pal.safe);
                             if ui.add(install_btn).clicked() {
@@ -3397,7 +3575,7 @@ fn draw_update_modal(
                 },
                 UpdateUiStatus::Error(err) => {
                     Frame::NONE
-                        .fill(pal.critical.linear_multiply(0.14))
+                        .fill(pal.critical.gamma_multiply(0.14))
                         .stroke(Stroke::new(1.0, pal.critical))
                         .corner_radius(CornerRadius::same(6))
                         .inner_margin(Margin::same(10))
@@ -3571,7 +3749,7 @@ fn draw_update_toast(
                                         .color(pal.safe),
                                     );
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if ui.small_button("✕").clicked() {
+                                        if ui.small_button("✖").clicked() {
                                             actions.push(UiAction::DismissUpdateToast);
                                         }
                                     });
@@ -3586,7 +3764,7 @@ fn draw_update_toast(
                                         })
                                         .strong()
                                         .size(11.5)
-                                        .color(Color32::WHITE),
+                                        .color(pal.on_accent),
                                     )
                                     .fill(pal.safe);
                                     if ui.add(btn).clicked() {
@@ -3616,7 +3794,7 @@ fn draw_update_toast(
                                         .color(pal.safe),
                                     );
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if ui.small_button("✕").clicked() {
+                                        if ui.small_button("✖").clicked() {
                                             actions.push(UiAction::DismissUpdateToast);
                                         }
                                     });
@@ -3631,7 +3809,7 @@ fn draw_update_toast(
                                         })
                                         .strong()
                                         .size(11.5)
-                                        .color(Color32::WHITE),
+                                        .color(pal.on_accent),
                                     )
                                     .fill(pal.safe);
                                     if ui.add(btn).clicked() {
@@ -3666,7 +3844,7 @@ fn draw_update_toast(
                                     {
                                         state.update_modal_open = true;
                                     }
-                                    if ui.small_button("✕").clicked() {
+                                    if ui.small_button("✖").clicked() {
                                         actions.push(UiAction::DismissUpdateToast);
                                     }
                                 });
@@ -3685,7 +3863,7 @@ fn draw_update_toast(
                                     .color(pal.accent),
                                 );
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if ui.small_button("✕").clicked() {
+                                    if ui.small_button("✖").clicked() {
                                         actions.push(UiAction::DismissUpdateToast);
                                     }
                                 });
@@ -3700,7 +3878,7 @@ fn draw_update_toast(
                                     })
                                     .strong()
                                     .size(11.5)
-                                    .color(Color32::WHITE),
+                                    .color(pal.on_accent),
                                 )
                                 .fill(pal.accent);
                                 if ui.add(btn).clicked() {
@@ -3734,7 +3912,7 @@ fn draw_step_model_kreate(
     let diags = project.diagnose_setup();
     if !diags.is_empty() {
         Frame::NONE
-            .fill(pal.caution.linear_multiply(0.14))
+            .fill(pal.caution.gamma_multiply(0.14))
             .stroke(Stroke::new(1.2, pal.caution))
             .corner_radius(CornerRadius::same(8))
             .inner_margin(Margin::same(9))
@@ -3789,12 +3967,12 @@ fn draw_step_model_kreate(
             [ui.available_width(), 30.0],
             egui::Button::new(
                 RichText::new(if ko {
-                    "🪄 목적별 CAD 자동 설정 마법사 (3질문)"
+                    "🎯 목적별 CAD 자동 설정 마법사 (3질문)"
                 } else {
-                    "🪄 Goal-Based CAD Auto-Setup Wizard"
+                    "🎯 Goal-Based CAD Auto-Setup Wizard"
                 })
                 .strong()
-                .color(Color32::WHITE),
+                .color(pal.on_accent),
             )
             .fill(pal.accent),
         )
@@ -3890,7 +4068,7 @@ fn draw_step_model_kreate(
             let sub = if ko { p.subtitle_ko } else { p.subtitle_en };
             let frame = Frame::NONE
                 .fill(if selected {
-                    pal.accent.linear_multiply(0.18)
+                    pal.accent.gamma_multiply(0.18)
                 } else {
                     pal.bg_panel
                 })
@@ -3901,6 +4079,7 @@ fn draw_step_model_kreate(
                 .corner_radius(CornerRadius::same(6))
                 .inner_margin(Margin::same(7));
             frame.show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 if ui
                     .add(
                         egui::Button::new(RichText::new(title).strong().size(12.5))
@@ -4007,7 +4186,7 @@ fn draw_step_model_kreate(
                         min: [c[0] - thick * 0.5, project.domain.min[1] + sz[1] * 0.1, project.domain.min[2] + sz[2] * 0.1],
                         max: [c[0] + thick * 0.5, project.domain.max[1] - sz[1] * 0.1, project.domain.max[2] - sz[2] * 0.1],
                     },
-                    PartRole::PorousFilter { loss_coeff: 20.0 },
+                    PartRole::PorousFilter { loss_coeff: 300.0 },
                 );
                 actions.push(UiAction::RebuildSolver);
             }
@@ -4184,9 +4363,9 @@ fn draw_step_fluid_domain(
             .checkbox(
                 &mut project.domain.auto_heal_cad,
                 if ko {
-                    "🩹 비수밀(Dirty) CAD 미세 틈새 자동 복원"
+                    "🔧 비수밀(Dirty) CAD 미세 틈새 자동 복원"
                 } else {
-                    "🩹 Auto-Heal Non-Watertight CAD Micro-Pinholes"
+                    "🔧 Auto-Heal Non-Watertight CAD Micro-Pinholes"
                 },
             )
             .changed();
@@ -4352,7 +4531,7 @@ fn draw_step_boundary_flow(
 
     let mut dirty = false;
     let fluid_rho = project.domain.fluid().density;
-    card(ui, pal, if ko { "🌬 외곽 6면 유동 경계조건 (실무 유량·ABL 지원)" } else { "🌬 Outer Domain Flow BCs (CMH/LPM & ABL)" }, Some("pressure_drop"), state, |ui, _| {
+    card(ui, pal, if ko { "💨 외곽 6면 유동 경계조건 (실무 유량·ABL 지원)" } else { "💨 Outer Domain Flow BCs (CMH/LPM & ABL)" }, Some("pressure_drop"), state, |ui, _| {
         dirty |= ui
             .checkbox(
                 &mut project.domain.non_reflecting_outlet,
@@ -4590,7 +4769,8 @@ fn draw_step_boundary_flow(
                     PartThermal::FixedTempC { temp_c } => format!(" [{temp_c:.0}°C]"),
                     PartThermal::DefaultRole => String::new(),
                 };
-                let lbl = format!("{} — {}{}", part.name, part.role.summary_label(ko), th_badge);
+                let name = display_name(&part.name, ko);
+                let lbl = format!("{name} — {}{}", part.role.summary_label(ko), th_badge);
                 if ui.selectable_label(selected, lbl).clicked() {
                     view.selected_part_id = if selected { None } else { Some(part.id) };
                 }
@@ -4677,7 +4857,7 @@ fn draw_step_boundary_flow(
                                 .selectable_label(cur_is_porous, if ko { "필터" } else { "Porous" })
                                 .clicked()
                             {
-                                part.role = PartRole::PorousFilter { loss_coeff: 20.0 };
+                                part.role = PartRole::PorousFilter { loss_coeff: 300.0 };
                                 dirty = true;
                             }
                             if ui
@@ -4751,13 +4931,13 @@ fn draw_step_boundary_flow(
                                     PartThermal::ConductingSolid { material_id } => {
                                         let m = find_solid(material_id);
                                         format!(
-                                            "🧊 방열 고체 · {} (k={:.0})",
+                                            "❄ 방열 고체 · {} (k={:.0})",
                                             if ko { m.name_ko } else { m.name_en },
                                             m.thermal_conductivity_w_mk
                                         )
                                     }
                                     PartThermal::FixedTempC { temp_c } => {
-                                        format!("🌡 고정 온도 {temp_c:.1} °C")
+                                        format!("🔥 고정 온도 {temp_c:.1} °C")
                                     }
                                 };
                                 ui.horizontal(|ui| {
@@ -4797,7 +4977,7 @@ fn draw_step_boundary_flow(
                                             ui.separator();
                                             for sm in builtin_solids() {
                                                 let lbl = format!(
-                                                    "🧊 {}",
+                                                    "❄ {}",
                                                     if ko { &sm.name_ko } else { &sm.name_en }
                                                 );
                                                 if ui.selectable_label(false, lbl).clicked() {
@@ -4813,7 +4993,7 @@ fn draw_step_boundary_flow(
                                             if ui
                                                 .selectable_label(
                                                     matches!(part.thermal, PartThermal::FixedTempC { .. }),
-                                                    if ko { "🌡 고정 표면 온도 (°C)" } else { "🌡 Fixed Temp (°C)" },
+                                                    if ko { "🔥 고정 표면 온도 (°C)" } else { "🔥 Fixed Temp (°C)" },
                                                 )
                                                 .clicked()
                                             {
@@ -5039,22 +5219,24 @@ fn draw_step_boundary_flow(
                             }
                             PartRole::PorousFilter { loss_coeff } => {
                                 ui.horizontal(|ui| {
-                                    ui.label(if ko { "선형 저항 K" } else { "Darcy K" });
+                                    ui.label(if ko { "저항 K" } else { "Resistance K" });
                                     dirty |= ui
-                                        .add(egui::DragValue::new(loss_coeff).speed(1.0).range(0.0..=1000.0).suffix(" /m"))
+                                        .add(egui::DragValue::new(loss_coeff).speed(5.0).range(0.0..=100_000.0).suffix(" /m"))
+                                        .on_hover_text(if ko {
+                                            "두께 1 m당 손실계수: ΔP = K × 두께 × ½ρu²\n예) 두께 10 mm, 손실계수 3인 필터 → K = 300 /m"
+                                        } else {
+                                            "Loss coefficient per metre: ΔP = K × thickness × ½ρu²\nExample: a 10 mm filter with loss coefficient 3 → K = 300 /m"
+                                        })
                                         .changed();
                                 });
                                 ui.horizontal(|ui| {
-                                    ui.label(if ko { "관성 C2(X,Y,Z)" } else { "Inertial C2" });
-                                    dirty |= ui
-                                        .add(egui::DragValue::new(&mut part.porous_inertial_c2[0]).speed(1.0).range(0.0..=5000.0))
-                                        .changed();
-                                    dirty |= ui
-                                        .add(egui::DragValue::new(&mut part.porous_inertial_c2[1]).speed(1.0).range(0.0..=5000.0))
-                                        .changed();
-                                    dirty |= ui
-                                        .add(egui::DragValue::new(&mut part.porous_inertial_c2[2]).speed(1.0).range(0.0..=5000.0))
-                                        .changed();
+                                    ui.label(if ko { "축별 추가 저항" } else { "Extra per axis" });
+                                    for (axis, c2) in ["X", "Y", "Z"].iter().zip(&mut part.porous_inertial_c2) {
+                                        dirty |= ui
+                                            .add(egui::DragValue::new(c2).speed(5.0).range(0.0..=60_000.0))
+                                            .on_hover_text(format!("{axis} (1/m)"))
+                                            .changed();
+                                    }
                                 });
                             }
                             PartRole::LiquidRegion => {
@@ -5345,9 +5527,9 @@ fn draw_step_physics(
                 .checkbox(
                     &mut project.domain.temp_dependent_fluid,
                     if ko {
-                        "🌡 온도 의존 유체 점성·열전도도 ν(T), k(T) (Sutherland / NIST)"
+                        "🔥 온도 의존 유체 점성·열전도도 ν(T), k(T) (Sutherland / NIST)"
                     } else {
-                        "🌡 Temperature-Dependent Fluid ν(T), k(T) (Sutherland / NIST)"
+                        "🔥 Temperature-Dependent Fluid ν(T), k(T) (Sutherland / NIST)"
                     },
                 )
                 .changed();
@@ -5389,7 +5571,7 @@ fn draw_step_run_monitor(
     actions: &mut Vec<UiAction>,
     ko: bool,
 ) {
-    draw_auto_solve_widget(ui, pal, state, project, summary, actions, ko);
+    draw_auto_solve_widget(ui, pal, state, project, actions, ko);
     ui.add_space(6.0);
     draw_warm_start_widget(ui, pal, project, summary, actions, ko);
     if !project.domain.multiphase_vof && summary.steps >= 10 {
@@ -5441,10 +5623,7 @@ fn draw_step_run_monitor(
                 "▶ Run Live"
             };
             if ui.button(lbl).clicked() {
-                state.running = !state.running;
-                if !state.running {
-                    state.auto_solve = None;
-                }
+                state.toggle_running();
             }
             if ui.button("+100").clicked() {
                 actions.push(UiAction::StepOnce(100));
@@ -5578,9 +5757,9 @@ fn draw_step_run_monitor(
             for pr in &summary.probe_readings {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("📍").color(pal.accent));
-                    ui.label(RichText::new(&pr.name).strong().size(11.5));
+                    ui.label(RichText::new(display_name(&pr.name, ko)).strong().size(11.5));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.small_button("✕").clicked() {
+                        if ui.small_button("✖").clicked() {
                             actions.push(UiAction::RemoveProbe(pr.id));
                         }
                         ui.label(
@@ -5653,7 +5832,7 @@ fn draw_auto_optimizer_card(
                         "✨ Find Best Design Improvement"
                     })
                     .strong()
-                    .color(Color32::WHITE),
+                    .color(pal.on_accent),
                 )
                 .fill(pal.accent);
                 if ui.add_enabled(state.worker_busy.is_none(), btn).clicked() {
@@ -5698,7 +5877,7 @@ fn draw_auto_optimizer_card(
                     let is_best = idx == 1 && !cand.is_baseline && imp > 0.5;
                     Frame::NONE
                         .fill(if is_best {
-                            pal.safe.linear_multiply(0.11)
+                            pal.safe.gamma_multiply(0.11)
                         } else {
                             pal.bg_panel
                         })
@@ -5901,7 +6080,7 @@ fn draw_step_results(
                         ui.label(RichText::new("L/min").strong().size(11.0));
                         ui.end_row();
                         for o in &summary.outlet_splits {
-                            ui.label(RichText::new(&o.label).size(11.0));
+                            ui.label(RichText::new(display_name(&o.label, ko)).size(11.0));
                             ui.label(RichText::new(format!("{:.1}%", o.share_pct)).monospace().strong().size(11.0));
                             ui.label(RichText::new(format!("{:.1}", o.flow_cmh)).monospace().size(11.0));
                             ui.label(RichText::new(format!("{:.1}", o.flow_lpm)).monospace().size(11.0));
@@ -6041,7 +6220,7 @@ fn draw_step_results(
 
     if !summary.part_summaries.is_empty() {
         ui.add_space(6.0);
-        card(ui, pal, if ko { "🧩 부품별 6자유도 하중 · 방열(CHT)" } else { "🧩 Component 6-DOF Loads & CHT Thermal" }, None, state, |ui, _| {
+        card(ui, pal, if ko { "🔧 부품별 6자유도 하중 · 방열(CHT)" } else { "🔧 Component 6-DOF Loads & CHT Thermal" }, None, state, |ui, _| {
             for p in &summary.part_summaries {
                 let m_mag = (p.moment_nm[0] * p.moment_nm[0]
                     + p.moment_nm[1] * p.moment_nm[1]
@@ -6049,7 +6228,7 @@ fn draw_step_results(
                     .sqrt();
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("●").color(pal.accent));
-                    ui.label(RichText::new(&p.name).strong().size(11.5));
+                    ui.label(RichText::new(display_name(&p.name, ko)).strong().size(11.5));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let extra = if p.thermal_resistance_c_w > 1e-4 {
                             format!(
@@ -6116,7 +6295,7 @@ fn draw_step_results(
             let run_btn = egui::Button::new(
                 RichText::new(if ko { "▶ 스윕 실행 (A/B)" } else { "▶ Run Sweep" })
                     .strong()
-                    .color(Color32::WHITE),
+                    .color(pal.on_accent),
             )
             .fill(pal.accent);
             if ui
@@ -6198,7 +6377,7 @@ fn draw_step_results(
                 let btn = egui::Button::new(
                     RichText::new(if ko { "▶ 격자 검증 실행" } else { "▶ Run Grid Study" })
                         .strong()
-                        .color(Color32::WHITE),
+                        .color(pal.on_accent),
                 )
                 .fill(pal.accent);
                 if ui.add_enabled(state.worker_busy.is_none(), btn).clicked() {
@@ -6298,7 +6477,7 @@ fn draw_step_results(
                     })
                     .strong()
                     .size(12.5)
-                    .color(Color32::WHITE),
+                    .color(pal.on_accent),
                 )
                 .fill(pal.accent),
             )
@@ -6343,7 +6522,7 @@ fn draw_step_results(
         ui.add_space(4.0);
         ui.label(
             RichText::new(if ko {
-                "※ 본 결과는 유동 설계 검토 참고용이며, 최종 안전 판단은 자격 있는 기술자가 확인해야 합니다."
+                "• 본 결과는 유동 설계 검토 참고용이며, 최종 안전 판단은 자격 있는 기술자가 확인해야 합니다."
             } else {
                 "Note: Numerical CFD guidance only; final engineering certification requires a qualified engineer."
             })
@@ -6353,7 +6532,50 @@ fn draw_step_results(
     });
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Keeps a group of controls together: the whole group moves to the next line when it does not fit.
+fn hud_group(ui: &mut egui::Ui, width: f32, add: impl FnOnce(&mut egui::Ui)) {
+    let size = Vec2::new(width, ui.spacing().interact_size.y);
+    ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        add(ui);
+    });
+}
+
+/// Joined buttons for mutually exclusive options; returns `true` when the choice changed.
+fn segmented<T: PartialEq + Copy>(
+    ui: &mut egui::Ui,
+    pal: Palette,
+    value: &mut T,
+    options: &[(T, &str)],
+) -> bool {
+    let mut changed = false;
+    Frame::NONE
+        .fill(pal.bg_elevated)
+        .stroke(Stroke::new(1.0, pal.border))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::same(1))
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.x = 1.0;
+            ui.spacing_mut().button_padding = Vec2::new(8.0, 2.0);
+            for &(option, label) in options {
+                let on = *value == option;
+                let btn = egui::Button::new(
+                    RichText::new(label)
+                        .size(12.0)
+                        .color(if on { pal.on_accent } else { pal.text }),
+                )
+                .fill(if on { pal.accent } else { Color32::TRANSPARENT })
+                .stroke(Stroke::NONE)
+                .min_size(Vec2::new(24.0, 20.0));
+                if ui.add(btn).clicked() && !on {
+                    *value = option;
+                    changed = true;
+                }
+            }
+        });
+    changed
+}
+
 fn draw_viewport_hud(
     ui: &mut egui::Ui,
     pal: Palette,
@@ -6362,9 +6584,12 @@ fn draw_viewport_hud(
     view: &mut ViewportSettings,
     actions: &mut Vec<UiAction>,
     ko: bool,
-    narrow: bool,
 ) {
     let pos = vp_rect.left_top() + Vec2::new(10.0, 10.0);
+    let max_w = (vp_rect.width() - GIZMO_WIDTH - 60.0).clamp(240.0, 900.0);
+    let t = |k: &'static str, e: &'static str| if ko { k } else { e };
+    let small = |text: &str| RichText::new(text).size(11.5).color(pal.text_muted);
+    let mut dirty = false;
     egui::Area::new(egui::Id::new("kflow_vp_hud"))
         .fixed_pos(pos)
         .show(ui.ctx(), |ui| {
@@ -6374,51 +6599,56 @@ fn draw_viewport_hud(
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(Margin::symmetric(10, 7))
                 .show(ui, |ui| {
-                    let mut viz_dirty = false;
+                    ui.set_max_width(max_w);
+                    ui.spacing_mut().item_spacing = Vec2::new(12.0, 5.0);
                     let collapsed = state.hud_collapsed;
-                    ui.horizontal_wrapped(|ui| {
-                        if chevron_toggle(ui, !collapsed, pal.text_muted, pal.text)
-                            .on_hover_text(tip(
-                                ko,
-                                "시각화 옵션 접기/펼치기",
-                                "Collapse / expand visualization options",
-                                "H",
-                            ))
-                            .clicked()
-                        {
-                            state.hud_collapsed = !state.hud_collapsed;
-                        }
-                        let prev_field = view.field;
-                        egui::ComboBox::from_id_salt("hud_field")
-                            .selected_text(view.field.label(ko))
-                            .width(128.0)
-                            .show_ui(ui, |ui| {
-                                for f in FieldKind::ALL {
-                                    ui.selectable_value(&mut view.field, f, f.label(ko));
-                                }
-                            });
-                        if view.field != prev_field {
-                            // A locked colour range belongs to the previous field's units
-                            view.scale_lock = false;
-                            viz_dirty = true;
-                        }
 
-                        if collapsed {
-                            let anim_lbl = if state.animate_flow { "⏸" } else { "▶" };
-                            if ui
-                                .small_button(anim_lbl)
-                                .on_hover_text(tip(ko, "유동 애니메이션", "Flow animation", "A"))
+                    // Colour field and slice plane
+                    ui.horizontal_wrapped(|ui| {
+                        hud_group(ui, if collapsed { 260.0 } else { 300.0 }, |ui| {
+                            if chevron_toggle(ui, !collapsed, pal.text_muted, pal.text)
+                                .on_hover_text(tip(
+                                    ko,
+                                    "시각화 옵션 접기/펼치기",
+                                    "Collapse / expand visualization options",
+                                    "H",
+                                ))
                                 .clicked()
                             {
-                                state.animate_flow = !state.animate_flow;
+                                state.hud_collapsed = !state.hud_collapsed;
                             }
-                            if ui.small_button("Fit").on_hover_text(tip(ko, "카메라 맞춤", "Fit camera", "F")).clicked() {
-                                actions.push(UiAction::FitCamera);
+                            let prev_field = view.field;
+                            egui::ComboBox::from_id_salt("hud_field")
+                                .selected_text(view.field.label(ko))
+                                .width(128.0)
+                                .show_ui(ui, |ui| {
+                                    for f in FieldKind::ALL {
+                                        ui.selectable_value(&mut view.field, f, f.label(ko));
+                                    }
+                                });
+                            if view.field != prev_field {
+                                // A locked colour range belongs to the previous field's units
+                                view.scale_lock = false;
+                                dirty = true;
                             }
-                            return;
-                        }
-
-                        if !narrow {
+                            if collapsed {
+                                let anim_lbl = if state.animate_flow { "⏸" } else { "▶" };
+                                if ui
+                                    .button(anim_lbl)
+                                    .on_hover_text(tip(ko, "유동 애니메이션", "Flow animation", "A"))
+                                    .clicked()
+                                {
+                                    state.animate_flow = !state.animate_flow;
+                                }
+                                if ui
+                                    .button(t("맞춤", "Fit"))
+                                    .on_hover_text(tip(ko, "카메라 맞춤", "Fit camera", "F"))
+                                    .clicked()
+                                {
+                                    actions.push(UiAction::FitCamera);
+                                }
+                                return;
+                            }
                             let prev_cmap = view.colormap;
                             egui::ComboBox::from_id_salt("hud_cmap")
                                 .selected_text(view.colormap.label(ko))
@@ -6428,304 +6658,204 @@ fn draw_viewport_hud(
                                         ui.selectable_value(&mut view.colormap, cm, cm.label(ko));
                                     }
                                 });
-                            if view.colormap != prev_cmap {
-                                viz_dirty = true;
-                            }
+                            dirty |= view.colormap != prev_cmap;
+                        });
+                        if collapsed {
+                            return;
                         }
-
-                        if ui
-                            .checkbox(&mut view.show_slice, if ko { "단면" } else { "Slice" })
-                            .changed()
-                        {
-                            viz_dirty = true;
-                        }
-                        if view.show_slice {
-                            for (ax, lbl) in [
-                                (SliceAxis::X, "X"),
-                                (SliceAxis::Y, "Y"),
-                                (SliceAxis::Z, "Z"),
-                            ] {
-                                if ui.selectable_label(view.slice_axis == ax, lbl).clicked()
-                                    && view.slice_axis != ax
-                                {
-                                    view.slice_axis = ax;
-                                    viz_dirty = true;
-                                }
+                        hud_group(ui, if view.show_slice { 270.0 } else { 60.0 }, |ui| {
+                            dirty |= ui.checkbox(&mut view.show_slice, t("단면", "Slice")).changed();
+                            if !view.show_slice {
+                                return;
                             }
-                            if ui
+                            dirty |= segmented(
+                                ui,
+                                pal,
+                                &mut view.slice_axis,
+                                &[(SliceAxis::X, "X"), (SliceAxis::Y, "Y"), (SliceAxis::Z, "Z")],
+                            );
+                            dirty |= ui
                                 .add(
                                     egui::Slider::new(&mut view.slice_pos, 0.05..=0.95)
-                                        .show_value(false)
-                                        .max_decimals(2),
+                                        .show_value(false),
                                 )
-                                .changed()
-                            {
-                                viz_dirty = true;
-                            }
-                            if !narrow {
-                                if ui
-                                    .checkbox(
-                                        &mut view.show_contours,
-                                        if ko { "등고선" } else { "Contours" },
-                                    )
-                                    .changed()
-                                {
-                                    viz_dirty = true;
-                                }
-                                ui.label(
-                                    RichText::new(if ko { "투명" } else { "α" })
-                                        .size(11.0)
-                                        .color(pal.text_muted),
-                                );
-                                if ui
-                                    .add_sized(
-                                        [56.0, 16.0],
+                                .on_hover_text(t("단면 위치", "Slice position"))
+                                .changed();
+                        });
+                        if view.show_slice {
+                            hud_group(ui, 100.0, |ui| {
+                                ui.label(small(t("불투명도", "Opacity")));
+                                ui.spacing_mut().slider_width = 56.0;
+                                dirty |= ui
+                                    .add(
                                         egui::Slider::new(&mut view.slice_opacity, 0.20..=0.98)
                                             .show_value(false),
                                     )
-                                    .on_hover_text(if ko {
-                                        "단면 불투명도 조절"
-                                    } else {
-                                        "Slice plane opacity"
-                                    })
-                                    .changed()
-                                {
-                                    viz_dirty = true;
-                                }
-                            }
+                                    .on_hover_text(t("단면 불투명도 조절", "Slice plane opacity"))
+                                    .changed();
+                            });
+                            dirty |= ui
+                                .checkbox(&mut view.show_contours, t("등고선", "Contours"))
+                                .changed();
+                            dirty |= ui
+                                .checkbox(&mut view.slice_flow_texture, t("흐름결", "Streaks"))
+                                .on_hover_text(t(
+                                    "단면 위에 국소 유속 방향·속도로 흐르는 결(LIC 스타일) 표시",
+                                    "Animated LIC-style streaks on the slice following the local flow",
+                                ))
+                                .changed();
                         }
                     });
-
                     if collapsed {
-                        if viz_dirty {
-                            actions.push(UiAction::MarkGeomDirty);
-                        }
                         return;
                     }
 
+                    // Streamlines, tracers and other flow graphics
                     ui.horizontal_wrapped(|ui| {
-                        if ui
-                            .checkbox(&mut view.show_streamlines, if ko { "유선" } else { "Lines" })
-                            .changed()
-                        {
-                            viz_dirty = true;
+                        let traced = view.show_streamlines || view.show_particles;
+                        hud_group(ui, if traced { 170.0 } else { 60.0 }, |ui| {
+                            dirty |= ui
+                                .checkbox(&mut view.show_streamlines, t("유선", "Lines"))
+                                .changed();
+                            if traced {
+                                ui.spacing_mut().slider_width = 64.0;
+                                dirty |= ui
+                                    .add(egui::Slider::new(&mut view.streamline_count, 16..=256))
+                                    .on_hover_text(t(
+                                        "3D 유선 개수 (많을수록 세밀, 16~256)",
+                                        "Number of 3D streamlines (more = finer detail, 16..256)",
+                                    ))
+                                    .changed();
+                            }
+                        });
+                        hud_group(ui, if view.show_particles { 270.0 } else { 60.0 }, |ui| {
+                            dirty |= ui
+                                .checkbox(&mut view.show_particles, t("입자", "Tracers"))
+                                .changed();
+                            if !view.show_particles {
+                                return;
+                            }
+                            ui.spacing_mut().slider_width = 64.0;
+                            dirty |= ui
+                                .add(
+                                    egui::Slider::new(&mut view.particle_density, 1.0..=40.0)
+                                        .max_decimals(0),
+                                )
+                                .on_hover_text(if ko {
+                                    format!(
+                                        "유선마다 방출되는 입자 밀도 (현재 {}개 표시)",
+                                        state.particle_count
+                                    )
+                                } else {
+                                    format!(
+                                        "Tracer release density per streamline ({} drawn)",
+                                        state.particle_count
+                                    )
+                                })
+                                .changed();
+                            ui.label(small(t("꼬리", "Trail")));
+                            dirty |= ui
+                                .add(
+                                    egui::Slider::new(&mut view.trail_length, 0.02..=0.6)
+                                        .show_value(false),
+                                )
+                                .on_hover_text(t(
+                                    "입자 꼬리 길이 (지난 이동 경로를 서서히 흐리게 표시)",
+                                    "Tracer tail length (fading history of recent motion)",
+                                ))
+                                .changed();
+                        });
+                        if traced {
+                            dirty |= ui
+                                .checkbox(
+                                    &mut view.trace_color_by_field,
+                                    t("유선 = 필드색", "Lines = field"),
+                                )
+                                .on_hover_text(t(
+                                    "유선·입자를 현재 필드(컬러바)로 색칠 — 와도·Q-기준 선택 시 와류 강조. 끄면 항상 |u| 색",
+                                    "Colour streamlines & tracers by the active field (colour bar) — pick vorticity / Q to highlight vortices. Off = always |u|",
+                                ))
+                                .changed();
                         }
-                        if ui
-                            .checkbox(&mut view.show_vectors, if ko { "벡터(→)" } else { "Vec" })
-                            .changed()
-                        {
-                            viz_dirty = true;
-                        }
-                        if ui
-                            .checkbox(&mut view.show_particles, if ko { "입자" } else { "Flow" })
-                            .changed()
-                        {
-                            viz_dirty = true;
-                        }
-                        if ui
-                            .checkbox(
-                                &mut view.show_isosurface,
-                                if ko { "등치면" } else { "Iso" },
-                            )
-                            .changed()
-                        {
-                            viz_dirty = true;
-                        }
-                        if ui
-                            .checkbox(&mut view.show_probes, if ko { "센서핀" } else { "Pins" })
-                            .changed()
-                        {
-                            viz_dirty = true;
-                        }
-                        if ui
-                            .checkbox(&mut view.show_peak, if ko { "최댓값" } else { "Peak" })
-                            .on_hover_text(if ko {
-                                "현재 활성 유동 필드의 최댓값 지점 3D 비콘 표시"
-                            } else {
-                                "Highlight 3D peak beacon of the active fluid field"
-                            })
-                            .changed()
-                        {
-                            viz_dirty = true;
-                        }
-
-                        let probe_btn = egui::Button::new(
-                            RichText::new(if ko { "📍 프로브" } else { "📍 Probe" })
-                                .size(11.5)
-                                .color(if state.probe_mode { Color32::WHITE } else { pal.text }),
-                        )
-                        .fill(if state.probe_mode { pal.accent } else { pal.bg_panel });
-                        if ui
-                            .add(probe_btn)
-                            .on_hover_text(if ko {
-                                "활성화 후 3D 단면 위를 클릭하면 유속·정압·공기연령을 즉시 측정합니다"
-                            } else {
-                                "Click anywhere on the 3D slice plane to inspect |u|, Δp, τ_age"
-                            })
-                            .clicked()
-                        {
-                            state.probe_mode = !state.probe_mode;
-                        }
-
-                        ui.separator();
-                        if ui
-                            .selectable_label(
-                                view.part_mode == PartShadeMode::SolidCad,
-                                if ko { "솔리드 CAD" } else { "Solid CAD" },
-                            )
-                            .clicked()
-                            && view.part_mode != PartShadeMode::SolidCad
-                        {
-                            view.part_mode = PartShadeMode::SolidCad;
-                            viz_dirty = true;
-                        }
-                        if ui
-                            .selectable_label(
-                                view.part_mode == PartShadeMode::PressureSurface,
-                                if ko { "표면 압력" } else { "Surface Δp" },
-                            )
-                            .clicked()
-                            && view.part_mode != PartShadeMode::PressureSurface
-                        {
-                            view.part_mode = PartShadeMode::PressureSurface;
-                            viz_dirty = true;
-                        }
-                        if ui
-                            .selectable_label(
-                                view.part_mode == PartShadeMode::TranslucentXray,
-                                "X-Ray",
-                            )
-                            .clicked()
-                            && view.part_mode != PartShadeMode::TranslucentXray
-                        {
-                            view.part_mode = PartShadeMode::TranslucentXray;
-                            viz_dirty = true;
-                        }
-
-                        ui.separator();
-                        ui.checkbox(&mut state.animate_flow, if ko { "애니메이션" } else { "Animate" })
+                        dirty |= ui
+                            .checkbox(&mut view.show_vectors, t("벡터", "Vectors"))
+                            .changed();
+                        dirty |= ui
+                            .checkbox(&mut view.show_isosurface, t("등치면", "Isosurface"))
+                            .changed();
+                        ui.checkbox(&mut state.animate_flow, t("애니메이션", "Animate"))
                             .on_hover_text(tip(
                                 ko,
                                 "유선 펄스·입자 애니메이션 (끄면 일시정지 중 GPU 사용 0)",
                                 "Streamline pulses & tracer animation (off = zero GPU use while paused)",
                                 "A",
                             ));
-                        ui.checkbox(&mut state.depth_fog, if ko { "깊이감" } else { "Depth" })
-                            .on_hover_text(if ko {
-                                "먼 거리의 형상을 배경으로 부드럽게 흐리는 깊이 안개"
-                            } else {
-                                "Subtle depth fog fading distant geometry into the backdrop"
-                            });
-                        if !narrow {
-                            ui.separator();
-                            if ui
-                                .small_button("Fit")
-                                .on_hover_text(tip(ko, "카메라 맞춤", "Fit camera", "F"))
-                                .clicked()
-                            {
-                                actions.push(UiAction::FitCamera);
-                            }
-                        }
                     });
 
-                    // Flow detail row: streamline density, tracer density / trail, slice streaks
-                    if view.show_streamlines || view.show_particles || view.show_slice {
-                        ui.horizontal_wrapped(|ui| {
-                            let prev_sw = ui.spacing().slider_width;
-                            ui.spacing_mut().slider_width = 64.0;
-                            if (view.show_streamlines || view.show_particles)
-                                && ui
-                                    .add(
-                                        egui::Slider::new(&mut view.streamline_count, 16..=256)
-                                            .text(if ko { "유선" } else { "Lines" }),
-                                    )
-                                    .on_hover_text(if ko {
-                                        "3D 유선 개수 (많을수록 세밀, 16~256)"
-                                    } else {
-                                        "Number of 3D streamlines (more = finer detail, 16..256)"
-                                    })
-                                    .changed()
-                            {
-                                viz_dirty = true;
-                            }
-                            if view.show_particles {
-                                if ui
-                                    .add(
-                                        egui::Slider::new(&mut view.particle_density, 1.0..=40.0)
-                                            .max_decimals(0)
-                                            .text(if ko { "입자" } else { "Tracers" }),
-                                    )
-                                    .on_hover_text(if ko {
-                                        format!(
-                                            "유선마다 방출되는 입자 밀도 (현재 {}개 표시)",
-                                            state.particle_count
-                                        )
-                                    } else {
-                                        format!(
-                                            "Tracer release density per streamline ({} drawn)",
-                                            state.particle_count
-                                        )
-                                    })
-                                    .changed()
-                                {
-                                    viz_dirty = true;
-                                }
-                                if ui
-                                    .add(
-                                        egui::Slider::new(&mut view.trail_length, 0.02..=0.6)
-                                            .show_value(false)
-                                            .text(if ko { "꼬리" } else { "Trail" }),
-                                    )
-                                    .on_hover_text(if ko {
-                                        "입자 꼬리 길이 (지난 이동 경로를 서서히 흐리게 표시)"
-                                    } else {
-                                        "Tracer tail length (fading history of recent motion)"
-                                    })
-                                    .changed()
-                                {
-                                    viz_dirty = true;
-                                }
-                            }
-                            ui.spacing_mut().slider_width = prev_sw;
-                            if view.show_slice
-                                && ui
-                                    .checkbox(
-                                        &mut view.slice_flow_texture,
-                                        if ko { "흐름결" } else { "Streaks" },
-                                    )
-                                    .on_hover_text(if ko {
-                                        "단면 위에 국소 유속 방향·속도로 흐르는 결(LIC 스타일) 표시"
-                                    } else {
-                                        "Animated LIC-style streaks on the slice following the local flow"
-                                    })
-                                    .changed()
-                            {
-                                viz_dirty = true;
-                            }
-                            if (view.show_streamlines || view.show_particles)
-                                && ui
-                                    .checkbox(
-                                        &mut view.trace_color_by_field,
-                                        if ko { "유선 = 필드색" } else { "Lines = field" },
-                                    )
-                                    .on_hover_text(if ko {
-                                        "유선·입자를 현재 필드(컬러바)로 색칠 — 와도·Q-기준 선택 시 와류 강조. 끄면 항상 |u| 색"
-                                    } else {
-                                        "Colour streamlines & tracers by the active field (colour bar) — pick vorticity / Q to highlight vortices. Off = always |u|"
-                                    })
-                                    .changed()
-                            {
-                                viz_dirty = true;
-                            }
+                    // Parts, markers and tools
+                    ui.horizontal_wrapped(|ui| {
+                        hud_group(ui, if ko { 260.0 } else { 290.0 }, |ui| {
+                            ui.label(small(t("형상", "Parts")));
+                            dirty |= segmented(
+                                ui,
+                                pal,
+                                &mut view.part_mode,
+                                &[
+                                    (PartShadeMode::SolidCad, t("솔리드", "Solid")),
+                                    (PartShadeMode::PressureSurface, t("표면 압력", "Surface Δp")),
+                                    (PartShadeMode::TranslucentXray, "X-Ray"),
+                                ],
+                            );
                         });
-                    }
-
-                    if viz_dirty {
-                        actions.push(UiAction::MarkGeomDirty);
-                    }
+                        dirty |= ui
+                            .checkbox(&mut view.show_probes, t("센서핀", "Sensors"))
+                            .changed();
+                        dirty |= ui
+                            .checkbox(&mut view.show_peak, t("최댓값", "Peak"))
+                            .on_hover_text(t(
+                                "현재 활성 유동 필드의 최댓값 지점 3D 비콘 표시",
+                                "Highlight 3D peak beacon of the active fluid field",
+                            ))
+                            .changed();
+                        ui.checkbox(&mut state.depth_fog, t("깊이감", "Depth"))
+                            .on_hover_text(t(
+                                "먼 거리의 형상을 배경으로 부드럽게 흐리는 깊이 안개",
+                                "Subtle depth fog fading distant geometry into the backdrop",
+                            ));
+                        let on = state.probe_mode;
+                        let probe_btn = egui::Button::new(
+                            RichText::new(t("📍 프로브", "📍 Probe"))
+                                .size(12.0)
+                                .color(if on { pal.on_accent } else { pal.text }),
+                        )
+                        .fill(if on { pal.accent } else { pal.bg_elevated });
+                        if ui
+                            .add(probe_btn)
+                            .on_hover_text(t(
+                                "활성화 후 3D 단면 위를 클릭하면 유속·정압·공기연령을 즉시 측정합니다",
+                                "Click anywhere on the 3D slice plane to inspect |u|, Δp, τ_age",
+                            ))
+                            .clicked()
+                        {
+                            state.probe_mode = !on;
+                        }
+                        if ui
+                            .button(RichText::new(t("⛶ 맞춤", "⛶ Fit")).size(12.0))
+                            .on_hover_text(tip(ko, "카메라 맞춤", "Fit camera", "F"))
+                            .clicked()
+                        {
+                            actions.push(UiAction::FitCamera);
+                        }
+                    });
                 });
         });
+    if dirty {
+        actions.push(UiAction::MarkGeomDirty);
+    }
 }
+
+/// Width of the orientation gizmo panel.
+const GIZMO_WIDTH: f32 = 128.0;
 
 /// Interactive top-right 3D XYZ Orientation Triad Gizmo with quick-snap camera view buttons.
 fn draw_orientation_gizmo(
@@ -6734,8 +6864,9 @@ fn draw_orientation_gizmo(
     vp_rect: Rect,
     camera: &OrbitCamera,
     actions: &mut Vec<UiAction>,
+    ko: bool,
 ) {
-    let gizmo_w = 104.0f32;
+    let gizmo_w = GIZMO_WIDTH;
     let pos = egui::pos2(vp_rect.right() - gizmo_w - 12.0, vp_rect.top() + 10.0);
     egui::Area::new(egui::Id::new("kflow_orient_gizmo"))
         .fixed_pos(pos)
@@ -6747,8 +6878,8 @@ fn draw_orientation_gizmo(
                 .inner_margin(Margin::symmetric(6, 6))
                 .show(ui, |ui| {
                     ui.vertical_centered(|ui| {
-                        let (dial_rect, _) =
-                            ui.allocate_exact_size(Vec2::new(82.0, 82.0), Sense::hover());
+                        let (dial_rect, dial) =
+                            ui.allocate_exact_size(Vec2::new(82.0, 82.0), Sense::click());
                         let painter = ui.painter_at(dial_rect);
                         let center = dial_rect.center();
                         let outer_r = 37.0f32;
@@ -6758,12 +6889,16 @@ fn draw_orientation_gizmo(
                         painter.circle_filled(
                             center,
                             outer_r,
-                            Color32::from_rgba_unmultiplied(12, 18, 28, 175),
+                            if pal.dark {
+                                Color32::from_rgba_unmultiplied(12, 18, 28, 175)
+                            } else {
+                                pal.bg_elevated
+                            },
                         );
                         painter.circle_stroke(
                             center,
                             outer_r,
-                            Stroke::new(1.0, pal.border.linear_multiply(1.15)),
+                            Stroke::new(1.0, pal.border.gamma_multiply(1.15)),
                         );
 
                         let (right, up, fwd) = camera.basis_axes();
@@ -6771,7 +6906,6 @@ fn draw_orientation_gizmo(
 
                         struct AxisDraw {
                             label: &'static str,
-                            dir: [f32; 3],
                             color: Color32,
                             depth: f32,
                             sx: f32,
@@ -6801,7 +6935,6 @@ fn draw_orientation_gizmo(
                             let depth = dot3(dir, fwd);
                             AxisDraw {
                                 label,
-                                dir,
                                 color,
                                 depth,
                                 sx,
@@ -6821,19 +6954,18 @@ fn draw_orientation_gizmo(
                             let neg_tip = center - Vec2::new(a.sx, a.sy) * (shaft_r * 0.42);
                             painter.line_segment(
                                 [center, neg_tip],
-                                Stroke::new(1.1, a.color.linear_multiply(0.32)),
+                                Stroke::new(1.1, a.color.gamma_multiply(0.32)),
                             );
                         }
 
                         // Origin hub
-                        painter.circle_filled(center, 2.6, Color32::from_rgb(210, 222, 238));
+                        painter.circle_filled(center, 2.6, pal.text_muted);
 
                         // Positive axes + circular end-cap badges
                         for a in &axes {
-                            let _ = a.dir;
                             let tip = center + Vec2::new(a.sx, a.sy) * shaft_r;
                             let front_boost = if a.depth <= 0.0 { 1.0 } else { 0.65 };
-                            let col = a.color.linear_multiply(front_boost);
+                            let col = a.color.gamma_multiply(front_boost);
                             painter.line_segment([center, tip], Stroke::new(2.2, col));
                             painter.circle_filled(tip, 7.2, col);
                             painter.text(
@@ -6845,18 +6977,52 @@ fn draw_orientation_gizmo(
                             );
                         }
 
+                        let clicked = dial
+                            .interact_pointer_pos()
+                            .filter(|_| dial.clicked())
+                            .and_then(|at| {
+                                let dist = |a: &AxisDraw| {
+                                    (center + Vec2::new(a.sx, a.sy) * shaft_r).distance(at)
+                                };
+                                axes.iter()
+                                    .min_by(|a, b| dist(a).total_cmp(&dist(b)))
+                                    .filter(|a| dist(a) < 14.0)
+                            });
+                        if let Some(a) = clicked {
+                            // A second click on the axis that already faces the viewer flips the view
+                            let facing = a.depth < -0.99;
+                            actions.push(UiAction::StandardView(match (a.label, facing) {
+                                ("X", false) => "right",
+                                ("X", true) => "left",
+                                ("Y", false) => "back",
+                                ("Y", true) => "front",
+                                (_, false) => "top",
+                                (_, true) => "bottom",
+                            }));
+                        }
+                        dial.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(if ko {
+                            "축을 클릭하면 그 방향에서 봅니다 (다시 클릭하면 반대편)"
+                        } else {
+                            "Click an axis to look along it (again for the opposite side)"
+                        });
+
                         ui.add_space(3.0);
                         ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 2.0;
-                            for (cmd, lbl) in [
-                                ("iso", "ISO"),
-                                ("front", "F"),
-                                ("right", "R"),
-                                ("top", "T"),
+                            ui.spacing_mut().item_spacing.x = 3.0;
+                            ui.spacing_mut().button_padding.x = 2.0;
+                            for (cmd, lbl, name_ko, name_en) in [
+                                ("iso", "ISO", "등각 뷰", "Isometric view"),
+                                ("front", "F", "정면 뷰", "Front view"),
+                                ("right", "R", "우측면 뷰", "Right view"),
+                                ("top", "T", "평면 뷰", "Top view"),
                             ] {
-                                let btn = egui::Button::new(RichText::new(lbl).size(9.5))
-                                    .min_size(Vec2::new(19.0, 16.0));
-                                if ui.add(btn).clicked() {
+                                let btn = egui::Button::new(RichText::new(lbl).size(11.0))
+                                    .min_size(Vec2::new(if cmd == "iso" { 32.0 } else { 25.0 }, 22.0));
+                                if ui
+                                    .add(btn)
+                                    .on_hover_text(if ko { name_ko } else { name_en })
+                                    .clicked()
+                                {
                                     actions.push(UiAction::StandardView(cmd));
                                 }
                             }
@@ -6916,7 +7082,7 @@ fn draw_probe_hud(
                         {
                             actions.push(UiAction::PinActiveProbe);
                         }
-                        if ui.small_button("✕").clicked() {
+                        if ui.small_button("✖").clicked() {
                             state.last_click_probe = None;
                             view.active_probe = None;
                         }
@@ -7069,8 +7235,6 @@ fn draw_colorbar_hud(
                         }
                         if compact {
                             ui.label(RichText::new(view.field.label(ko)).size(10.0).color(pal.text_faint));
-                        } else {
-                            ui.label(RichText::new(view.field.unit()).size(10.5).color(pal.text_faint));
                         }
                     }
                 });
@@ -7172,7 +7336,7 @@ fn draw_multi_probe_chart(
     ui.horizontal_wrapped(|ui| {
         for (pi, probe) in project.probes.iter().enumerate() {
             let col = colors[pi % colors.len()];
-            ui.label(RichText::new(format!("■ {}", probe.name)).size(10.5).color(col));
+            ui.label(RichText::new(format!("■ {}", display_name(&probe.name, ko))).size(10.5).color(col));
         }
     });
 }
@@ -7202,7 +7366,7 @@ fn draw_sparkline(
         let y = rect.top() + rect.height() * k as f32 / 4.0;
         painter.line_segment(
             [egui::pos2(rect.left() + 4.0, y), egui::pos2(rect.right() - 4.0, y)],
-            Stroke::new(1.0, pal.border.linear_multiply(0.6)),
+            Stroke::new(1.0, pal.border.gamma_multiply(0.6)),
         );
     }
     painter.rect_stroke(
@@ -7426,7 +7590,7 @@ fn draw_line_rake_chart(
         let gy = inner.bottom() - inner.height() * frac;
         painter.line_segment(
             [egui::pos2(inner.left(), gy), egui::pos2(inner.right(), gy)],
-            Stroke::new(0.7, pal.border.linear_multiply(0.65)),
+            Stroke::new(0.7, pal.border.gamma_multiply(0.65)),
         );
     }
 
@@ -7509,7 +7673,7 @@ fn draw_easy_sidebar(
             let diags = project.diagnose_setup();
             if !diags.is_empty() {
                 Frame::NONE
-                    .fill(pal.caution.linear_multiply(0.14))
+                    .fill(pal.caution.gamma_multiply(0.14))
                     .stroke(Stroke::new(1.2, pal.caution))
                     .corner_radius(CornerRadius::same(8))
                     .inner_margin(Margin::same(9))
@@ -7565,7 +7729,7 @@ fn draw_easy_sidebar(
             card(
                 ui,
                 pal,
-                if ko { "🪄 무엇을 분석하고 싶으신가요?" } else { "🪄 What Do You Want to Simulate?" },
+                if ko { "🎯 무엇을 분석하고 싶으신가요?" } else { "🎯 What Do You Want to Simulate?" },
                 None,
                 state,
                 |ui, state| {
@@ -7584,13 +7748,13 @@ fn draw_easy_sidebar(
                             [ui.available_width(), 34.0],
                             egui::Button::new(
                                 RichText::new(if ko {
-                                    "🪄 3질문 목적별 자동 설정 열기"
+                                    "🎯 3질문 목적별 자동 설정 열기"
                                 } else {
-                                    "🪄 Open 3-Question Auto-Setup"
+                                    "🎯 Open 3-Question Auto-Setup"
                                 })
                                 .strong()
                                 .size(13.0)
-                                .color(Color32::WHITE),
+                                .color(pal.on_accent),
                             )
                             .fill(pal.accent),
                         )
@@ -7632,7 +7796,7 @@ fn draw_easy_sidebar(
                         let sub = if ko { p.subtitle_ko } else { p.subtitle_en };
                         Frame::NONE
                             .fill(if selected {
-                                pal.accent.linear_multiply(0.18)
+                                pal.accent.gamma_multiply(0.18)
                             } else {
                                 pal.bg_panel
                             })
@@ -7681,7 +7845,7 @@ fn draw_easy_sidebar(
 
         EasyStep::FlowQuality => {
             // 1-Click Auto-Solve Hero Widget
-            draw_auto_solve_widget(ui, pal, state, project, summary, actions, ko);
+            draw_auto_solve_widget(ui, pal, state, project, actions, ko);
             ui.add_space(6.0);
 
             // Plain-Language Flow Speed & Thermal Controls
@@ -7837,7 +8001,7 @@ fn draw_easy_sidebar(
                         let sel = project.domain.grid_preset == gp;
                         let frame = Frame::NONE
                             .fill(if sel {
-                                pal.accent.linear_multiply(0.18)
+                                pal.accent.gamma_multiply(0.18)
                             } else {
                                 pal.bg_panel
                             })
@@ -8070,7 +8234,7 @@ fn draw_easy_sidebar(
                                 })
                                 .strong()
                                 .size(12.5)
-                                .color(Color32::WHITE),
+                                .color(pal.on_accent),
                             )
                             .fill(pal.accent),
                         )
@@ -8120,9 +8284,9 @@ fn draw_goal_wizard_modal(
     let mut open = true;
     let max_w = (total_w - 32.0).clamp(300.0, 520.0);
     egui::Window::new(if ko {
-        "🪄 목적별 CAD 자동 설정 마법사"
+        "🎯 목적별 CAD 자동 설정 마법사"
     } else {
-        "🪄 Goal-Based CAD Auto-Setup Wizard"
+        "🎯 Goal-Based CAD Auto-Setup Wizard"
     })
     .open(&mut open)
     .collapsible(false)
@@ -8143,7 +8307,7 @@ fn draw_goal_wizard_modal(
 
         // Q1: Simulation Goal
         ui.label(
-            RichText::new(if ko { "1️⃣ 무엇을 분석하나요?" } else { "1️⃣ What are you analyzing?" })
+            RichText::new(if ko { "1⃣ 무엇을 분석하나요?" } else { "1⃣ What are you analyzing?" })
                 .strong()
                 .size(13.0),
         );
@@ -8152,7 +8316,7 @@ fn draw_goal_wizard_modal(
             let sel = state.wizard_goal == goal;
             let frame = Frame::NONE
                 .fill(if sel {
-                    pal.accent.linear_multiply(0.20)
+                    pal.accent.gamma_multiply(0.20)
                 } else {
                     pal.bg_card
                 })
@@ -8182,9 +8346,9 @@ fn draw_goal_wizard_modal(
         // Q2: Flow Direction & Speed
         ui.label(
             RichText::new(if ko {
-                "2️⃣ 바람/유체 방향과 속도를 선택하세요"
+                "2⃣ 바람/유체 방향과 속도를 선택하세요"
             } else {
-                "2️⃣ Flow Direction & Speed"
+                "2⃣ Flow Direction & Speed"
             })
             .strong()
             .size(13.0),
@@ -8245,9 +8409,9 @@ fn draw_goal_wizard_modal(
         // Q3: Quality Preset
         ui.label(
             RichText::new(if ko {
-                "3️⃣ 해석 품질을 선택하세요"
+                "3⃣ 해석 품질을 선택하세요"
             } else {
-                "3️⃣ Choose Quality Preset"
+                "3⃣ Choose Quality Preset"
             })
             .strong()
             .size(13.0),
@@ -8278,7 +8442,7 @@ fn draw_goal_wizard_modal(
                             "🚀 Apply & Start Auto-Solve"
                         })
                         .strong()
-                        .color(Color32::WHITE),
+                        .color(pal.on_accent),
                     )
                     .fill(pal.accent),
                 )
@@ -8302,13 +8466,12 @@ fn draw_auto_solve_widget(
     pal: Palette,
     state: &mut UiState,
     project: &Project,
-    summary: &SimulationSummary,
     actions: &mut Vec<UiAction>,
     ko: bool,
 ) {
-    let active_phase = state.auto_solve.as_ref().map(|a| (a.phase, a.progress(summary.steps)));
+    let active_phase = state.auto_solve.as_ref().map(|a| (a.phase, a.progress()));
     Frame::NONE
-        .fill(pal.accent.linear_multiply(0.12))
+        .fill(pal.accent.gamma_multiply(0.12))
         .stroke(Stroke::new(1.2, pal.accent))
         .corner_radius(CornerRadius::same(8))
         .inner_margin(Margin::same(10))
@@ -8386,7 +8549,7 @@ fn draw_auto_solve_widget(
                                 "🚀 Start 1-Click Auto-Solve"
                             })
                             .strong()
-                            .color(Color32::WHITE),
+                            .color(pal.on_accent),
                         )
                         .fill(pal.accent),
                     )
@@ -8422,7 +8585,7 @@ fn draw_warm_start_widget(
     }
 
     Frame::NONE
-        .fill(pal.safe.linear_multiply(0.11))
+        .fill(pal.safe.gamma_multiply(0.11))
         .stroke(Stroke::new(1.0, pal.safe))
         .corner_radius(CornerRadius::same(8))
         .inner_margin(Margin::same(9))
@@ -8458,7 +8621,7 @@ fn draw_warm_start_widget(
                             format!("⚡ Refine {} → {} (Warm-Start)", project.domain.grid_preset.label(false), next.label(false))
                         })
                         .strong()
-                        .color(Color32::WHITE),
+                        .color(pal.on_accent),
                     )
                     .fill(pal.safe),
                 )
@@ -8478,79 +8641,78 @@ fn draw_confidence_verdict_card(
 ) {
     let v_col = verdict_color(summary.overall_verdict, pal);
     Frame::NONE
-        .fill(v_col.linear_multiply(0.14))
+        .fill(v_col.gamma_multiply(0.14))
         .stroke(Stroke::new(1.5, v_col))
         .corner_radius(CornerRadius::same(8))
         .inner_margin(Margin::same(10))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(format!("●  {}", summary.overall_verdict.label(ko)))
-                        .strong()
-                        .size(15.0)
-                        .color(v_col),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let conf = summary.confidence_pct;
-                    let c_col = if conf >= 80.0 {
-                        pal.safe
-                    } else if conf >= 55.0 {
-                        pal.caution
+            ui.label(
+                RichText::new(format!("●  {}", summary.overall_verdict.label(ko)))
+                    .strong()
+                    .size(15.0)
+                    .color(v_col),
+            );
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let conf = summary.confidence_pct;
+                let c_col = if conf >= 80.0 {
+                    pal.safe
+                } else if conf >= 55.0 {
+                    pal.caution
+                } else {
+                    pal.text_muted
+                };
+                Frame::NONE
+                    .fill(c_col.gamma_multiply(0.20))
+                    .stroke(Stroke::new(1.0, c_col))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::symmetric(8, 2))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(if ko {
+                                format!("신뢰도 {:.0}%", conf)
+                            } else {
+                                format!("Confidence {:.0}%", conf)
+                            })
+                            .strong()
+                            .size(11.5)
+                            .color(c_col),
+                        );
+                    });
+                let g_col = if summary.sign_off.grade.starts_with('A')
+                    || summary.sign_off.grade.starts_with('B')
+                {
+                    pal.safe
+                } else {
+                    pal.caution
+                };
+                let qa_tip = {
+                    let items = if ko {
+                        &summary.sign_off.checks_ko
                     } else {
-                        pal.text_muted
+                        &summary.sign_off.checks_en
                     };
-                    Frame::NONE
-                        .fill(c_col.linear_multiply(0.20))
-                        .stroke(Stroke::new(1.0, c_col))
-                        .corner_radius(CornerRadius::same(10))
-                        .inner_margin(Margin::symmetric(8, 2))
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(if ko {
-                                    format!("신뢰도 {:.0}%", conf)
-                                } else {
-                                    format!("Confidence {:.0}%", conf)
-                                })
+                    items
+                        .iter()
+                        .map(|(ok, txt)| format!("{} {}", if *ok { "✓" } else { "⚠" }, txt))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                };
+                Frame::NONE
+                    .fill(g_col.gamma_multiply(0.18))
+                    .stroke(Stroke::new(1.0, g_col))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::symmetric(7, 2))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(format!("QA {}", summary.sign_off.grade))
                                 .strong()
-                                .size(11.5)
-                                .color(c_col),
-                            );
-                        });
-                    let g_col = if summary.sign_off.grade.starts_with('A')
-                        || summary.sign_off.grade.starts_with('B')
-                    {
-                        pal.safe
-                    } else {
-                        pal.caution
-                    };
-                    let qa_tip = {
-                        let items = if ko {
-                            &summary.sign_off.checks_ko
-                        } else {
-                            &summary.sign_off.checks_en
-                        };
-                        items
-                            .iter()
-                            .map(|(ok, txt)| format!("{} {}", if *ok { "✓" } else { "⚠" }, txt))
-                            .collect::<Vec<_>>()
-                            .join("\n")
-                    };
-                    Frame::NONE
-                        .fill(g_col.linear_multiply(0.18))
-                        .stroke(Stroke::new(1.0, g_col))
-                        .corner_radius(CornerRadius::same(10))
-                        .inner_margin(Margin::symmetric(7, 2))
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(format!("QA {}", summary.sign_off.grade))
-                                    .strong()
-                                    .size(11.0)
-                                    .color(g_col),
-                            )
-                            .on_hover_text(qa_tip);
-                        });
-                });
+                                .size(11.0)
+                                .color(g_col),
+                        )
+                        .on_hover_text(qa_tip);
+                    });
             });
             ui.add_space(3.0);
             ui.label(if ko {
@@ -8583,9 +8745,9 @@ fn draw_ab_compare_card(
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(if ko {
-                            format!("기준안 A: {} ({})", base.label, base.grid_label)
+                            format!("기준안 A: {} ({})", display_name(&base.label, true), base.grid_label)
                         } else {
-                            format!("Baseline A: {} ({})", base.label, base.grid_label)
+                            format!("Baseline A: {} ({})", display_name(&base.label, false), base.grid_label)
                         })
                         .size(11.0)
                         .color(pal.text_muted),
@@ -8911,7 +9073,7 @@ fn draw_wizard_stepper(ui: &mut egui::Ui, pal: Palette, state: &mut UiState, ko:
                 let (fill, fg, stroke) = if active {
                     (pal.accent, pal.on_accent, Stroke::new(1.0, pal.accent))
                 } else if done {
-                    (pal.accent_soft, pal.text, Stroke::new(1.0, pal.accent.linear_multiply(0.5)))
+                    (pal.accent_soft, pal.text, Stroke::new(1.0, pal.accent.gamma_multiply(0.5)))
                 } else {
                     (pal.bg_card, pal.text_muted, Stroke::new(1.0, pal.border))
                 };
@@ -8960,4 +9122,61 @@ fn draw_wizard_footer(ui: &mut egui::Ui, pal: Palette, state: &mut UiState, ko: 
             }
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Runs Auto-Solve against a made-up flow; returns the steps where averaging starts and ends.
+    fn auto_solve(mut s: SimulationSummary, per_step: f32, converges_at: f32) -> (u64, u64) {
+        let mut auto = AutoSolveState::new(&s);
+        let (mut averaging_at, mut last) = (0, 0.0);
+        for _ in 0..10_000 {
+            s.steps += 20;
+            s.flow_throughs += 20.0 * per_step;
+            s.avg_samples += 1;
+            s.converged = s.flow_throughs >= converges_at;
+            let event = auto.advance(&s);
+            assert!(auto.progress() >= last, "progress went backwards");
+            last = auto.progress();
+            match event {
+                AutoSolveEvent::StartAveraging => {
+                    averaging_at = s.steps;
+                    s.avg_samples = 0;
+                }
+                AutoSolveEvent::Finished => return (averaging_at, s.steps),
+                AutoSolveEvent::None => {}
+            }
+        }
+        panic!("never finished");
+    }
+
+    fn summary_64() -> SimulationSummary {
+        let mut p = Project::default();
+        p.domain.grid_preset = GridPreset::Custom;
+        p.domain.custom_cells = [16, 8, 8];
+        let mut s = kflow_solver::SimulationEngine::new_cpu(&p).summary(&p);
+        s.grid_dims = [64, 32, 32];
+        s
+    }
+
+    #[test]
+    fn auto_solve_waits_for_the_flow_to_cross_the_domain() {
+        let per_step = 1.0 / 600.0;
+        // A small residual does not count before the first crossing
+        let (avg, end) = auto_solve(summary_64(), per_step, 0.0);
+        assert!((600..700).contains(&avg) && end >= avg + 300, "{avg} {end}");
+        // Unsteady flow: averaging starts after three crossings
+        let (avg, _) = auto_solve(summary_64(), per_step, f32::MAX);
+        assert!((1800..1900).contains(&avg), "{avg}");
+        // Resting fluid still finishes
+        let (_, end) = auto_solve(summary_64(), 0.0, f32::MAX);
+        assert!(end < 4000, "{end}");
+        // Continuing a developed run is shorter
+        let mut s = summary_64();
+        (s.steps, s.flow_throughs) = (3000, 5.0);
+        let (_, end) = auto_solve(s, per_step, 0.0);
+        assert!(end - 3000 < 500, "{end}");
+    }
 }

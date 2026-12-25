@@ -1,6 +1,10 @@
 //! Korean & English localization and contextual help catalog for pure 3D Fluid Dynamics (CFD).
 
+use std::borrow::Cow;
+
 use serde::{Deserialize, Serialize};
+
+use crate::presets::list_presets;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum Language {
@@ -21,6 +25,62 @@ impl Language {
             en
         }
     }
+}
+
+/// Names of the built-in presets' parts and sensors.
+const BUILTIN_NAMES: &[(&str, &str)] = &[
+    ("차체 하부 바디", "Lower car body"),
+    ("전면 에어로 노즈", "Aerodynamic nose"),
+    ("상부 캐빈 루프", "Cabin roof"),
+    ("리어 스포일러", "Rear spoiler"),
+    ("P-1: 전면 정체점", "P-1: Front stagnation point"),
+    ("P-2: 후류 와류 중심", "P-2: Wake vortex core"),
+    ("40mm 회전 축류팬 (4200 RPM · P-Q)", "40 mm axial fan (4200 RPM · P-Q)"),
+    ("팬 격벽 좌측 슈라우드", "Fan shroud, left"),
+    ("팬 격벽 우측 슈라우드", "Fan shroud, right"),
+    ("전면 먼지 필터 (다공성 저항)", "Front dust filter (porous)"),
+    ("V-1: 축류팬 토출구", "V-1: Fan discharge"),
+    ("V-2: 베인 후단 출구", "V-2: Behind the vanes"),
+    ("초기 물기둥 (VOF 액체 수조)", "Initial water column (VOF liquid)"),
+    ("수조 중앙 교각 장애물", "Pier in the tank"),
+    ("S-1: 교각 전면 충격부", "S-1: Impact face of the pier"),
+    ("천장 급기 디퓨저", "Ceiling supply diffuser"),
+    ("환기 배기 그릴 (리턴)", "Return grille"),
+    ("업무용 책상", "Desk"),
+    ("실내 파티션 칸막이", "Partition"),
+    ("재실자 형상", "Occupant"),
+    ("재실자 호흡 CO₂ 발생 구역", "Occupant breathing zone (CO₂ source)"),
+    ("센서-1: 재실자 호흡 구역", "S-1: Occupant breathing zone"),
+    ("센서-2: 실내 중앙 (1.5m)", "S-2: Room centre (1.5 m)"),
+    ("입구 다공성 스트레이너", "Porous inlet strainer"),
+    ("P-1: 입구 전단", "P-1: Upstream of the inlet"),
+    ("P-2: 출구 후단", "P-2: Downstream of the outlet"),
+    ("타워 A (전면 좌측, 20 m)", "Tower A (front left, 20 m)"),
+    ("타워 B (전면 우측, 16 m)", "Tower B (front right, 16 m)"),
+    ("랜드마크 타워 C (후면 중앙, 24 m)", "Landmark tower C (rear centre, 24 m)"),
+    ("W-1: 빌딩 협곡 보행자(2m)", "W-1: Pedestrian in the canyon (2 m)"),
+    ("W-2: 타워 C 후류 와류", "W-2: Wake of tower C"),
+];
+
+/// The name to show for a project, part or sensor. The built-in presets carry Korean names; every
+/// other name is the user's own and is shown as it is.
+pub fn display_name(name: &str, ko: bool) -> Cow<'_, str> {
+    if ko || name.is_ascii() {
+        return name.into();
+    }
+    for (prefix, en) in [("유로 실린더 배플 ", "Pin baffle"), ("정류 가이드 베인 ", "Guide vane")] {
+        if let Some(rest) = name.strip_prefix(prefix) {
+            return format!("{en} {rest}").into();
+        }
+    }
+    let preset = || {
+        list_presets()
+            .into_iter()
+            .find(|p| p.title_ko == name)
+            .map(|p| p.title_en)
+    };
+    let part = BUILTIN_NAMES.iter().find(|(k, _)| *k == name).map(|(_, en)| *en);
+    part.or_else(preset).unwrap_or(name).into()
 }
 
 pub struct HelpTopic {
@@ -131,5 +191,27 @@ pub fn help_topic(key: &str, lang: Language) -> HelpTopic {
                 "Fields accept expressions and units directly (e.g., 120 CFM, 50 mm, 36 km/h, 1.2 kPa, =12*5)."
             },
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::preset_by_id;
+
+    #[test]
+    fn built_in_names_are_translated_and_user_names_kept() {
+        let hangul = |s: &str| s.chars().any(|c| ('가'..='힣').contains(&c));
+        for info in list_presets() {
+            let p = preset_by_id(info.id);
+            let names = std::iter::once(&p.name)
+                .chain(p.parts.iter().map(|p| &p.name))
+                .chain(p.probes.iter().map(|p| &p.name));
+            for name in names {
+                assert!(!hangul(&display_name(name, false)), "{name} has no English name");
+                assert_eq!(display_name(name, true), *name);
+            }
+        }
+        assert_eq!(display_name("내 부품", false), "내 부품");
     }
 }

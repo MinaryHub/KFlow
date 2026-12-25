@@ -1,6 +1,7 @@
 //! Parametric Design Sweep & Grid-Independence Study Engine (Pure Fluid CFD).
 
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 use kflow_model::{
     FaceBoundary, GridPreset, PartRole, PartShape, PartThermal, Project, ScenarioCategory,
@@ -70,7 +71,7 @@ impl SweepParam {
         match self {
             Self::InletVelocity => "5.0, 10.0, 15.0",
             Self::FanPressure => "50.0, 95.0, 150.0",
-            Self::PorousResistance => "5.0, 20.0, 50.0",
+            Self::PorousResistance => "100.0, 300.0, 1000.0",
             Self::AltitudeM => "0.0, 2000.0, 4000.0",
         }
     }
@@ -503,7 +504,7 @@ fn slim_obstacles_lateral(proj: &mut Project, shrink_yz: f32) {
                         cy += v[1];
                     }
                     cy /= vertices.len() as f32;
-                    for v in vertices.iter_mut() {
+                    for v in Arc::make_mut(vertices) {
                         v[1] = cy + (v[1] - cy) * s;
                     }
                 }

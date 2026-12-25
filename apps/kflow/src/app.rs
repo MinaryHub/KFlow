@@ -10,7 +10,7 @@ use kflow_kreate::{
 };
 use kflow_mcp_core::bridge::BridgeServer;
 use kflow_mcp_core::execute_on_parts;
-use kflow_model::{preset_by_id, Project};
+use kflow_model::{display_name, preset_by_id, Project};
 use kflow_render::{
     build_scene_geometry, render_png_with_device, DrawOptions, OrbitCamera, PartShadeMode,
     SceneGeometryBuffers, SliceAxis, ViewportRenderer, ViewportSettings,
@@ -20,8 +20,9 @@ use kflow_solver::{
     export_line_rake_csv, export_markdown_report, export_probe_history_csv, export_slice_csv,
     export_sweep_csv, export_vti_xml, export_vtk, load_checkpoint_file, probe_at_point,
     run_auto_design_optimizer, run_grid_independence_study, run_parametric_sweep_with_progress,
-    sample_line_rake, save_checkpoint_file, ColormapKind, DesignCandidateRow, FieldKind,
-    GridStudyRow, SimulationEngine, SimulationSummary, SweepRow,
+    save_checkpoint_file, ColormapKind, DesignCandidateRow, FieldKind, GridStudyRow,
+    ProbeHistoryPoint, ResidualPoint, RoiRefinementResult, SimulationEngine, SimulationSummary,
+    SweepRow,
 };
 use kflow_updater::{
     check_for_update, cleanup_previous_update, download_and_install_update_with_options,
@@ -37,12 +38,26 @@ use winit::window::{Window, WindowId};
 use crate::playback::{FrameRecorder, ViewPrefs};
 use crate::theme::{apply_theme, apply_theme_mode, install_fonts, Palette};
 use crate::ui::{
-    draw_shell, viewport_bucket_size, viewport_pixel_size, AutoSolvePhase, AutoSolveState,
-    BaselineSnapshot, EasyStep, UiAction, UiState, UpdateUiStatus,
+    draw_shell, viewport_bucket_size, viewport_pixel_size, AutoSolveEvent, AutoSolvePhase,
+    AutoSolveState, BaselineSnapshot, EasyStep, ExitChoice, UiAction, UiState, UpdateUiStatus,
 };
+use crate::worker::{BatchDone, BatchJob, EngineSlot, SharedGpu, SolverWorker, WorkerLost};
+
+/// Shortest pause between two live batches: the picture changes at most ~30 times per second.
+const MIN_BATCH_INTERVAL: Duration = Duration::from_millis(33);
+/// Longest time the live solver runs before it reports back (keeps the view fluid).
+const LIVE_BATCH_SECS: f32 = 0.06;
+/// Batch length while Auto-Solve runs flat out.
+const AUTO_BATCH_SECS: f32 = 0.12;
+/// Batch length while the user is changing the view, so that edits show up quickly.
+const EDIT_BATCH_SECS: f32 = 0.015;
+/// Batches that may crash in a row before the solver stops retrying the project.
+const MAX_WORKER_FAILURES: u32 = 2;
 
 #[derive(Debug)]
 pub enum UserWake {
+    /// The solver thread finished a batch.
+    SolverBatch,
     BridgeRequest,
     WorkerUpdate,
 }
@@ -151,10 +166,93 @@ struct GfxState {
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
     adapter_name: String,
+    software_gpu: bool,
+    /// Set by wgpu when the device is gone (driver reset, GPU unplugged).
+    lost: Arc<AtomicBool>,
     egui_state: egui_winit::State,
     egui_renderer: egui_wgpu::Renderer,
     vp_renderer: ViewportRenderer,
     vp_target: ViewportTarget,
+}
+
+impl GfxState {
+    /// Opens the GPU for `window`, falling back to a software adapter where there is no GPU.
+    fn new(window: Arc<Window>, egui_ctx: &egui::Context) -> Result<Self, String> {
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        desc.backends = wgpu::Backends::PRIMARY;
+        let instance = wgpu::Instance::new(desc.with_env());
+        let surface = instance
+            .create_surface(window.clone())
+            .map_err(|e| e.to_string())?;
+        let request = |force_fallback_adapter| {
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: Some(&surface),
+                force_fallback_adapter,
+            }))
+        };
+        let adapter = request(false)
+            .or_else(|_| request(true))
+            .map_err(|e| e.to_string())?;
+
+        let info = adapter.get_info();
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("kflow device"),
+            required_features: wgpu::Features::empty(),
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            required_limits: adapter.limits(),
+            memory_hints: wgpu::MemoryHints::Performance,
+            ..Default::default()
+        }))
+        .map_err(|e| e.to_string())?;
+        let lost = Arc::new(AtomicBool::new(false));
+        let flag = lost.clone();
+        device.set_device_lost_callback(move |_, _| flag.store(true, Ordering::Relaxed));
+
+        let size = window.inner_size();
+        let caps = surface.get_capabilities(&adapter);
+        // egui blends text and translucent panels as designed only on a non-sRGB format
+        let format = egui_wgpu::preferred_framebuffer_format(&caps.formats)
+            .map_err(|e| format!("the GPU cannot draw to this window: {e}"))?;
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            width: size.width.max(1),
+            height: size.height.max(1),
+            present_mode: wgpu::PresentMode::AutoVsync,
+            alpha_mode: wgpu::CompositeAlphaMode::Auto,
+            view_formats: vec![],
+            desired_maximum_frame_latency: 2,
+        };
+        surface.configure(&device, &config);
+
+        let egui_state = egui_winit::State::new(
+            egui_ctx.clone(),
+            egui::ViewportId::ROOT,
+            &window,
+            Some(window.scale_factor() as f32),
+            None,
+            Some(device.limits().max_texture_dimension_2d as usize),
+        );
+        let mut egui_renderer =
+            egui_wgpu::Renderer::new(&device, format, egui_wgpu::RendererOptions::default());
+        let vp_renderer = ViewportRenderer::new(&device);
+        let vp_target = ViewportTarget::new(&device, &mut egui_renderer, 960, 640);
+        Ok(Self {
+            window,
+            surface,
+            config,
+            device: Arc::new(device),
+            queue: Arc::new(queue),
+            adapter_name: format!("{} ({:?})", info.name, info.backend),
+            software_gpu: info.device_type == wgpu::DeviceType::Cpu,
+            lost,
+            egui_state,
+            egui_renderer,
+            vp_renderer,
+            vp_target,
+        })
+    }
 }
 
 pub struct KFlowApp {
@@ -165,15 +263,23 @@ pub struct KFlowApp {
     project: Project,
     undo_stack: Vec<Project>,
     redo_stack: Vec<Project>,
-    engine: SimulationEngine,
+    /// The solver; empty while `solver` works on a batch.
+    engine: EngineSlot,
+    solver: SolverWorker,
+    /// Consecutive batches that ended in a panic.
+    worker_failures: u32,
     summary: SimulationSummary,
+    /// Histories as of the last finished batch, for drawing while the engine is away.
+    shown_history: Vec<ResidualPoint>,
+    shown_probe_history: Vec<ProbeHistoryPoint>,
     view: ViewportSettings,
     camera: OrbitCamera,
     ui_state: UiState,
     cached_geom: Option<SceneGeometryBuffers>,
     /// Immediate static-geometry rebuild requested (user edits, view option changes).
     geom_dirty: bool,
-    last_visual_sync: Instant,
+    /// The grid was replaced: draw nothing until its geometry is ready.
+    scene_replaced: bool,
     /// Solver fields advanced; static geometry rebuild may be throttled while running.
     fields_dirty: bool,
     last_static_build: Instant,
@@ -185,8 +291,21 @@ pub struct KFlowApp {
     pending_undo_snapshot: Option<Project>,
     /// Visual animation clock [s]: advances by `real dt × playback speed` while animating.
     anim_clock: f32,
-    /// Fractional solver steps owed by the slowed-down (speed-synced) live stepping.
+    /// Fractional solver steps owed to the live run.
     step_accum: f32,
+    last_accum_at: Instant,
+    last_batch_at: Instant,
+    /// When the live run is due for its next batch.
+    next_batch_at: Option<Instant>,
+    /// Smoothed solver time per step [s] (0 = not measured yet).
+    secs_per_step: f32,
+    /// Steps requested by "step once" / frame stepping.
+    step_request: usize,
+    reset_avg_request: bool,
+    /// Fine steps of a requested focus refinement.
+    roi_request: Option<usize>,
+    /// The line profile needs resampling although nothing else changed.
+    rake_dirty: bool,
     /// Recorded field snapshots for slow-motion replay / frame stepping.
     recorder: FrameRecorder,
     /// Replay cursor (fractional recorded-frame index); `None` = live solver state.
@@ -206,6 +325,13 @@ pub struct KFlowApp {
     last_update_check_at: Instant,
     update_check_interval: Duration,
     pending_exit: bool,
+    /// The project as last saved, opened or loaded; anything else is unsaved work.
+    saved_project: Project,
+    /// File the project was last opened from or saved to.
+    project_path: Option<PathBuf>,
+    /// Updated program to start once the unsaved-changes question is answered.
+    relaunch: Option<PathBuf>,
+    window_title: String,
 }
 
 impl KFlowApp {
@@ -217,12 +343,13 @@ impl KFlowApp {
         let project = Project::default();
         let engine = SimulationEngine::new_cpu(&project);
         let summary = engine.summary(&project);
+        let solver = Self::spawn_solver(&proxy);
         let mut camera = OrbitCamera::default();
         camera.fit_bounds(project.domain.min, project.domain.max);
 
         let egui_ctx = egui::Context::default();
         install_fonts(&egui_ctx);
-        let palette = apply_theme(&egui_ctx, true);
+        let palette = apply_theme(&egui_ctx, saved_prefs.dark);
 
         let mut ui_state = UiState {
             auto_update_check: updater_prefs.auto_check_on_startup,
@@ -244,6 +371,7 @@ impl KFlowApp {
         };
 
         let undo_base = project.clone();
+        let saved_project = project.clone();
         let update_check_interval = Duration::from_secs(updater_prefs.check_interval_secs());
         let mut app = Self {
             proxy,
@@ -253,14 +381,18 @@ impl KFlowApp {
             project,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
-            engine,
+            engine: EngineSlot::new(engine),
+            solver,
+            worker_failures: 0,
             summary,
+            shown_history: Vec::new(),
+            shown_probe_history: Vec::new(),
             view: ViewportSettings::default(),
             camera,
             ui_state,
             cached_geom: None,
             geom_dirty: true,
-            last_visual_sync: Instant::now(),
+            scene_replaced: true,
             fields_dirty: false,
             last_static_build: Instant::now(),
             last_static_build_cost: Duration::ZERO,
@@ -269,6 +401,14 @@ impl KFlowApp {
             pending_undo_snapshot: None,
             anim_clock: 0.0,
             step_accum: 0.0,
+            last_accum_at: Instant::now(),
+            last_batch_at: Instant::now(),
+            next_batch_at: None,
+            secs_per_step: 0.0,
+            step_request: 0,
+            reset_avg_request: false,
+            roi_request: None,
+            rake_dirty: false,
             recorder: FrameRecorder::new(if cfg!(target_os = "android") {
                 48 << 20
             } else {
@@ -288,14 +428,29 @@ impl KFlowApp {
             last_update_check_at: Instant::now(),
             update_check_interval,
             pending_exit: false,
+            saved_project,
+            project_path: None,
+            relaunch: None,
+            window_title: String::new(),
         };
 
         app.saved_prefs.apply(&mut app.ui_state, &mut app.view);
+        app.say(
+            "프리셋이 준비되었습니다 — '원클릭 자동 해석' 또는 실시간 3D 유동을 확인하세요.",
+            "Preset ready — try one-click auto solve or watch the live 3D flow.",
+        );
         app.reset_recorder();
         if updater_prefs.auto_check_on_startup {
             app.start_update_check(true);
         }
         app
+    }
+
+    /// Without a window there is nothing to run: say why and quit instead of crashing.
+    fn fail_startup(&mut self, event_loop: &ActiveEventLoop, reason: &str) {
+        tracing::error!("cannot open the KFlow window: {reason}");
+        show_fatal_error(self.ui_state.lang.is_ko(), reason);
+        event_loop.exit();
     }
 
     /// Clears the replay timeline (new solver / reset) and records the initial state.
@@ -308,32 +463,379 @@ impl KFlowApp {
             .maybe_capture(self.engine.step_count(), self.engine.fields());
     }
 
-    /// Steps the live solver by `n` and refreshes summary, probes and the replay recording.
-    fn advance_solver(&mut self, n: usize) {
-        self.advance_solver_fast(n, true);
+    fn spawn_solver(proxy: &EventLoopProxy<UserWake>) -> SolverWorker {
+        let proxy = proxy.clone();
+        SolverWorker::spawn(move || {
+            let _ = proxy.send_event(UserWake::SolverBatch);
+        })
     }
 
-    fn advance_solver_fast(&mut self, n: usize, sync_visuals: bool) -> bool {
-        if n == 0 {
-            return false;
+    /// The window's device for the solver; none when it is a software rasteriser, on which the
+    /// compute shaders are much slower than the CPU solver.
+    fn shared_gpu(&self) -> Option<SharedGpu> {
+        self.gfx
+            .as_ref()
+            .filter(|g| !g.software_gpu)
+            .map(|g| (g.device.clone(), g.queue.clone(), g.adapter_name.clone()))
+    }
+
+    /// Shows a status message in the UI language.
+    fn say(&mut self, ko: impl Into<String>, en: impl Into<String>) {
+        self.ui_state.status_banner = if self.ui_state.lang.is_ko() {
+            ko.into()
+        } else {
+            en.into()
+        };
+    }
+
+    /// Waits for the running batch, so that the engine can be used directly.
+    fn settle(&mut self) {
+        if let Some(res) = self.solver.wait() {
+            self.finish_batch(res);
         }
-        if self.engine.step_n_fast(n, sync_visuals).is_none() {
-            return false;
+    }
+
+    /// Ends the running batch without using its result (the solver is about to be replaced).
+    fn discard_batch(&mut self) {
+        if self.ui_state.roi_running {
+            // A focus refinement can take many seconds: let it finish on its own
+            let fresh = Self::spawn_solver(&self.proxy);
+            std::mem::replace(&mut self.solver, fresh).abandon();
+            self.ui_state.roi_running = false;
+        } else if matches!(self.solver.wait(), Some(Err(WorkerLost))) {
+            self.solver = Self::spawn_solver(&self.proxy);
         }
-        self.last_visual_sync = Instant::now();
-        self.engine.record_probes(&self.project);
+    }
+
+    /// Takes a finished batch back and starts the next one when something is due.
+    fn pump_solver(&mut self) {
+        if let Some(res) = self.solver.poll() {
+            self.finish_batch(res);
+        }
+        self.start_batch();
+    }
+
+    /// Hands the engine to the solver thread when stepping or new geometry is due.
+    fn start_batch(&mut self) {
+        self.next_batch_at = None;
+        let now = Instant::now();
+        let since_accum = now.duration_since(self.last_accum_at).as_secs_f32();
+        if self.solver.busy()
+            || self.gfx.is_none()
+            || self.worker_failures >= MAX_WORKER_FAILURES
+        {
+            return;
+        }
+
+        let live = self.ui_state.running && !self.pending_rebuild && self.replay_pos.is_none();
+        let auto = self.ui_state.auto_solve_active();
+        let mut steps = std::mem::take(&mut self.step_request);
+        self.last_accum_at = now;
+        if live {
+            let budget = if self.geom_dirty {
+                EDIT_BATCH_SECS
+            } else if auto {
+                AUTO_BATCH_SECS
+            } else {
+                LIVE_BATCH_SECS
+            };
+            let max_steps = if self.secs_per_step > 0.0 {
+                (budget / self.secs_per_step).clamp(1.0, 512.0) as usize
+            } else {
+                self.ui_state.steps_per_frame.max(1)
+            };
+            if auto {
+                steps += max_steps;
+            } else {
+                let rate = if self.ui_state.sync_solver_speed {
+                    self.ui_state.playback_speed
+                } else {
+                    1.0
+                };
+                // "Steps per frame" refers to a 60 Hz display, whatever the real refresh rate is
+                let per_sec = self.ui_state.steps_per_frame.max(1) as f32 * 60.0 * rate;
+                self.step_accum =
+                    (self.step_accum + per_sec * since_accum).min(max_steps as f32 + 0.999);
+                let due = self.last_batch_at + MIN_BATCH_INTERVAL;
+                if now >= due && self.step_accum >= 1.0 {
+                    steps += self.step_accum as usize;
+                    self.step_accum = self.step_accum.fract();
+                } else {
+                    let missing = ((1.0 - self.step_accum) / per_sec).clamp(0.0, 1.0);
+                    self.next_batch_at = Some(due.max(now + Duration::from_secs_f32(missing)));
+                }
+            }
+        } else {
+            self.step_accum = 0.0;
+        }
+
+        let playing = self.ui_state.running && !self.pending_rebuild;
+        let fields_changed = self.fields_dirty || steps > 0;
+        let geometry_due = self.geom_dirty
+            || self.cached_geom.is_none()
+            || (fields_changed
+                && (!playing
+                    || self.last_static_build.elapsed() >= self.static_rebuild_interval(auto)));
+        let reset_averages = std::mem::take(&mut self.reset_avg_request);
+        let roi = self.roi_request.take();
+        let rake_wanted = self.rake_dirty || (self.ui_state.rake_show_3d && fields_changed);
+        if steps == 0 && !geometry_due && !reset_averages && roi.is_none() && !self.rake_dirty {
+            if fields_changed && playing {
+                let due = self.last_static_build + self.static_rebuild_interval(auto);
+                self.next_batch_at = Some(self.next_batch_at.map_or(due, |at| at.min(due)));
+            }
+            return;
+        }
+
+        let replay = self
+            .replay_pos
+            .filter(|_| geometry_due)
+            .and_then(|p| self.recorder.fields_at(p).cloned());
+        let rake = rake_wanted.then(|| self.rake_line());
+        self.sync_histories();
+        let shared_gpu = self.shared_gpu();
+        let Some(engine) = self.engine.take() else {
+            return;
+        };
+        self.ui_state.roi_running = roi.is_some();
+        self.solver.submit(BatchJob {
+            engine,
+            project: self.project.clone(),
+            view: self.view.clone(),
+            steps,
+            reset_averages,
+            roi: roi.map(|fine_steps| (fine_steps, shared_gpu)),
+            rake,
+            geometry: geometry_due.then_some(self.anim_clock),
+            replay,
+            capture_from_step: (steps > 0).then(|| self.recorder.next_due_step()),
+        });
+        self.last_batch_at = now;
+        self.rake_dirty = false;
+        if geometry_due {
+            self.geom_dirty = false;
+            self.fields_dirty = false;
+        } else {
+            self.fields_dirty |= fields_changed;
+        }
+    }
+
+    /// Applies everything a finished batch produced.
+    fn finish_batch(&mut self, res: Result<Box<BatchDone>, WorkerLost>) {
+        self.ui_state.roi_running = false;
+        let done = match res {
+            Ok(done) => *done,
+            Err(WorkerLost) => return self.recover_solver(),
+        };
+        self.engine.put(done.engine);
+        self.worker_failures = 0;
+        if done.steps > 0 {
+            let per_step = (done.step_time.as_secs_f32() / done.steps as f32).max(1e-7);
+            self.secs_per_step = if self.secs_per_step > 0.0 {
+                self.secs_per_step * 0.7 + per_step * 0.3
+            } else {
+                per_step
+            };
+            self.ui_state.steps_per_sec = 1.0 / self.secs_per_step;
+        }
+        if let Some(summary) = done.summary {
+            self.summary = summary;
+        }
+        if done.probe.is_some() && self.view.active_probe.is_some() {
+            self.ui_state.last_click_probe = done.probe;
+        }
+        if let Some(points) = done.rake {
+            self.ui_state.rake_points = points;
+        }
+        if let Some((step, fields)) = done.frame {
+            // Adding a frame can thin the timeline, which would move a replay in progress
+            if self.replay_pos.is_none() {
+                self.recorder.push(step, fields);
+            }
+        }
+        if let Some((geom, cost)) = done.geometry {
+            self.show_geometry(geom, cost);
+        }
+        self.sync_histories();
+        if self.engine.gpu_lost() {
+            self.recover_gpu_loss();
+            return;
+        }
+        if let Some(roi) = done.roi {
+            self.finish_roi_pass(roi);
+        }
+        if done.steps > 0 {
+            self.drive_auto_solve();
+        }
+    }
+
+    /// The solver thread died: start over from the initial state instead of taking the app down.
+    fn recover_solver(&mut self) {
+        self.worker_failures += 1;
+        self.solver = Self::spawn_solver(&self.proxy);
+        self.ui_state.running = false;
+        self.ui_state.auto_solve = None;
+        self.roi_request = None;
+        let failures = self.worker_failures;
+        self.rebuild_solver();
+        self.worker_failures = failures;
+        self.say(
+            "⚠ 해석 중 내부 오류가 발생해 초기 상태로 되돌렸습니다. 조건이나 격자를 바꿔 다시 실행해 주세요.",
+            "⚠ The solver hit an internal error and was reset. Change the setup or grid and run again.",
+        );
+    }
+
+    /// The graphics device is gone: continue on the CPU from the last known fields.
+    fn recover_gpu_loss(&mut self) {
+        let step = self.engine.step_count();
+        self.engine.move_to_cpu(&self.project);
+        self.secs_per_step = 0.0;
         self.summary = self.engine.summary(&self.project);
-        if let Some(ap) = self.view.active_probe {
-            self.ui_state.last_click_probe =
-                Some(probe_at_point(ap, self.engine.grid(), self.engine.fields()));
+        self.geom_dirty = true;
+        self.say(
+            format!("⚠ GPU 장치 연결이 끊겨 CPU 해석으로 전환했습니다 (Step {step}부터 계속)."),
+            format!("⚠ The GPU device was lost — continuing on the CPU from step {step}."),
+        );
+    }
+
+    /// Reopens the GPU for the existing window after a device loss.
+    fn recover_graphics(&mut self) {
+        let Some(old) = self.gfx.take() else {
+            return;
+        };
+        self.settle();
+        let window = old.window.clone();
+        // The old surface has to go before the window can get a new one
+        drop(old);
+        match GfxState::new(window, &self.egui_ctx) {
+            Ok(gfx) => {
+                gfx.window.request_redraw();
+                self.gfx = Some(gfx);
+                // The new renderer needs the whole font atlas again
+                install_fonts(&self.egui_ctx);
+            }
+            Err(e) => {
+                tracing::error!("could not reopen the GPU: {e}");
+                show_fatal_error(self.ui_state.lang.is_ko(), &e);
+                if self.project != self.saved_project {
+                    self.save_project_dialog();
+                }
+                self.pending_exit = true;
+            }
         }
-        if self.ui_state.rake_show_3d {
-            self.refresh_line_rake();
+    }
+
+    /// Copies what the solver appended to its histories since the last call.
+    fn sync_histories(&mut self) {
+        fn sync<T: Clone>(shown: &mut Vec<T>, live: &[T], step: impl Fn(&T) -> u64) {
+            let n = shown.len();
+            let continues = n > 0
+                && live.len() >= n
+                && step(&live[0]) == step(&shown[0])
+                && step(&live[n - 1]) == step(&shown[n - 1]);
+            if continues {
+                shown.extend_from_slice(&live[n..]);
+            } else {
+                shown.clear();
+                shown.extend_from_slice(live);
+            }
         }
-        self.recorder
-            .maybe_capture(self.engine.step_count(), self.engine.fields());
-        self.fields_dirty = true;
-        true
+        let Some(engine) = self.engine.get() else {
+            return;
+        };
+        sync(&mut self.shown_history, &engine.history, |p| p.step);
+        sync(&mut self.shown_probe_history, &engine.probe_history, |p| p.step);
+    }
+
+    fn show_geometry(&mut self, mut geom: SceneGeometryBuffers, cost: Duration) {
+        if let Some(prev) = &self.cached_geom {
+            geom.inherit_animation_state(prev);
+            geom.update_particles(self.anim_clock);
+        }
+        self.last_static_build_cost = cost;
+        self.last_static_build = Instant::now();
+        self.ui_state.field_min = geom.field_min;
+        self.ui_state.field_max = geom.field_max;
+        self.ui_state.peak_pos = geom.peak_pos;
+        self.ui_state.peak_value = geom.peak_value;
+        self.ui_state.geom_build_ms = cost.as_secs_f32() * 1000.0;
+        self.cached_geom = Some(geom);
+    }
+
+    /// Moves Auto-Solve through its phases and pauses a converged live run.
+    fn drive_auto_solve(&mut self) {
+        if self.ui_state.auto_solve_active() {
+            let auto = self.ui_state.auto_solve.as_mut().expect("active");
+            match auto.advance(&self.summary) {
+                AutoSolveEvent::None => {}
+                AutoSolveEvent::StartAveraging => self.reset_avg_request = true,
+                AutoSolveEvent::Finished => {
+                    self.ui_state.running = false;
+                    if self.project.domain.auto_focus_mesh && !self.project.domain.multiphase_vof {
+                        auto.phase = AutoSolvePhase::Refining;
+                        self.roi_request = Some(80);
+                    } else {
+                        self.complete_auto_solve();
+                    }
+                }
+            }
+        } else if self.ui_state.running
+            && self.project.domain.auto_stop_converged
+            && self.summary.converged
+        {
+            self.ui_state.running = false;
+            let step = self.summary.steps;
+            self.say(
+                format!("✅ 수렴 기준 도달 (Step {step}) — 자동 일시정지됨"),
+                format!("✅ Converged at step {step} — paused automatically"),
+            );
+        }
+    }
+
+    fn complete_auto_solve(&mut self) {
+        if let Some(auto) = self.ui_state.auto_solve.as_mut() {
+            auto.phase = AutoSolvePhase::Completed;
+        }
+        self.geom_dirty = true;
+        if self.ui_state.easy_mode {
+            self.ui_state.easy_step = EasyStep::ResultsCompare;
+        }
+        let (steps, conf) = (self.summary.steps, self.summary.confidence_pct);
+        let grade = self.summary.sign_off.grade.clone();
+        self.say(
+            format!("✅ 원클릭 자동 해석 완료 (Step {steps}, 신뢰도 {conf:.0}%, QA {grade})"),
+            format!("✅ Auto-Solve complete (Step {steps}, Confidence {conf:.0}%, QA {grade})"),
+        );
+    }
+
+    fn finish_roi_pass(&mut self, res: Option<RoiRefinementResult>) {
+        self.geom_dirty = true;
+        let ko = self.ui_state.lang.is_ko();
+        let info = res.map(|r| {
+            let ratio = if r.amr_levels_used >= 2 { "4:1" } else { "2:1" };
+            let [nx, ny, nz] = r.fine_dims;
+            let head = if ko {
+                format!("✓ {ratio} Lagrava 국소 정밀 격자 반영됨")
+            } else {
+                format!("✓ {ratio} Lagrava ROI Focus applied")
+            };
+            format!(
+                "{head} ({nx}×{ny}×{nz}, Δx = {:.2} mm, |u|_max = {:.2} m/s)",
+                r.fine_dx_mm, r.fine_max_speed_m_s
+            )
+        });
+        self.ui_state.last_roi_info = info.clone();
+        let auto = self.ui_state.auto_solve.as_ref();
+        if auto.is_some_and(|a| a.phase == AutoSolvePhase::Refining) {
+            self.complete_auto_solve();
+        } else if let Some(info) = info {
+            self.ui_state.status_banner = info;
+        } else {
+            self.say(
+                "ℹ 현재 도메인은 이미 충분히 조밀하거나 관심영역(ROI) 세분화 대상 부품이 없습니다.",
+                "ℹ Domain is already fine or has no sub-region parts for 2:1 ROI refinement.",
+            );
+        }
     }
 
     /// One frame back / forward through the recording (forward from live advances the solver).
@@ -348,7 +850,7 @@ impl KFlowApp {
                 Some(p) => (p.ceil() - 1.0).max(0.0),
                 None => {
                     // The newest frame usually *is* the live state: step to the one before it
-                    let last_is_live = self.recorder.last_step() == Some(self.engine.step_count());
+                    let last_is_live = self.recorder.last_step() == Some(self.summary.steps);
                     if last_is_live {
                         len.saturating_sub(2) as f32
                     } else {
@@ -361,7 +863,7 @@ impl KFlowApp {
         } else if let Some(p) = self.replay_pos {
             let next = p.floor() + 1.0;
             if next as usize >= len.saturating_sub(1)
-                && self.recorder.last_step() == Some(self.engine.step_count())
+                && self.recorder.last_step() == Some(self.summary.steps)
             {
                 self.replay_pos = None;
             } else {
@@ -370,8 +872,7 @@ impl KFlowApp {
             self.geom_dirty = true;
         } else {
             // Live: advance exactly one recording interval so the new state lands on the timeline
-            let n = self.recorder.interval().max(1) as usize;
-            self.advance_solver(n);
+            self.step_request += self.recorder.interval().max(1) as usize;
             self.geom_dirty = true;
         }
     }
@@ -399,26 +900,35 @@ impl KFlowApp {
     }
 
     fn rebuild_solver(&mut self) {
-        let shared_gpu = self
-            .gfx
-            .as_ref()
-            .map(|g| (g.device.clone(), g.queue.clone(), g.adapter_name.clone()));
-        self.engine = SimulationEngine::new(&self.project, shared_gpu);
-        self.summary = self.engine.summary(&self.project);
-        if self.ui_state.rake_show_3d {
-            self.refresh_line_rake();
-        } else {
-            self.view.active_rake = None;
-            self.ui_state.rake_points.clear();
-        }
-        self.geom_dirty = true;
-        self.pending_rebuild = false;
-        self.pending_undo_snapshot = None;
-        self.ui_state.last_roi_info = None;
+        self.discard_batch();
+        let engine = SimulationEngine::new(&self.project, self.shared_gpu());
+        self.summary = engine.summary(&self.project);
         self.ui_state.last_click_probe = self
             .view
             .active_probe
-            .map(|ap| probe_at_point(ap, self.engine.grid(), self.engine.fields()));
+            .map(|ap| probe_at_point(ap, engine.grid(), engine.fields()));
+        self.engine.put(engine);
+        self.worker_failures = 0;
+        self.secs_per_step = 0.0;
+        self.step_request = 0;
+        self.reset_avg_request = false;
+        self.roi_request = None;
+        self.shown_history.clear();
+        self.shown_probe_history.clear();
+        self.view.active_rake = None;
+        if self.ui_state.rake_show_3d {
+            self.refresh_line_rake();
+        } else {
+            self.ui_state.rake_points.clear();
+        }
+        self.geom_dirty = true;
+        self.scene_replaced = true;
+        self.pending_rebuild = false;
+        self.pending_undo_snapshot = None;
+        self.ui_state.last_roi_info = None;
+        if self.ui_state.auto_solve_active() {
+            self.ui_state.auto_solve = Some(AutoSolveState::new(&self.summary));
+        }
         self.sync_undo_base();
         self.reset_recorder();
     }
@@ -435,6 +945,8 @@ impl KFlowApp {
                 Ok((proj, ckpt)) => {
                     self.push_undo_snapshot(prev);
                     self.project = proj;
+                    self.saved_project = self.project.clone();
+                    self.project_path = Some(path.to_path_buf());
                     self.ui_state.opt_results.clear();
                     self.camera
                         .fit_bounds(self.project.domain.min, self.project.domain.max);
@@ -446,16 +958,19 @@ impl KFlowApp {
                         self.reset_recorder();
                         self.geom_dirty = true;
                         self.ui_state.running = false;
-                        self.ui_state.status_banner = format!(
-                            "💾 체크포인트 복원 완료 (Step {step}): {}",
-                            path.display()
+                        self.ui_state.auto_solve = None;
+                        self.say(
+                            format!("💾 체크포인트 복원 완료 (Step {step}): {}", path.display()),
+                            format!("💾 Checkpoint restored (step {step}): {}", path.display()),
                         );
                     } else {
-                        self.ui_state.status_banner =
-                            format!("프로젝트 열기 완료: {}", path.display());
+                        self.say(
+                            format!("프로젝트 열기 완료: {}", path.display()),
+                            format!("Project opened: {}", path.display()),
+                        );
                     }
                 }
-                Err(e) => self.ui_state.status_banner = format!("열기 실패: {e}"),
+                Err(e) => self.say(format!("열기 실패: {e}"), format!("Could not open: {e}")),
             }
         } else {
             match read_kreate_or_cad_file(path, None, 1) {
@@ -467,22 +982,26 @@ impl KFlowApp {
                         .unwrap_or("Imported Model")
                         .to_string();
                     self.project.preset_id = None;
-                    self.project.parts = parts;
-                    self.project.next_part_id = self.project.parts.len() as u64 + 1;
+                    self.project_path = None;
+                    self.project.replace_parts(parts);
                     self.project.fit_domain_around_parts(0.6, 1.4, 0.5);
+                    self.view.selected_part_id = None;
                     self.ui_state.opt_results.clear();
                     self.camera
                         .fit_bounds(self.project.domain.min, self.project.domain.max);
                     self.rebuild_solver();
                     self.ui_state.auto_solve = None;
                     self.ui_state.goal_wizard_open = true;
-                    self.ui_state.status_banner = format!(
-                        "CAD/Kreate 모델 가져오기 완료 ({}개 부품) — 목적별 자동 설정을 선택하세요: {}",
-                        self.project.parts.len(),
-                        path.display()
+                    let (n, file) = (self.project.parts.len(), path.display());
+                    self.say(
+                        format!("CAD/Kreate 모델 가져오기 완료 ({n}개 부품) — 목적별 자동 설정을 선택하세요: {file}"),
+                        format!("Imported {n} CAD/Kreate part(s) — pick a goal for the automatic setup: {file}"),
                     );
                 }
-                Err(e) => self.ui_state.status_banner = format!("모델 가져오기 실패: {e}"),
+                Err(e) => self.say(
+                    format!("모델 가져오기 실패: {e}"),
+                    format!("Could not import the model: {e}"),
+                ),
             }
         }
     }
@@ -497,6 +1016,8 @@ impl KFlowApp {
                         pushed_undo_this_frame = true;
                     }
                     self.project = preset_by_id(&id);
+                    self.saved_project = self.project.clone();
+                    self.project_path = None;
                     self.view.selected_part_id = None;
                     self.view.active_probe = None;
                     self.ui_state.last_click_probe = None;
@@ -529,7 +1050,9 @@ impl KFlowApp {
                     self.camera
                         .fit_bounds(self.project.domain.min, self.project.domain.max);
                     self.rebuild_solver();
-                    self.ui_state.status_banner = format!("프리셋 로드됨: {}", self.project.name);
+                    let ko = self.ui_state.lang.is_ko();
+                    let name = display_name(&self.project.name, ko).into_owned();
+                    self.say(format!("프리셋 로드됨: {name}"), format!("Preset loaded: {name}"));
                 }
                 UiAction::OpenFileDialog => {
                     #[cfg(not(target_os = "android"))]
@@ -549,32 +1072,25 @@ impl KFlowApp {
                     }
                     #[cfg(target_os = "android")]
                     {
-                        self.ui_state.status_banner =
-                            "Android에서는 앱 Documents 폴더 또는 Kreate 세션 연결을 사용해 주세요."
-                                .into();
+                        self.say(
+                            "Android에서는 앱 Documents 폴더 또는 Kreate 세션 연결을 사용해 주세요.",
+                            "On Android, use the app's Documents folder or a Kreate session.",
+                        );
                     }
                 }
                 UiAction::SaveProjectDialog => {
-                    #[cfg(not(target_os = "android"))]
-                    let path_opt = rfd::FileDialog::new()
-                        .set_file_name("simulation.kflow")
-                        .add_filter("KFlow Project", &["kflow"])
-                        .save_file();
-                    #[cfg(target_os = "android")]
-                    let path_opt = std::env::var_os("HOME")
-                        .map(|h| PathBuf::from(h).join("Documents/simulation.kflow"));
-
-                    if let Some(p) = path_opt {
-                        match save_checkpoint_file(&p, &self.project, &self.engine) {
-                            Ok(()) => {
-                                self.ui_state.status_banner = format!(
-                                    "💾 체크포인트 저장 완료 (Step {}): {}",
-                                    self.engine.step_count(),
-                                    p.display()
-                                );
-                            }
-                            Err(e) => self.ui_state.status_banner = format!("저장 실패: {e}"),
-                        }
+                    self.save_project_dialog();
+                }
+                UiAction::ResolveExit(choice) => {
+                    let leave = match choice {
+                        ExitChoice::Save => self.save_project_dialog(),
+                        ExitChoice::Discard => true,
+                        ExitChoice::Cancel => false,
+                    };
+                    self.ui_state.confirm_exit = false;
+                    let relaunch = self.relaunch.take();
+                    if leave {
+                        self.exit_now(relaunch);
                     }
                 }
                 UiAction::ExportDialog(ext) => {
@@ -588,6 +1104,7 @@ impl KFlowApp {
                         .map(|h| PathBuf::from(h).join(format!("Documents/kflow_result.{ext}")));
 
                     if let Some(p) = path_opt {
+                        self.settle();
                         let res = match ext {
                             "vti" => {
                                 let fluid = self.project.domain.fluid();
@@ -652,11 +1169,12 @@ impl KFlowApp {
                             .map_err(|e| e.to_string()),
                         };
                         match res {
-                            Ok(()) => {
-                                self.ui_state.status_banner =
-                                    format!("내보내기 완료: {}", p.display())
-                            }
-                            Err(e) => self.ui_state.status_banner = format!("내보내기 실패: {e}"),
+                            Ok(()) => self.say(
+                                format!("내보내기 완료: {}", p.display()),
+                                format!("Exported: {}", p.display()),
+                            ),
+                            Err(e) => self
+                                .say(format!("내보내기 실패: {e}"), format!("Export failed: {e}")),
                         }
                     }
                 }
@@ -666,10 +1184,14 @@ impl KFlowApp {
                     {
                         Ok((parts, msg)) => {
                             self.push_undo_snapshot(self.project.clone());
-                            self.project.name = "Kreate 실시간 연동 씬".into();
+                            self.project.name = if self.ui_state.lang.is_ko() {
+                                "Kreate 실시간 연동 씬".into()
+                            } else {
+                                "Live Kreate scene".into()
+                            };
                             self.project.preset_id = None;
-                            self.project.parts = parts;
-                            self.project.next_part_id = self.project.parts.len() as u64 + 1;
+                            self.project.replace_parts(parts);
+                            self.view.selected_part_id = None;
                             self.project.fit_domain_around_parts(0.6, 1.4, 0.5);
                             self.camera
                                 .fit_bounds(self.project.domain.min, self.project.domain.max);
@@ -684,6 +1206,7 @@ impl KFlowApp {
                     }
                 }
                 UiAction::KreateSendStreamlines => {
+                    self.settle();
                     let geom = build_scene_geometry(
                         &self.project,
                         self.engine.grid(),
@@ -708,14 +1231,21 @@ impl KFlowApp {
                     if self.kreate_session.is_some() {
                         self.kreate_session = None;
                         self.ui_state.kreate_session_active = false;
-                        self.ui_state.kreate_status = "Kreate 공동 편집 세션 연결 종료됨".into();
+                        self.ui_state.kreate_status = if self.ui_state.lang.is_ko() {
+                            "Kreate 공동 편집 세션 연결 종료됨".into()
+                        } else {
+                            "Left the Kreate co-editing session".into()
+                        };
                     } else {
                         let link = KreateSessionLink::new(
                             &self.ui_state.kreate_session_addr,
                             &self.ui_state.kreate_session_key,
                         );
-                        self.ui_state.kreate_status =
-                            format!("Kreate 세션({}) 접속 시도 중…", link.address());
+                        self.ui_state.kreate_status = if self.ui_state.lang.is_ko() {
+                            format!("Kreate 세션({}) 접속 시도 중…", link.address())
+                        } else {
+                            format!("Connecting to Kreate session {}…", link.address())
+                        };
                         self.kreate_session = Some(link);
                         self.ui_state.kreate_session_active = true;
                     }
@@ -773,7 +1303,7 @@ impl KFlowApp {
                 }
                 UiAction::StepOnce(n) => {
                     self.replay_pos = None;
-                    self.advance_solver(n);
+                    self.step_request += n;
                     self.geom_dirty = true;
                 }
                 UiAction::FrameStep(dir) => {
@@ -813,11 +1343,10 @@ impl KFlowApp {
                     self.view.selected_part_id = hit;
                     if let Some(pid) = hit {
                         if let Some(p) = self.project.parts.iter().find(|p| p.id == pid) {
-                            self.ui_state.status_banner = format!(
-                                "선택됨: {} ({})",
-                                p.name,
-                                p.role.summary_label(self.ui_state.lang.is_ko())
-                            );
+                            let role = p.role.summary_label(self.ui_state.lang.is_ko());
+                            let name = display_name(&p.name, self.ui_state.lang.is_ko());
+                            let label = format!("{name} ({role})");
+                            self.say(format!("선택됨: {label}"), format!("Selected: {label}"));
                         }
                     }
                     self.geom_dirty = true;
@@ -827,6 +1356,7 @@ impl KFlowApp {
                         self.camera
                             .pick_slice_point(uv, aspect, &self.project, &self.view)
                     {
+                        self.settle();
                         let pr = probe_at_point(pt, self.engine.grid(), self.engine.fields());
                         self.view.active_probe = Some(pt);
                         self.ui_state.status_banner = format!(
@@ -850,11 +1380,15 @@ impl KFlowApp {
                         }
                         let name = format!("P-{}", self.project.next_probe_id);
                         self.project.add_probe(&name, pt);
+                        self.settle();
                         self.engine.record_probes(&self.project);
                         self.summary = self.engine.summary(&self.project);
                         self.geom_dirty = true;
                         self.sync_undo_base();
-                        self.ui_state.status_banner = format!("📍 유동 센서 고정됨: {name}");
+                        self.say(
+                            format!("📍 유동 센서 고정됨: {name}"),
+                            format!("📍 Flow sensor pinned: {name}"),
+                        );
                     }
                 }
                 UiAction::AddCenterProbe => {
@@ -865,11 +1399,15 @@ impl KFlowApp {
                     let c = self.project.domain.center();
                     let name = format!("P-{}", self.project.next_probe_id);
                     self.project.add_probe(&name, c);
+                    self.settle();
                     self.engine.record_probes(&self.project);
                     self.summary = self.engine.summary(&self.project);
                     self.geom_dirty = true;
                     self.sync_undo_base();
-                    self.ui_state.status_banner = format!("📍 중심 유동 센서 추가됨: {name}");
+                    self.say(
+                        format!("📍 중심 유동 센서 추가됨: {name}"),
+                        format!("📍 Flow sensor added at the centre: {name}"),
+                    );
                 }
                 UiAction::RemoveProbe(id) => {
                     if !pushed_undo_this_frame {
@@ -877,6 +1415,7 @@ impl KFlowApp {
                         pushed_undo_this_frame = true;
                     }
                     self.project.probes.retain(|p| p.id != id);
+                    self.settle();
                     self.summary = self.engine.summary(&self.project);
                     self.geom_dirty = true;
                     self.sync_undo_base();
@@ -893,8 +1432,10 @@ impl KFlowApp {
                         .filter(|v| v.is_finite())
                         .collect();
                     if values.is_empty() {
-                        self.ui_state.status_banner =
-                            "스윕 값 형식 오류 (예: 1.0, 2.5, 4.5)".into();
+                        self.say(
+                            "스윕 값 형식 오류 (예: 1.0, 2.5, 4.5)",
+                            "Sweep values must be numbers separated by commas, e.g. 1.0, 2.5, 4.5",
+                        );
                     } else {
                         let base = self.project.clone();
                         let param = self.ui_state.sweep_param;
@@ -907,8 +1448,9 @@ impl KFlowApp {
                         self.worker_rx = Some(rx);
                         self.ui_state.worker_busy = Some("sweep");
                         self.ui_state.worker_progress = Some((0, total));
-                        self.ui_state.status_banner = format!(
-                            "⚡ 파라메트릭 스윕 백그라운드 실행 중… (0/{total})"
+                        self.say(
+                            format!("⚡ 파라메트릭 스윕 백그라운드 실행 중… (0/{total})"),
+                            format!("⚡ Parametric sweep running in the background… (0/{total})"),
                         );
                         std::thread::spawn(move || {
                             let rows = run_parametric_sweep_with_progress(
@@ -942,8 +1484,10 @@ impl KFlowApp {
                     self.worker_rx = Some(rx);
                     self.ui_state.worker_busy = Some("grid");
                     self.ui_state.worker_progress = Some((0, 3));
-                    self.ui_state.status_banner =
-                        "🔬 격자 독립성 검증(Fast→Standard→Fine) 백그라운드 실행 중…".into();
+                    self.say(
+                        "🔬 격자 독립성 검증(Fast→Standard→Fine) 백그라운드 실행 중…",
+                        "🔬 Grid-independence study (Fast→Standard→Fine) running in the background…",
+                    );
                     std::thread::spawn(move || {
                         let rows =
                             run_grid_independence_study(&base, steps, &cancel, |done, tot| {
@@ -957,7 +1501,7 @@ impl KFlowApp {
                 }
                 UiAction::CancelWorker => {
                     self.worker_cancel.store(true, Ordering::Relaxed);
-                    self.ui_state.status_banner = "⏹ 백그라운드 작업 취소 요청 중…".into();
+                    self.say("⏹ 백그라운드 작업 취소 요청 중…", "⏹ Cancelling the background job…");
                 }
                 UiAction::ExportSweepCsv => {
                     if !self.ui_state.sweep_results.is_empty() {
@@ -965,20 +1509,24 @@ impl KFlowApp {
                             self.ui_state.sweep_param,
                             &self.ui_state.sweep_results,
                         );
-                        self.save_csv_dialog("kflow_sweep.csv", &csv, "스윕 CSV");
+                        self.save_csv_dialog("kflow_sweep.csv", &csv, "스윕 CSV", "Sweep CSV");
                     }
                 }
                 UiAction::ExportGridStudyCsv => {
                     if !self.ui_state.grid_results.is_empty() {
                         let csv = export_grid_study_csv(&self.ui_state.grid_results);
-                        self.save_csv_dialog("kflow_grid_study.csv", &csv, "격자 검증 CSV");
+                        self.save_csv_dialog("kflow_grid_study.csv", &csv, "격자 검증 CSV", "Grid-study CSV");
                     }
                 }
                 UiAction::ExportProbeHistoryCsv => {
-                    if !self.engine.probe_history.is_empty() {
-                        let csv =
-                            export_probe_history_csv(&self.project, &self.engine.probe_history);
-                        self.save_csv_dialog("kflow_probe_history.csv", &csv, "센서 시계열 CSV");
+                    if !self.shown_probe_history.is_empty() {
+                        let csv = export_probe_history_csv(&self.project, &self.shown_probe_history);
+                        self.save_csv_dialog(
+                            "kflow_probe_history.csv",
+                            &csv,
+                            "센서 시계열 CSV",
+                            "Sensor time-series CSV",
+                        );
                     }
                 }
                 UiAction::FixMmToMeters => {
@@ -991,8 +1539,10 @@ impl KFlowApp {
                     self.camera
                         .fit_bounds(self.project.domain.min, self.project.domain.max);
                     self.rebuild_solver();
-                    self.ui_state.status_banner =
-                        "🔧 모든 CAD 부품을 mm → m (×0.001) 단위로 자동 보정했습니다.".into();
+                    self.say(
+                        "🔧 모든 CAD 부품을 mm → m (×0.001) 단위로 자동 보정했습니다.",
+                        "🔧 Rescaled every CAD part from mm to m (×0.001).",
+                    );
                 }
                 UiAction::FixExpandDomain => {
                     if !pushed_undo_this_frame {
@@ -1047,22 +1597,21 @@ impl KFlowApp {
                     self.rebuild_solver();
                     self.ui_state.goal_wizard_open = false;
                     self.ui_state.auto_solve =
-                        Some(AutoSolveState::new(0, self.project.domain.grid_preset));
+                        Some(AutoSolveState::new(&self.summary));
                     self.ui_state.running = true;
                     if self.ui_state.easy_mode {
                         self.ui_state.easy_step = EasyStep::FlowQuality;
                     }
                     let ko = self.ui_state.lang.is_ko();
                     self.ui_state.status_banner = if ko {
-                        format!("🪄 '{}' 자동 설정 적용 완료 — 원클릭 자동 해석을 시작합니다.", goal.label(true))
+                        format!("🎯 '{}' 자동 설정 적용 완료 — 원클릭 자동 해석을 시작합니다.", goal.label(true))
                     } else {
-                        format!("🪄 Applied '{}' auto-setup — starting 1-Click Auto-Solve.", goal.label(false))
+                        format!("🎯 Applied '{}' auto-setup — starting 1-Click Auto-Solve.", goal.label(false))
                     };
                 }
                 UiAction::StartAutoSolve => {
-                    let cur_step = self.engine.step_count();
-                    self.ui_state.auto_solve =
-                        Some(AutoSolveState::new(cur_step, self.project.domain.grid_preset));
+                    self.replay_pos = None;
+                    self.ui_state.auto_solve = Some(AutoSolveState::new(&self.summary));
                     self.ui_state.running = true;
                     self.ui_state.status_banner = if self.ui_state.lang.is_ko() {
                         "🚀 원클릭 자동 해석 시작 (워밍업 → 안정화 → 시간 평균화)…".into()
@@ -1085,16 +1634,18 @@ impl KFlowApp {
                         self.push_undo_snapshot(snap);
                         pushed_undo_this_frame = true;
                     }
+                    self.settle();
                     self.project.domain.grid_preset = next_grid;
-                    let shared_gpu = self
-                        .gfx
-                        .as_ref()
-                        .map(|g| (g.device.clone(), g.queue.clone(), g.adapter_name.clone()));
+                    let shared_gpu = self.shared_gpu();
                     self.engine.refine_with_warm_start(&self.project, shared_gpu);
                     self.summary = self.engine.summary(&self.project);
+                    self.secs_per_step = 0.0;
                     if self.ui_state.rake_show_3d {
                         self.refresh_line_rake();
                     }
+                    // The recorded frames belong to the old grid
+                    self.reset_recorder();
+                    self.sync_undo_base();
                     self.geom_dirty = true;
                     self.ui_state.running = true;
                     let ko = self.ui_state.lang.is_ko();
@@ -1194,14 +1745,7 @@ impl KFlowApp {
                         self.ui_state.status_banner = e;
                     }
                 }
-                UiAction::RelaunchUpdatedApp(exe_path) => match relaunch_binary(&exe_path) {
-                    Ok(()) => {
-                        self.pending_exit = true;
-                    }
-                    Err(e) => {
-                        self.ui_state.status_banner = e;
-                    }
-                },
+                UiAction::RelaunchUpdatedApp(exe_path) => self.request_exit(Some(exe_path)),
                 UiAction::InstallAndroidApk(apk_path) => {
                     match trigger_android_apk_install(&apk_path) {
                         Ok(()) => {
@@ -1232,11 +1776,8 @@ impl KFlowApp {
                     };
                 }
                 UiAction::ResetTimeAverages => {
-                    self.engine.reset_time_averages();
-                    self.summary = self.engine.summary(&self.project);
-                    if self.ui_state.rake_show_3d {
-                        self.refresh_line_rake();
-                    }
+                    self.reset_avg_request = true;
+                    self.rake_dirty |= self.ui_state.rake_show_3d;
                     self.geom_dirty = true;
                     self.ui_state.status_banner = if self.ui_state.lang.is_ko() {
                         "🔄 시간 평균(ū, p̄, u'_rms) 통계를 초기화했습니다.".into()
@@ -1251,7 +1792,7 @@ impl KFlowApp {
                 UiAction::ExportLineRakeCsv => {
                     if !self.ui_state.rake_points.is_empty() {
                         let csv = export_line_rake_csv(&self.ui_state.rake_points);
-                        self.save_csv_dialog("kflow_line_rake.csv", &csv, "라인 프로파일 CSV");
+                        self.save_csv_dialog("kflow_line_rake.csv", &csv, "라인 프로파일 CSV", "Line-profile CSV");
                     }
                 }
                 UiAction::ExportClientHtmlReport => {
@@ -1266,6 +1807,7 @@ impl KFlowApp {
                     });
 
                     if let Some(p) = path_opt {
+                        self.settle();
                         let ko = self.ui_state.lang.is_ko();
                         let shots = self.capture_studio_report_shots(ko);
                         let shot_refs: Vec<(&str, String)> =
@@ -1296,24 +1838,21 @@ impl KFlowApp {
                                 };
                             }
                             Err(e) => {
-                                self.ui_state.status_banner = format!("보고서 저장 실패: {e}");
+                                self.say(
+                                    format!("보고서 저장 실패: {e}"),
+                                    format!("Could not save the report: {e}"),
+                                );
                             }
                         }
                     }
                 }
                 UiAction::RunRoiFocusPass => {
-                    let ko = self.ui_state.lang.is_ko();
-                    if let Some(msg) = self.execute_roi_focus_pass(140, ko) {
-                        self.ui_state.status_banner = msg;
-                    } else {
-                        self.ui_state.status_banner = if ko {
-                            "ℹ 현재 도메인은 이미 충분히 조밀하거나 관심영역(ROI) 세분화 대상 부품이 없습니다."
-                                .into()
-                        } else {
-                            "ℹ Domain is already fine or has no sub-region parts for 2:1 ROI refinement."
-                                .into()
-                        };
-                    }
+                    self.replay_pos = None;
+                    self.roi_request = Some(140);
+                    self.say(
+                        "🔬 관심 영역(ROI)을 정밀 격자로 해석하는 중…",
+                        "🔬 Solving the region of interest on a fine grid…",
+                    );
                 }
                 UiAction::SnapCadPort {
                     port_index,
@@ -1407,7 +1946,7 @@ impl KFlowApp {
                             .fit_bounds(self.project.domain.min, self.project.domain.max);
                         self.rebuild_solver();
                         self.ui_state.auto_solve =
-                            Some(AutoSolveState::new(0, self.project.domain.grid_preset));
+                            Some(AutoSolveState::new(&self.summary));
                         self.ui_state.running = true;
                         self.ui_state.status_banner = if ko {
                             format!(
@@ -1424,35 +1963,6 @@ impl KFlowApp {
                 }
             }
         }
-    }
-
-    fn execute_roi_focus_pass(&mut self, steps: usize, ko: bool) -> Option<String> {
-        let shared_gpu = self
-            .gfx
-            .as_ref()
-            .map(|g| (g.device.clone(), g.queue.clone(), g.adapter_name.clone()));
-        let res = self
-            .engine
-            .run_roi_focus_pass(&self.project, steps, shared_gpu)?;
-        self.summary = self.engine.summary(&self.project);
-        if self.ui_state.rake_show_3d {
-            self.refresh_line_rake();
-        }
-        self.geom_dirty = true;
-        let ratio = if res.amr_levels_used >= 2 { "4:1" } else { "2:1" };
-        let info = if ko {
-            format!(
-                "✓ {ratio} Lagrava 국소 정밀 격자 반영됨 ({}×{}×{}, Δx = {:.2} mm, |u|_max = {:.2} m/s)",
-                res.fine_dims[0], res.fine_dims[1], res.fine_dims[2], res.fine_dx_mm, res.fine_max_speed_m_s
-            )
-        } else {
-            format!(
-                "✓ {ratio} Lagrava ROI Focus applied ({}×{}×{}, Δx = {:.2} mm, |u|_max = {:.2} m/s)",
-                res.fine_dims[0], res.fine_dims[1], res.fine_dims[2], res.fine_dx_mm, res.fine_max_speed_m_s
-            )
-        };
-        self.ui_state.last_roi_info = Some(info.clone());
-        Some(info)
     }
 
     fn capture_studio_report_shots(&self, ko: bool) -> Vec<(&'static str, String)> {
@@ -1584,25 +2094,22 @@ impl KFlowApp {
         shots
     }
 
-    fn refresh_line_rake(&mut self) {
-        let dmin = self.project.domain.min;
-        let dmax = self.project.domain.max;
+    /// World-space end points of the line profile.
+    fn rake_line(&self) -> ([f32; 3], [f32; 3]) {
+        let d = &self.project.domain;
         let to_world = |n: [f32; 3]| -> [f32; 3] {
-            [
-                dmin[0] + (dmax[0] - dmin[0]) * n[0].clamp(0.0, 1.0),
-                dmin[1] + (dmax[1] - dmin[1]) * n[1].clamp(0.0, 1.0),
-                dmin[2] + (dmax[2] - dmin[2]) * n[2].clamp(0.0, 1.0),
-            ]
+            std::array::from_fn(|k| d.min[k] + (d.max[k] - d.min[k]) * n[k].clamp(0.0, 1.0))
         };
-        let a = to_world(self.ui_state.rake_norm_a);
-        let b = to_world(self.ui_state.rake_norm_b);
-        self.view.active_rake = if self.ui_state.rake_show_3d {
-            Some((a, b))
-        } else {
-            None
-        };
-        self.ui_state.rake_points =
-            sample_line_rake(a, b, 64, self.engine.grid(), self.engine.fields());
+        (
+            to_world(self.ui_state.rake_norm_a),
+            to_world(self.ui_state.rake_norm_b),
+        )
+    }
+
+    /// Has the line profile sampled again along its current end points.
+    fn refresh_line_rake(&mut self) {
+        self.view.active_rake = self.ui_state.rake_show_3d.then(|| self.rake_line());
+        self.rake_dirty = true;
     }
 
     fn start_update_check(&mut self, silent: bool) {
@@ -1800,7 +2307,11 @@ impl KFlowApp {
                                         UpdateUiStatus::Available(release);
                                 } else {
                                     self.ui_state.update_status = UpdateUiStatus::Error(e.clone());
-                                    self.ui_state.status_banner = format!("업데이트 실패: {e}");
+                                    self.ui_state.status_banner = if self.ui_state.lang.is_ko() {
+                                        format!("업데이트 실패: {e}")
+                                    } else {
+                                        format!("Update failed: {e}")
+                                    };
                                 }
                             }
                         }
@@ -1825,7 +2336,90 @@ impl KFlowApp {
         }
     }
 
-    fn save_csv_dialog(&mut self, default_name: &str, csv: &str, label: &str) {
+    fn sync_window_title(&mut self) {
+        let ko = self.ui_state.lang.is_ko();
+        let title = format!(
+            "{} — KFlow {} {}",
+            display_name(&self.project.name, ko),
+            env!("CARGO_PKG_VERSION"),
+            if ko { "3D 유체 시뮬레이터" } else { "3D CFD" },
+        );
+        if title != self.window_title {
+            if let Some(g) = &self.gfx {
+                g.window.set_title(&title);
+                self.window_title = title;
+            }
+        }
+    }
+
+    /// Closes the window, or first asks about unsaved changes. A second request goes through, so
+    /// that the window can always be closed.
+    fn request_exit(&mut self, relaunch: Option<PathBuf>) {
+        if self.project == self.saved_project || self.ui_state.confirm_exit {
+            self.exit_now(relaunch);
+        } else {
+            self.relaunch = relaunch;
+            self.ui_state.confirm_exit = true;
+        }
+    }
+
+    fn exit_now(&mut self, relaunch: Option<PathBuf>) {
+        match relaunch.map(|exe| relaunch_binary(&exe)) {
+            Some(Err(e)) => self.ui_state.status_banner = e,
+            _ => self.pending_exit = true,
+        }
+    }
+
+    /// Asks where to save and saves; `false` when cancelled or failed.
+    fn save_project_dialog(&mut self) -> bool {
+        #[cfg(not(target_os = "android"))]
+        let path = {
+            let known = self.project_path.as_deref();
+            let name = known
+                .and_then(|p| p.file_name())
+                .map_or("simulation.kflow".into(), |n| n.to_string_lossy());
+            let mut dialog = rfd::FileDialog::new()
+                .set_file_name(name)
+                .add_filter("KFlow Project", &["kflow"]);
+            if let Some(dir) = known.and_then(|p| p.parent()) {
+                dialog = dialog.set_directory(dir);
+            }
+            dialog.save_file()
+        };
+        #[cfg(target_os = "android")]
+        let path = std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join("Documents/simulation.kflow"));
+
+        let Some(mut path) = path else { return false };
+        // Some file dialogs do not add the extension, without which the file would open as CAD
+        if path.extension().is_none() {
+            path.set_extension("kflow");
+        }
+        self.save_project(&path)
+    }
+
+    /// Writes project and solver state to `path` and reports the outcome.
+    fn save_project(&mut self, path: &std::path::Path) -> bool {
+        self.settle();
+        match save_checkpoint_file(path, &self.project, &self.engine) {
+            Ok(()) => {
+                self.saved_project = self.project.clone();
+                self.project_path = Some(path.to_path_buf());
+                let (step, file) = (self.summary.steps, path.display());
+                self.say(
+                    format!("💾 체크포인트 저장 완료 (Step {step}): {file}"),
+                    format!("💾 Checkpoint saved (step {step}): {file}"),
+                );
+                true
+            }
+            Err(e) => {
+                self.say(format!("저장 실패: {e}"), format!("Could not save: {e}"));
+                false
+            }
+        }
+    }
+
+    fn save_csv_dialog(&mut self, default_name: &str, csv: &str, label_ko: &str, label_en: &str) {
         #[cfg(not(target_os = "android"))]
         let path_opt = rfd::FileDialog::new()
             .set_file_name(default_name)
@@ -1836,40 +2430,63 @@ impl KFlowApp {
             .map(|h| PathBuf::from(h).join(format!("Documents/{default_name}")));
         if let Some(p) = path_opt {
             match std::fs::write(&p, csv) {
-                Ok(()) => {
-                    self.ui_state.status_banner = format!("{label} 저장 완료: {}", p.display());
-                }
-                Err(e) => {
-                    self.ui_state.status_banner = format!("저장 실패: {e}");
-                }
+                Ok(()) => self.say(
+                    format!("{label_ko} 저장 완료: {}", p.display()),
+                    format!("{label_en} saved: {}", p.display()),
+                ),
+                Err(e) => self.say(format!("저장 실패: {e}"), format!("Could not save: {e}")),
             }
         }
     }
 
     fn poll_worker(&mut self) {
         let mut finished = false;
+        let ko = self.ui_state.lang.is_ko();
         if let Some(rx) = &self.worker_rx {
-            while let Ok(msg) = rx.try_recv() {
+            loop {
+                let msg = match rx.try_recv() {
+                    Ok(msg) => msg,
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        // The job ended without a result (it panicked)
+                        if !finished {
+                            self.ui_state.status_banner = if ko {
+                                "⚠ 백그라운드 작업이 내부 오류로 중단되었습니다.".into()
+                            } else {
+                                "⚠ The background job stopped because of an internal error.".into()
+                            };
+                        }
+                        finished = true;
+                        break;
+                    }
+                };
                 match msg {
                     WorkerMessage::SweepProgress(done, total) => {
                         self.ui_state.worker_progress = Some((done, total));
-                        self.ui_state.status_banner =
-                            format!("⚡ 파라메트릭 스윕 실행 중… ({done}/{total})");
+                        self.ui_state.status_banner = if ko {
+                            format!("⚡ 파라메트릭 스윕 실행 중… ({done}/{total})")
+                        } else {
+                            format!("⚡ Parametric sweep running… ({done}/{total})")
+                        };
                     }
                     WorkerMessage::SweepDone { rows, cancelled } => {
                         let n = rows.len();
                         self.ui_state.sweep_results = rows;
-                        self.ui_state.status_banner = if cancelled {
-                            format!("⏹ 파라메트릭 스윕 취소됨 ({n}개 완료)")
-                        } else {
-                            format!("⚡ 파라메트릭 스윕 완료 ({n}개 설계점)")
+                        self.ui_state.status_banner = match (cancelled, ko) {
+                            (true, true) => format!("⏹ 파라메트릭 스윕 취소됨 ({n}개 완료)"),
+                            (true, false) => format!("⏹ Sweep cancelled ({n} points done)"),
+                            (false, true) => format!("⚡ 파라메트릭 스윕 완료 ({n}개 설계점)"),
+                            (false, false) => format!("⚡ Sweep complete ({n} design points)"),
                         };
                         finished = true;
                     }
                     WorkerMessage::GridProgress(done, total) => {
                         self.ui_state.worker_progress = Some((done, total));
-                        self.ui_state.status_banner =
-                            format!("🔬 격자 독립성 검증 진행 중… ({done}/{total})");
+                        self.ui_state.status_banner = if ko {
+                            format!("🔬 격자 독립성 검증 진행 중… ({done}/{total})")
+                        } else {
+                            format!("🔬 Grid-independence study running… ({done}/{total})")
+                        };
                     }
                     WorkerMessage::GridDone { rows, cancelled } => {
                         let gci_str = rows
@@ -1879,16 +2496,19 @@ impl KFlowApp {
                             .unwrap_or_default();
                         let n = rows.len();
                         self.ui_state.grid_results = rows;
-                        self.ui_state.status_banner = if cancelled {
-                            format!("⏹ 격자 검증 취소됨 ({n}/3 레벨 완료)")
-                        } else {
-                            format!("🔬 격자 독립성 검증 완료 ({n}단계{gci_str})")
+                        self.ui_state.status_banner = match (cancelled, ko) {
+                            (true, true) => format!("⏹ 격자 검증 취소됨 ({n}/3 레벨 완료)"),
+                            (true, false) => format!("⏹ Grid study cancelled ({n}/3 levels done)"),
+                            (false, true) => format!("🔬 격자 독립성 검증 완료 ({n}단계{gci_str})"),
+                            (false, false) => {
+                                format!("🔬 Grid-independence study complete ({n} levels{gci_str})")
+                            }
                         };
                         finished = true;
                     }
                     WorkerMessage::OptProgress(done, total) => {
                         self.ui_state.worker_progress = Some((done, total));
-                        self.ui_state.status_banner = if self.ui_state.lang.is_ko() {
+                        self.ui_state.status_banner = if ko {
                             format!("✨ 자동 설계 개선안 탐색 중… ({done}/{total})")
                         } else {
                             format!("✨ Auto-Design Optimizer running… ({done}/{total})")
@@ -1902,7 +2522,6 @@ impl KFlowApp {
                             .fold(0.0f32, f32::max);
                         let n = rows.iter().filter(|r| !r.is_baseline).count();
                         self.ui_state.opt_results = rows;
-                        let ko = self.ui_state.lang.is_ko();
                         self.ui_state.status_banner = if cancelled {
                             if ko {
                                 format!("⏹ 자동 설계 최적화 취소됨 ({n}개 대안 평가)")
@@ -1937,31 +2556,44 @@ impl KFlowApp {
             return;
         };
         let mut updated_parts = None;
+        let ko = self.ui_state.lang.is_ko();
         for ev in link.poll() {
             match ev {
                 SessionEvent::Joined { site, peers } => {
-                    self.ui_state.kreate_status =
-                        format!("Kreate 세션 참가 완료 (site {site}, 참여자 {peers}명)");
+                    self.ui_state.kreate_status = if ko {
+                        format!("Kreate 세션 참가 완료 (site {site}, 참여자 {peers}명)")
+                    } else {
+                        format!("Joined the Kreate session (site {site}, {peers} participants)")
+                    };
                 }
                 SessionEvent::WaitingForScene => {
-                    self.ui_state.kreate_status =
-                        "Kreate 세션이 열려 있으나 아직 씬이 없습니다. 대기 중…".into();
+                    self.ui_state.kreate_status = if ko {
+                        "Kreate 세션이 열려 있으나 아직 씬이 없습니다. 대기 중…".into()
+                    } else {
+                        "The Kreate session is open but has no scene yet. Waiting…".into()
+                    };
                 }
                 SessionEvent::SceneUpdated { part_count, edits } => {
-                    self.ui_state.kreate_status =
-                        format!("Kreate 실시간 동기화 완료 ({part_count}개 메시 · 편집 #{edits})");
+                    self.ui_state.kreate_status = if ko {
+                        format!("Kreate 실시간 동기화 완료 ({part_count}개 메시 · 편집 #{edits})")
+                    } else {
+                        format!("Kreate live sync done ({part_count} meshes · edit #{edits})")
+                    };
                     if let Ok(parts) = link.extract_parts(1) {
                         updated_parts = Some(parts);
                     }
                 }
                 SessionEvent::Offline(why) => {
-                    self.ui_state.kreate_status = format!("Kreate 세션 재연결 대기: {why}");
+                    self.ui_state.kreate_status = if ko {
+                        format!("Kreate 세션 재연결 대기: {why}")
+                    } else {
+                        format!("Waiting to reconnect to the Kreate session: {why}")
+                    };
                 }
             }
         }
         if let Some(parts) = updated_parts {
-            self.project.parts = parts;
-            self.project.next_part_id = self.project.parts.len() as u64 + 1;
+            self.project.replace_parts(parts);
             self.project.fit_domain_around_parts(0.6, 1.4, 0.5);
             self.rebuild_solver();
         }
@@ -1975,6 +2607,7 @@ impl KFlowApp {
         if pending.is_empty() {
             return;
         }
+        self.settle();
         for req in pending {
             let dev_pair = self.gfx.as_ref().map(|g| (g.device.clone(), g.queue.clone()));
             let capture_fn = |proj: &Project,
@@ -2016,24 +2649,27 @@ impl KFlowApp {
         self.sync_undo_base();
     }
 
-    /// Minimum interval between full static-geometry rebuilds while the solver is running.
-    /// Adapts to the measured build cost so large grids never starve the UI thread.
-    fn static_rebuild_interval(&self) -> Duration {
-        let adaptive = self.last_static_build_cost.mul_f32(1.6);
-        adaptive.clamp(Duration::from_millis(33), Duration::from_millis(250))
+    /// Minimum interval between full geometry rebuilds while the solver is running. Adapts to the
+    /// measured build cost so that large scenes leave the solver thread enough time to step.
+    fn static_rebuild_interval(&self, auto_solve: bool) -> Duration {
+        let (share, shortest) = if auto_solve { (6.0, 200) } else { (2.0, 33) };
+        self.last_static_build_cost
+            .mul_f32(share)
+            .clamp(Duration::from_millis(shortest), Duration::from_millis(600))
     }
 
+    /// `true` while the picture changes on every display refresh. Solver results and background
+    /// jobs wake the window themselves.
     fn wants_continuous_redraw(&self) -> bool {
         let animating = self.ui_state.animate_flow
-            && (self.view.show_streamlines
-                || self.cached_geom.as_ref().is_some_and(|g| {
-                    g.has_animated_particles() || g.has_animated_slice()
-                }));
-        self.ui_state.running
-            || animating
+            && self
+                .cached_geom
+                .as_ref()
+                .is_some_and(|g| g.has_animated_particles() || g.has_animated_slice());
+        let replaying = self.ui_state.running && self.replay_pos.is_some();
+        animating
+            || replaying
             || self.pending_rebuild
-            || self.fields_dirty
-            || self.worker_rx.is_some()
             || matches!(self.ui_state.update_status, UpdateUiStatus::Downloading { .. })
     }
 
@@ -2055,6 +2691,9 @@ impl KFlowApp {
             self.ui_state.frame_ms * 0.9 + ms * 0.1
         };
 
+        if self.gfx.as_ref().is_some_and(|g| g.lost.load(Ordering::Relaxed)) {
+            self.recover_graphics();
+        }
         self.poll_worker();
         self.poll_updater();
         self.poll_kreate_session();
@@ -2072,7 +2711,7 @@ impl KFlowApp {
             // Replay playback: walk the recording at the same pace the live solver would run
             let pos = self.replay_pos.unwrap_or(0.0);
             let gap = self.recorder.step_gap_at(pos) as f32;
-            let adv = self.ui_state.steps_per_frame.max(1) as f32 * speed / gap;
+            let adv = self.ui_state.steps_per_frame.max(1) as f32 * 60.0 * dt * speed / gap;
             let max = self.recorder.len().saturating_sub(1) as f32;
             let next = pos + adv;
             if next >= max {
@@ -2083,100 +2722,12 @@ impl KFlowApp {
                 self.replay_pos = Some(next);
                 self.fields_dirty = true;
             }
-        } else if self.ui_state.running && !self.pending_rebuild {
-            let auto_active = self
-                .ui_state
-                .auto_solve
-                .as_ref()
-                .is_some_and(|a| a.phase != AutoSolvePhase::Completed);
-            let rate = if !auto_active && self.ui_state.sync_solver_speed {
-                speed
-            } else {
-                1.0
-            };
-            self.step_accum += self.ui_state.steps_per_frame.max(1) as f32 * rate;
-            let steps = self.step_accum.floor().clamp(0.0, 256.0) as usize;
-            self.step_accum = (self.step_accum - steps as f32).clamp(0.0, 1.0);
-            let sync_now = !self.engine.is_gpu()
-                || self.project.domain.multiphase_vof
-                || self.last_visual_sync.elapsed().as_millis() >= 85
-                || auto_active;
-            if steps > 0 {
-                let t0 = Instant::now();
-                let synced = self.advance_solver_fast(steps, sync_now);
-                let secs = t0.elapsed().as_secs_f32().max(1e-6);
-                let s_rate = steps as f32 / secs;
-                self.ui_state.steps_per_sec = if self.ui_state.steps_per_sec <= 0.0 {
-                    s_rate
-                } else {
-                    self.ui_state.steps_per_sec * 0.85 + s_rate * 0.15
-                };
-                if synced {
-                    // Drive 1-Click Auto-Solve state machine: Warmup -> Stabilizing -> TimeAveraging -> Completed
-                    let mut auto_finished = false;
-                    let mut reset_avg_now = false;
-                    if let Some(auto) = self.ui_state.auto_solve.as_mut() {
-                        let cur = self.summary.steps;
-                        if cur < auto.warmup_target {
-                            auto.phase = AutoSolvePhase::Warmup;
-                        } else if cur < auto.stabilize_target && !self.summary.converged {
-                            auto.phase = AutoSolvePhase::Stabilizing;
-                        } else if cur < auto.avg_target {
-                            if !auto.washout_reset_done {
-                                auto.washout_reset_done = true;
-                                reset_avg_now = true;
-                            }
-                            auto.phase = AutoSolvePhase::TimeAveraging;
-                        } else {
-                            auto.phase = AutoSolvePhase::Completed;
-                            auto_finished = true;
-                        }
-                    }
-                    if reset_avg_now {
-                        self.engine.reset_time_averages();
-                    }
-                    if auto_finished {
-                        let ko = self.ui_state.lang.is_ko();
-                        if self.project.domain.auto_focus_mesh && !self.project.domain.multiphase_vof
-                        {
-                            let _ = self.execute_roi_focus_pass(80, ko);
-                        }
-                        self.summary = self.engine.summary(&self.project);
-                        self.ui_state.running = false;
-                        if self.ui_state.easy_mode {
-                            self.ui_state.easy_step = EasyStep::ResultsCompare;
-                        }
-                        self.ui_state.status_banner = if ko {
-                            format!(
-                                "✅ 원클릭 자동 해석 완료 (Step {}, 신뢰도 {:.0}%, QA {})",
-                                self.summary.steps,
-                                self.summary.confidence_pct,
-                                self.summary.sign_off.grade
-                            )
-                        } else {
-                            format!(
-                                "✅ Auto-Solve complete (Step {}, Confidence {:.0}%, QA {})",
-                                self.summary.steps,
-                                self.summary.confidence_pct,
-                                self.summary.sign_off.grade
-                            )
-                        };
-                    } else if !auto_active
-                        && self.project.domain.auto_stop_converged
-                        && self.summary.converged
-                    {
-                        self.ui_state.running = false;
-                        self.ui_state.status_banner = if self.ui_state.lang.is_ko() {
-                            format!(
-                                "✅ 수렴 기준 도달 (Step {}) — 자동 일시정지됨",
-                                self.summary.steps
-                            )
-                        } else {
-                            format!("✅ Converged at Step {} — auto-paused", self.summary.steps)
-                        };
-                    }
-                }
-            }
+        }
+        self.pump_solver();
+        if self.scene_replaced && self.gfx.is_some() {
+            // Never show the old scene from the new camera
+            self.settle();
+            self.scene_replaced = false;
         }
 
         // Skip all GPU work while minimized / zero-sized (avoids surface errors & wasted power),
@@ -2185,12 +2736,11 @@ impl KFlowApp {
             g.window.is_minimized() == Some(true) || g.config.width < 2 || g.config.height < 2
         });
         if minimized {
-            self.next_repaint_at = (self.ui_state.running || self.worker_rx.is_some())
-                .then(|| Instant::now() + Duration::from_millis(50));
+            // The solver keeps going: finished batches wake `user_event`
+            self.next_repaint_at = None;
             return;
         }
 
-        let rebuild_interval = self.static_rebuild_interval();
         let Some(gfx) = self.gfx.as_mut() else {
             return;
         };
@@ -2227,8 +2777,8 @@ impl KFlowApp {
                 &mut self.view,
                 &mut self.camera,
                 &self.summary,
-                &self.engine.history,
-                &self.engine.probe_history,
+                &self.shown_history,
+                &self.shown_probe_history,
                 gfx.vp_target.egui_id,
                 &mut actions,
             );
@@ -2251,41 +2801,8 @@ impl KFlowApp {
 
         // Streamline pulse phase (shader) and tracer clock both follow the playback-scaled clock
         let pulse_phase = self.anim_clock * 0.42;
-        let static_due = self.geom_dirty
-            || self.cached_geom.is_none()
-            || (self.fields_dirty
-                && (!self.ui_state.running
-                    || self.last_static_build.elapsed() >= rebuild_interval));
-        if static_due {
-            let t0 = Instant::now();
-            let replay_fields = match self.replay_pos {
-                Some(p) => self.recorder.fields_at(p),
-                None => None,
-            };
-            let fields = replay_fields.unwrap_or_else(|| self.engine.fields());
-            let mut geom = build_scene_geometry(
-                &self.project,
-                self.engine.grid(),
-                fields,
-                &self.view,
-                self.anim_clock,
-            );
-            if let Some(prev) = &self.cached_geom {
-                geom.inherit_animation_state(prev);
-                geom.update_particles(self.anim_clock);
-            }
-            self.last_static_build_cost = t0.elapsed();
-            self.last_static_build = Instant::now();
-            self.ui_state.field_min = geom.field_min;
-            self.ui_state.field_max = geom.field_max;
-            self.ui_state.peak_pos = geom.peak_pos;
-            self.ui_state.peak_value = geom.peak_value;
-            self.ui_state.geom_build_ms = self.last_static_build_cost.as_secs_f32() * 1000.0;
-            self.cached_geom = Some(geom);
-            self.geom_dirty = false;
-            self.fields_dirty = false;
-        } else if self.ui_state.animate_flow {
-            // Cheap path: only re-sample the animated comet tracers along cached streamlines
+        if self.ui_state.animate_flow {
+            // Only re-samples the animated comet tracers along the cached streamlines
             if let Some(geom) = self.cached_geom.as_mut() {
                 geom.update_particles(self.anim_clock);
             }
@@ -2392,6 +2909,9 @@ impl KFlowApp {
         if !actions.is_empty() {
             self.process_actions(actions, pointer_down);
         }
+        self.pump_solver();
+
+        self.sync_window_title();
 
         // Persist playback / visualization preferences once a drag has finished
         if !pointer_down {
@@ -2404,7 +2924,7 @@ impl KFlowApp {
 
         // Event-driven redraw: idle viewports no longer spin the GPU/CPU at full vsync.
         self.next_repaint_at = None;
-        if self.wants_continuous_redraw() || egui_delay.is_zero() || self.geom_dirty {
+        if self.wants_continuous_redraw() || egui_delay.is_zero() || self.scene_replaced {
             if let Some(g) = &self.gfx {
                 g.window.request_redraw();
             }
@@ -2428,99 +2948,33 @@ impl ApplicationHandler<UserWake> for KFlowApp {
             return;
         }
         let mut attrs = Window::default_attributes()
-            .with_title(format!(
-                "KFlow {} — 3D 유체 시뮬레이터 (CFD)",
-                env!("CARGO_PKG_VERSION")
-            ))
+            .with_title("KFlow")
             .with_inner_size(LogicalSize::new(1360.0, 840.0));
         if let Some(icon) = load_window_icon() {
             attrs = attrs.with_window_icon(Some(icon));
         }
-        let window = Arc::new(event_loop.create_window(attrs).expect("create window"));
-
-        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-        desc.backends = wgpu::Backends::PRIMARY;
-        let instance = wgpu::Instance::new(desc.with_env());
-        let surface = instance
-            .create_surface(window.clone())
-            .expect("create wgpu surface");
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: Some(&surface),
-            force_fallback_adapter: false,
-        }))
-        .expect("find suitable GPU/Vulkan adapter");
-
-        let info = adapter.get_info();
-        let adapter_name = format!("{} ({:?})", info.name, info.backend);
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("kflow device"),
-            required_features: wgpu::Features::empty(),
-            experimental_features: wgpu::ExperimentalFeatures::disabled(),
-            required_limits: adapter.limits(),
-            memory_hints: wgpu::MemoryHints::Performance,
-            ..Default::default()
-        }))
-        .expect("request wgpu device");
-
-        let device = Arc::new(device);
-        let queue = Arc::new(queue);
-        let size = window.inner_size();
-        let caps = surface.get_capabilities(&adapter);
-        let format = caps
-            .formats
-            .iter()
-            .copied()
-            .find(|f| f.is_srgb())
-            .unwrap_or(caps.formats[0]);
-        let config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            format,
-            width: size.width.max(1),
-            height: size.height.max(1),
-            present_mode: wgpu::PresentMode::AutoVsync,
-            alpha_mode: caps.alpha_modes[0],
-            view_formats: vec![],
-            desired_maximum_frame_latency: 2,
+        let window = match event_loop.create_window(attrs) {
+            Ok(w) => Arc::new(w),
+            Err(e) => return self.fail_startup(event_loop, &e.to_string()),
         };
-        surface.configure(&device, &config);
+        match GfxState::new(window.clone(), &self.egui_ctx) {
+            Ok(gfx) => self.gfx = Some(gfx),
+            Err(e) => return self.fail_startup(event_loop, &e),
+        }
 
-        let egui_state = egui_winit::State::new(
-            self.egui_ctx.clone(),
-            egui::ViewportId::ROOT,
-            &window,
-            Some(window.scale_factor() as f32),
-            None,
-            Some(device.limits().max_texture_dimension_2d as usize),
-        );
-        let mut egui_renderer =
-            egui_wgpu::Renderer::new(&device, format, egui_wgpu::RendererOptions::default());
-        let vp_renderer = ViewportRenderer::new(&device);
-        let vp_target = ViewportTarget::new(&device, &mut egui_renderer, 960, 640);
-
-        self.gfx = Some(GfxState {
-            window: window.clone(),
-            surface,
-            config,
-            device,
-            queue,
-            adapter_name,
-            egui_state,
-            egui_renderer,
-            vp_renderer,
-            vp_target,
-        });
-
-        // Upgrade solver to shared GPU compute device!
+        // Move the solver to the window's GPU
+        self.rebuild_solver();
         if let Some(p) = self.initial_file.take() {
             self.open_path(&p);
-        } else {
-            self.rebuild_solver();
         }
         window.request_redraw();
     }
 
-    fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: UserWake) {
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserWake) {
+        if matches!(event, UserWake::SolverBatch) {
+            // Keep the solver busy without waiting for the next display refresh
+            self.pump_solver();
+        }
         if let Some(g) = &self.gfx {
             g.window.request_redraw();
         }
@@ -2557,13 +3011,15 @@ impl ApplicationHandler<UserWake> for KFlowApp {
             other => other,
         };
 
-        match (repaint_wake, update_due_at) {
-            (Some(a), Some(b)) => event_loop.set_control_flow(ControlFlow::WaitUntil(a.min(b))),
-            (Some(a), None) | (None, Some(a)) => {
-                event_loop.set_control_flow(ControlFlow::WaitUntil(a))
-            }
-            (None, None) => event_loop.set_control_flow(ControlFlow::Wait),
+        if self.next_batch_at.is_some_and(|at| now >= at) {
+            self.pump_solver();
         }
+
+        let next = [repaint_wake, update_due_at, self.next_batch_at]
+            .into_iter()
+            .flatten()
+            .min();
+        event_loop.set_control_flow(next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
@@ -2574,7 +3030,14 @@ impl ApplicationHandler<UserWake> for KFlowApp {
             }
         }
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                self.request_exit(None);
+                if self.pending_exit {
+                    event_loop.exit();
+                } else if let Some(g) = &self.gfx {
+                    g.window.request_redraw();
+                }
+            }
             WindowEvent::Resized(new_size) => {
                 if let Some(gfx) = &mut self.gfx {
                     if new_size.width > 0 && new_size.height > 0 {
@@ -2606,6 +3069,25 @@ pub fn run_event_loop(event_loop: EventLoop<UserWake>, initial_file: Option<Path
     let proxy = event_loop.create_proxy();
     let mut app = KFlowApp::new(proxy, initial_file);
     let _ = event_loop.run_app(&mut app);
+}
+
+fn show_fatal_error(ko: bool, reason: &str) {
+    let text = if ko {
+        format!(
+            "3D 화면을 표시할 그래픽 장치를 열 수 없습니다.\n그래픽 드라이버를 최신 버전으로 업데이트한 뒤 다시 실행해 주세요.\n\n({reason})"
+        )
+    } else {
+        format!(
+            "KFlow could not open a graphics device for its 3D view.\nPlease update the graphics driver and start KFlow again.\n\n({reason})"
+        )
+    };
+    eprintln!("KFlow: {text}");
+    #[cfg(not(target_os = "android"))]
+    rfd::MessageDialog::new()
+        .set_level(rfd::MessageLevel::Error)
+        .set_title("KFlow")
+        .set_description(text)
+        .show();
 }
 
 fn open_html_in_browser(path: &std::path::Path) {

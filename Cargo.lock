@@ -1325,6 +1325,7 @@ dependencies = [
  "kflow-solver",
  "kflow-updater",
  "pollster",
+ "rayon",
  "rfd",
  "serde",
  "serde_json",

@@ -8,7 +8,7 @@
 
 use std::fmt::Write as _;
 
-use kflow_model::{FaceId, Language, Project};
+use kflow_model::{display_name, FaceId, Language, Project};
 
 use crate::{ProbeHistoryPoint, ResidualPoint, SafetyVerdict, SimulationSummary};
 
@@ -40,10 +40,11 @@ pub fn export_client_html_report(
 
     let mut html = String::with_capacity(48_000);
     let doc_lang = if ko { "ko" } else { "en" };
+    let name = esc_html(&display_name(&project.name, ko));
     let title = if ko {
-        format!("KFlow 3D CFD 엔지니어링 납품 보고서 — {}", project.name)
+        format!("KFlow 3D CFD 엔지니어링 납품 보고서 — {name}")
     } else {
-        format!("KFlow 3D CFD Engineering Report — {}", project.name)
+        format!("KFlow 3D CFD Engineering Report — {name}")
     };
 
     let _ = write!(
@@ -273,7 +274,7 @@ pub fn export_client_html_report(
   </div>
 "#,
         env!("CARGO_PKG_VERSION"),
-        esc_html(&project.name),
+        name,
         esc_html(project.category.label(ko)),
         esc_html(if ko { &fluid.name_ko } else { &fluid.name_en }),
         fluid.density,
@@ -563,9 +564,9 @@ pub fn export_client_html_report(
   </div>
 "#,
         if ko {
-            format!("기술 검증 부록 — {}", esc_html(&project.name))
+            format!("기술 검증 부록 — {name}")
         } else {
-            format!("Technical CFD Appendix — {}", esc_html(&project.name))
+            format!("Technical CFD Appendix — {name}")
         },
         if ko {
             "지배 방정식, 경계조건 명세, 수렴 이력·FFT 스펙트럼, 6자유도(6-DOF) 하중/열저항 및 다중 출구 유량 분배표"
@@ -684,7 +685,7 @@ pub fn export_client_html_report(
             let _ = writeln!(
                 html,
                 "    <tr><td>{}</td><td class=\"num\">{:.4}</td><td class=\"num\">({:.3}, {:.3}, {:.3})</td><td class=\"num\">({:.3}, {:.3}, {:.3})</td><td class=\"num\">({:.3}, {:.3}, {:.3})</td><td class=\"num\">{}</td></tr>",
-                esc_html(&p.name),
+                esc_html(&display_name(&p.name, ko)),
                 p.wetted_area_m2,
                 p.force_n[0],
                 p.force_n[1],

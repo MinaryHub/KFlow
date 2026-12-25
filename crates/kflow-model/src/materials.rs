@@ -300,8 +300,8 @@ pub fn builtin_thermal_presets() -> Vec<ThermalComponentPreset> {
         },
         ThermalComponentPreset {
             id: "occupant_100w",
-            name_ko: "🧍 실내 재실자 인체 발열 (100 W · 쾌적 36°C)",
-            name_en: "🧍 Indoor Human Occupant (100 W · 36°C)",
+            name_ko: "👤 실내 재실자 인체 발열 (100 W · 쾌적 36°C)",
+            name_en: "👤 Indoor Human Occupant (100 W · 36°C)",
             watts: 100.0,
             material_id: "concrete",
             max_safe_temp_c: 42.0,
