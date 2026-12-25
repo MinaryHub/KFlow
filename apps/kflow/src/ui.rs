@@ -1,6 +1,8 @@
 //! Beginner-friendly 6-step pure 3D Fluid Dynamics (CFD) workflow UI + Expert controls + Floating 3D Viewport HUD.
 
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
 
 use egui::{Align, Color32, CornerRadius, Frame, Layout, Margin, Rect, RichText, Sense, Stroke, Vec2};
 use kflow_model::{
@@ -19,6 +21,7 @@ use kflow_solver::{
 use kflow_updater::{InstallOutcome, ReleaseInfo, TargetPlatform, CURRENT_VERSION};
 
 use crate::theme::Palette;
+use crate::worker::RoiWatch;
 
 #[derive(Clone, Debug, Default)]
 pub enum UpdateUiStatus {
@@ -342,8 +345,9 @@ pub enum UiAction {
     ReplayLive,
     /// 1-Click Standalone Client-Ready HTML5 & Print-to-PDF Report with embedded 3D renders.
     ExportClientHtmlReport,
-    /// Coupled 2:1 Local ROI Auto-Focus Mesh Refinement pass around CAD parts & wake.
+    /// Solves the surroundings of the parts again on a 2:1 or 4:1 finer grid.
     RunRoiFocusPass,
+    CancelRoiFocusPass,
     /// 2-Click CAD Open Port Rim Cap Snapper (`is_inlet = true` -> SupplyFan, `false` -> ExhaustVent).
     SnapCadPort {
         port_index: usize,
@@ -417,7 +421,7 @@ pub struct UiState {
     pub wizard_quality: GridPreset,
     pub auto_solve: Option<AutoSolveState>,
     /// A focus refinement is being computed.
-    pub roi_running: bool,
+    pub roi_watch: Option<Arc<RoiWatch>>,
     pub baseline_a: Option<BaselineSnapshot>,
     pub kreate_session_addr: String,
     pub kreate_session_key: String,
@@ -544,7 +548,7 @@ impl Default for UiState {
             wizard_speed: SimulationGoal::WindTunnel.default_speed(),
             wizard_quality: GridPreset::Standard,
             auto_solve: None,
-            roi_running: false,
+            roi_watch: None,
             baseline_a: None,
             kreate_session_addr: "127.0.0.1:7878".into(),
             kreate_session_key: String::new(),
@@ -3458,7 +3462,7 @@ fn draw_update_modal(
                             format!("{:.1} MB", downloaded as f64 / (1024.0 * 1024.0)),
                         ),
                     };
-                    ui.add(egui::ProgressBar::new(frac).text(text).animate(true));
+                    progress_bar(ui, pal, frac, &text);
                     ui.add_space(6.0);
                     if ui
                         .button(
@@ -4389,13 +4393,13 @@ fn draw_step_fluid_domain(
         ui.horizontal(|ui| {
             ui.label(if ko { "국소 AMR 배율:" } else { "Local AMR Ratio:" });
             dirty |= ui
-                .selectable_value(&mut project.domain.amr_levels, 1, "2:1 (1-Level)")
+                .selectable_value(&mut project.domain.amr_levels, 1, if ko { "2:1 (1단계)" } else { "2:1 (1-Level)" })
                 .changed();
             dirty |= ui
                 .selectable_value(
                     &mut project.domain.amr_levels,
                     2,
-                    if ko { "4:1 (2-Level Lagrava)" } else { "4:1 (2-Level)" },
+                    if ko { "4:1 (2단계)" } else { "4:1 (2-Level)" },
                 )
                 .changed();
         });
@@ -5614,43 +5618,7 @@ fn draw_step_run_monitor(
     draw_auto_solve_widget(ui, pal, state, project, actions, ko);
     ui.add_space(6.0);
     draw_warm_start_widget(ui, pal, project, summary, actions, ko);
-    if !project.domain.multiphase_vof && summary.steps >= 10 {
-        ui.add_space(4.0);
-        let is_l2 = project.domain.amr_levels >= 2;
-        if ui
-            .add_sized(
-                [ui.available_width(), 28.0],
-                egui::Button::new(
-                    RichText::new(if is_l2 {
-                        if ko {
-                            "🔍 4:1 다단계 국소 격자 정밀 집중 실행 (Lagrava AMR)"
-                        } else {
-                            "🔍 Run 4:1 Multi-Level Lagrava AMR Refinement"
-                        }
-                    } else if ko {
-                        "🔍 2:1 국소 격자 정밀 집중 실행 (Lagrava AMR)"
-                    } else {
-                        "🔍 Run 2:1 Local Lagrava AMR Refinement"
-                    })
-                    .strong()
-                    .color(pal.accent),
-                )
-                .fill(pal.accent_soft)
-                .stroke(Stroke::new(1.0, pal.accent)),
-            )
-            .on_hover_text(if ko {
-                "응력 보존형 Lagrava 양방향 커플링으로 부품 근방·후류 관심영역(ROI)을 2:1 또는 4:1 초고밀도 중첩 격자로 정밀 재해석합니다"
-            } else {
-                "Stress-conserving Lagrava 2-way nested sub-grid refinement (2:1 or 4:1) around CAD surfaces & wake"
-            })
-            .clicked()
-        {
-            actions.push(UiAction::RunRoiFocusPass);
-        }
-        if let Some(info) = &state.last_roi_info {
-            ui.label(RichText::new(info).size(10.5).color(pal.safe));
-        }
-    }
+    draw_focus_refinement(ui, pal, state, project, summary, actions, ko);
     ui.add_space(6.0);
 
     card(ui, pal, if ko { "▶ 실시간 솔버 제어" } else { "▶ Live Solver Control" }, None, state, |ui, state| {
@@ -5840,6 +5808,7 @@ fn draw_auto_optimizer_card(
     ui: &mut egui::Ui,
     pal: Palette,
     state: &mut UiState,
+    project: &Project,
     actions: &mut Vec<UiAction>,
     ko: bool,
 ) {
@@ -5896,11 +5865,7 @@ fn draw_auto_optimizer_card(
                     } else {
                         0.0
                     };
-                    ui.add(
-                        egui::ProgressBar::new(frac)
-                            .text(format!("{done} / {total}"))
-                            .animate(true),
-                    );
+                    progress_bar(ui, pal, frac, &format!("{done} / {total}"));
                 }
             }
             if !state.opt_results.is_empty() {
@@ -5929,59 +5894,63 @@ fn draw_auto_optimizer_card(
                         .inner_margin(Margin::symmetric(8, 5))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            ui.horizontal(|ui| {
-                                let prefix = if cand.is_baseline {
-                                    "📌".to_string()
-                                } else {
-                                    format!("🏆 #{idx}")
-                                };
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{} {}",
-                                        prefix,
-                                        if ko { &cand.label_ko } else { &cand.label_en }
-                                    ))
-                                    .strong()
-                                    .size(11.5),
-                                );
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if !cand.is_baseline
-                                        && ui
-                                            .small_button(if ko { "적용 ▶" } else { "Apply ▶" })
-                                            .clicked()
-                                    {
-                                        actions.push(UiAction::ApplyDesignCandidate(idx));
-                                    }
-                                    if !cand.is_baseline {
-                                        ui.label(
-                                            RichText::new(if ko {
-                                                format!("개선 {:+.1}%", imp)
-                                            } else {
-                                                format!("{:+.1}%", imp)
-                                            })
-                                            .monospace()
-                                            .strong()
-                                            .size(11.0)
-                                            .color(col),
-                                        );
-                                    }
-                                });
-                            });
+                            let prefix = if cand.is_baseline {
+                                "📌".to_string()
+                            } else {
+                                format!("🏆 #{idx}")
+                            };
                             ui.label(
                                 RichText::new(format!(
-                                    "ΔP {:.1} Pa · T_max {:.1}°C · Dead {:.1}% · Cd {:.3}",
-                                    cand.pressure_drop_pa,
-                                    cand.max_temp_c,
-                                    cand.dead_zone_pct,
-                                    cand.drag_coeff_cd
+                                    "{prefix} {}",
+                                    if ko { &cand.label_ko } else { &cand.label_en }
+                                ))
+                                .strong()
+                                .size(11.5),
+                            );
+                            let about = if cand.steady { "" } else { "≈" };
+                            let temp = if project.domain.thermal_enabled {
+                                format!(" · T_max {:.1}°C", cand.max_temp_c)
+                            } else {
+                                String::new()
+                            };
+                            let dead = if ko { "정체" } else { "Dead" };
+                            ui.label(
+                                RichText::new(format!(
+                                    "{about}ΔP {:.1} Pa{temp} · {dead} {:.1}% · Cd {:.3}",
+                                    cand.pressure_drop_pa, cand.dead_zone_pct, cand.drag_coeff_cd
                                 ))
                                 .monospace()
                                 .size(10.5)
                                 .color(pal.text_muted),
                             );
+                            if cand.is_baseline {
+                                return;
+                            }
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(if ko {
+                                        format!("개선 {imp:+.1}%")
+                                    } else {
+                                        format!("Improvement {imp:+.1}%")
+                                    })
+                                    .monospace()
+                                    .strong()
+                                    .size(11.0)
+                                    .color(col),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui
+                                        .small_button(if ko { "적용 ▶" } else { "Apply ▶" })
+                                        .clicked()
+                                    {
+                                        actions.push(UiAction::ApplyDesignCandidate(idx));
+                                    }
+                                });
+                            });
                         });
                     ui.add_space(3.0);
                 }
+                unsteady_note(ui, pal, state.opt_results.iter().all(|r| r.steady), ko);
             }
         },
     );
@@ -6030,7 +5999,7 @@ fn draw_step_results(
                 if summary.drag_coeff_cd > 0.01 {
                     row(if ko { "공력 수준 비교" } else { "Aero Benchmark" }, cd_realworld_hint(summary.drag_coeff_cd, ko).to_string());
                 }
-                row(if ko { "공력 힘 (Fx / Fz)" } else { "Aero Force (Fx/Fz)" }, format!("{:.3} / {:.3} N", summary.aero_force_n[0], summary.aero_force_n[2]));
+                row(if ko { "항력 / 양력" } else { "Drag / Lift" }, format!("{:.3} / {:.3} N", summary.drag_force_n, summary.lift_force_n));
                 row("Reynolds (Re)", format!("{:.0}", summary.reynolds_number));
                 if summary.flow_coeff_cv > 0.01 {
                     row(
@@ -6266,37 +6235,41 @@ fn draw_step_results(
                     + p.moment_nm[1] * p.moment_nm[1]
                     + p.moment_nm[2] * p.moment_nm[2])
                     .sqrt();
+                let extra = if p.thermal_resistance_c_w > 1e-4 {
+                    format!(
+                        " · T {:.1}°C · R_th {:.2}°C/W",
+                        p.max_temp_c, p.thermal_resistance_c_w
+                    )
+                } else if project.domain.thermal_enabled {
+                    format!(" · T {:.1}°C", p.max_temp_c)
+                } else {
+                    format!(" · |M| {m_mag:.3} N·m")
+                };
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("●").color(pal.accent));
-                    ui.label(RichText::new(display_name(&p.name, ko)).strong().size(11.5));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let extra = if p.thermal_resistance_c_w > 1e-4 {
-                            format!(
-                                " · T {:.1}°C · R_th {:.2}°C/W",
-                                p.max_temp_c, p.thermal_resistance_c_w
-                            )
-                        } else if project.domain.thermal_enabled {
-                            format!(" · T {:.1}°C", p.max_temp_c)
-                        } else {
-                            format!(" · |M| {:.3} N·m", m_mag)
-                        };
-                        ui.label(
-                            RichText::new(format!(
-                                "Fx {:.3} N · Δp {:.1} Pa{}",
-                                p.force_n[0], p.peak_pressure_pa, extra
-                            ))
-                            .monospace()
-                            .size(10.8)
-                            .color(pal.text),
-                        );
-                    });
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(display_name(&p.name, ko)).strong().size(11.5),
+                        )
+                        .truncate(),
+                    );
                 });
+                ui.label(
+                    RichText::new(format!(
+                        "Fx {:.3} N · Δp {:.1} Pa{extra}",
+                        p.force_n[0], p.peak_pressure_pa
+                    ))
+                    .monospace()
+                    .size(10.8)
+                    .color(pal.text),
+                );
+                ui.add_space(3.0);
             }
         });
     }
 
     ui.add_space(6.0);
-    draw_auto_optimizer_card(ui, pal, state, actions, ko);
+    draw_auto_optimizer_card(ui, pal, state, project, actions, ko);
 
     ui.add_space(6.0);
     card(ui, pal, if ko { "⚡ 파라메트릭 설계 스윕 (A/B 비교)" } else { "⚡ Parametric Design Sweep" }, Some("sweep"), state, |ui, state| {
@@ -6363,11 +6336,7 @@ fn draw_step_results(
                 } else {
                     0.0
                 };
-                ui.add(
-                    egui::ProgressBar::new(frac)
-                        .text(format!("{done} / {total}"))
-                        .animate(true),
-                );
+                progress_bar(ui, pal, frac, &format!("{done} / {total}"));
             }
         }
         if !state.sweep_results.is_empty() {
@@ -6445,11 +6414,7 @@ fn draw_step_results(
                     } else {
                         0.0
                     };
-                    ui.add(
-                        egui::ProgressBar::new(frac)
-                            .text(format!("{done} / {total}"))
-                            .animate(true),
-                    );
+                    progress_bar(ui, pal, frac, &format!("{done} / {total}"));
                 }
             }
             if !state.grid_results.is_empty() {
@@ -8232,34 +8197,10 @@ fn draw_easy_sidebar(
 
             ui.add_space(6.0);
             draw_warm_start_widget(ui, pal, project, summary, actions, ko);
-            if !project.domain.multiphase_vof && summary.steps >= 10 {
-                ui.add_space(4.0);
-                if ui
-                    .add_sized(
-                        [ui.available_width(), 28.0],
-                        egui::Button::new(
-                            RichText::new(if ko {
-                                "🔍 부품 주변 2배 정밀 집중 해석 (2:1 ROI)"
-                            } else {
-                                "🔍 2:1 Local ROI Auto-Focus Pass"
-                            })
-                            .strong()
-                            .color(pal.accent),
-                        )
-                        .fill(pal.accent_soft)
-                        .stroke(Stroke::new(1.0, pal.accent)),
-                    )
-                    .clicked()
-                {
-                    actions.push(UiAction::RunRoiFocusPass);
-                }
-                if let Some(info) = &state.last_roi_info {
-                    ui.label(RichText::new(info).size(10.5).color(pal.safe));
-                }
-            }
+            draw_focus_refinement(ui, pal, state, project, summary, actions, ko);
 
             ui.add_space(6.0);
-            draw_auto_optimizer_card(ui, pal, state, actions, ko);
+            draw_auto_optimizer_card(ui, pal, state, project, actions, ko);
 
             ui.add_space(6.0);
             card(
@@ -8506,6 +8447,56 @@ fn draw_goal_wizard_modal(
     }
 }
 
+/// Button, progress and result of solving the surroundings of the parts on a finer grid.
+fn draw_focus_refinement(
+    ui: &mut egui::Ui,
+    pal: Palette,
+    state: &UiState,
+    project: &Project,
+    summary: &SimulationSummary,
+    actions: &mut Vec<UiAction>,
+    ko: bool,
+) {
+    if project.domain.multiphase_vof || summary.steps < 10 {
+        return;
+    }
+    ui.add_space(4.0);
+    if let Some(watch) = &state.roi_watch {
+        let p = watch.progress();
+        let label = if ko { "정밀 집중 해석" } else { "Focus refinement" };
+        progress_bar(ui, pal, p, &format!("{label} {:.0}%", p * 100.0));
+        if ui.small_button(if ko { "⏹ 중지" } else { "⏹ Stop" }).clicked() {
+            actions.push(UiAction::CancelRoiFocusPass);
+        }
+        // The solver thread does not wake the window until it is done
+        ui.ctx().request_repaint_after(Duration::from_millis(150));
+        return;
+    }
+    let ratio = if project.domain.amr_levels >= 2 { 4 } else { 2 };
+    let label = if ko {
+        format!("🔍 부품 주변 {ratio}배 정밀 집중 해석")
+    } else {
+        format!("🔍 Refine {ratio}× around the parts")
+    };
+    let button = egui::Button::new(RichText::new(label).strong().color(pal.accent))
+        .fill(pal.accent_soft)
+        .stroke(Stroke::new(1.0, pal.accent));
+    if ui
+        .add_sized([ui.available_width(), 28.0], button)
+        .on_hover_text(if ko {
+            "부품과 후류 주변만 촘촘한 격자로 정상 상태까지 다시 풀어 힘과 유속을 더 정확하게 구합니다.\n전체 유동이 정상 상태가 된 뒤에 실행하세요. 격자에 따라 몇 초에서 1분 정도 걸립니다."
+        } else {
+            "Solves only the surroundings and the wake of the parts again on a finer grid until the flow is steady, for more accurate forces and speeds.\nRun it once the whole flow is steady. Takes from seconds to about a minute."
+        })
+        .clicked()
+    {
+        actions.push(UiAction::RunRoiFocusPass);
+    }
+    if let Some(info) = &state.last_roi_info {
+        ui.label(RichText::new(info).size(10.5).color(pal.safe));
+    }
+}
+
 /// 1-Click Auto-Solve Hero Card (`Warmup → Stabilizing → TimeAveraging → Completed`).
 fn draw_auto_solve_widget(
     ui: &mut egui::Ui,
@@ -8515,7 +8506,15 @@ fn draw_auto_solve_widget(
     actions: &mut Vec<UiAction>,
     ko: bool,
 ) {
-    let active_phase = state.auto_solve.as_ref().map(|a| (a.phase, a.progress()));
+    let refining = state.roi_watch.as_ref().map(|w| w.progress());
+    let active_phase = state.auto_solve.as_ref().map(|a| match a.phase {
+        // The refinement counts from 0 again: it can take longer than everything before it
+        AutoSolvePhase::Refining => (a.phase, refining.unwrap_or(0.0)),
+        phase => (phase, a.progress()),
+    });
+    if refining.is_some() {
+        ui.ctx().request_repaint_after(Duration::from_millis(150));
+    }
     Frame::NONE
         .fill(pal.accent.gamma_multiply(0.12))
         .stroke(Stroke::new(1.2, pal.accent))
@@ -8545,11 +8544,7 @@ fn draw_auto_solve_widget(
                             pal.text
                         }),
                 );
-                ui.add(
-                    egui::ProgressBar::new(prog)
-                        .show_percentage()
-                        .animate(phase != AutoSolvePhase::Completed),
-                );
+                progress_bar(ui, pal, prog, &format!("{:.0}%", prog * 100.0));
                 ui.add_space(4.0);
                 if phase != AutoSolvePhase::Completed {
                     if ui
@@ -8939,6 +8934,38 @@ fn toolbar_button(
 }
 
 /// Thin vertical divider between toolbar groups.
+/// Progress bar whose text stays readable at every fill level.
+fn progress_bar(ui: &mut egui::Ui, pal: Palette, frac: f32, text: &str) {
+    let size = Vec2::new(ui.available_width(), 18.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
+    let radius = CornerRadius::same(5);
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        radius,
+        pal.bg_app,
+        Stroke::new(1.0, pal.border),
+        egui::StrokeKind::Inside,
+    );
+    let mut fill = rect;
+    fill.set_width(rect.width() * frac.clamp(0.0, 1.0));
+    painter
+        .with_clip_rect(fill.intersect(ui.clip_rect()))
+        .rect_filled(rect, radius, pal.accent.gamma_multiply(0.45));
+    painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        text,
+        egui::FontId::proportional(11.5),
+        pal.text,
+    );
+    resp.widget_info(|| {
+        let mut info = egui::WidgetInfo::labeled(egui::WidgetType::ProgressIndicator, true, text);
+        info.value = Some(frac as f64);
+        info
+    });
+}
+
 /// Upper limit of solver steps for each case of a study.
 fn step_limit_slider(ui: &mut egui::Ui, steps: &mut usize, ko: bool) {
     let hint = if ko {

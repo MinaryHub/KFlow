@@ -77,6 +77,21 @@ pub struct RoiRefinementResult {
     pub fine_max_temp_c: f32,
     #[serde(default)]
     pub amr_levels_used: u8,
+    /// The flow on the finer grid stopped changing before the step limit was reached.
+    #[serde(default)]
+    pub steady: bool,
+}
+
+/// Result of [`SimulationEngine::run_until_steady`].
+#[derive(Clone, Copy, Debug)]
+pub struct SettledFlow {
+    pub steps: usize,
+    /// The flow stopped changing before the step limit was reached. Otherwise the values below are
+    /// averages over the last half domain crossing.
+    pub steady: bool,
+    pub max_speed_m_s: f32,
+    pub pressure_drop_pa: f32,
+    pub force_n: [f32; 3],
 }
 
 enum ActiveBackend {
@@ -162,222 +177,137 @@ impl SimulationEngine {
         *self = next;
     }
 
-    /// Coupled 2-Way Multi-Level Lagrava AMR (`amr_levels = 1 -> 2:1`, `amr_levels = 2 -> 4:1`) Auto-Focus Refinement:
-    /// Advances synchronized 2-Way coarse ↔ fine sub-stepping cycles (`Δt_f = Δt_c / 2`) with Lagrava et al. (2012)
-    /// non-equilibrium stress-consistent interface transfer and 2×2×2 box-filtered restriction feedback into `self`,
-    /// followed by an optional nested Level-2 (`4:1`, `Δx_c / 4`) tight body-surface boundary-layer block!
+    /// Solves the surroundings of the parts again on a grid with half the cell size
+    /// (`amr_levels = 2`: also a tight box around them with a quarter of it).
+    ///
+    /// Velocity and pressure at the edge of the finer grid come from the present solution, which
+    /// should be steady. The finer flow is solved until it is steady as well, for at most
+    /// `max_steps` steps per level, and then copied back together with the forces on the parts.
+    /// `watch` receives the progress (0..1) and cancels by returning `false`; the solution then
+    /// stays as it was.
     pub fn run_roi_focus_pass(
         &mut self,
         project: &Project,
-        steps: usize,
+        max_steps: usize,
         shared_gpu: Option<(Arc<wgpu::Device>, Arc<wgpu::Queue>, String)>,
+        watch: &dyn Fn(f32) -> bool,
     ) -> Option<RoiRefinementResult> {
         if project.domain.multiphase_vof {
             return None;
         }
         let (roi_min, roi_max) = project.roi_focus_bounds()?;
         let coarse_dx = self.grid().dx;
-        let roi_span = (roi_max[0] - roi_min[0])
-            .max(roi_max[1] - roi_min[1])
-            .max(roi_max[2] - roi_min[2]);
+        let roi_span = (0..3).map(|k| roi_max[k] - roi_min[k]).fold(0.0, f32::max);
         if roi_span <= coarse_dx * 3.0 {
             return None;
         }
+        let two_levels = project.domain.amr_levels >= 2;
+        let share = if two_levels { 0.5 } else { 1.0 };
 
-        let Some((mut lvl1_backend, cut_faces_1, l1_dims, l1_dx)) = build_amr_level_solver(
+        let (mut inner, inner_project) = nested_engine(
             project,
             self.fields(),
-            project.domain.min,
-            project.domain.max,
-            roi_min,
-            roi_max,
-            (0.5 * coarse_dx).max(1e-5),
+            (roi_min, roi_max),
+            0.5 * coarse_dx,
             152,
             shared_gpu.clone(),
-        ) else {
-            return None;
-        };
-        if l1_dx >= coarse_dx * 0.92 {
+        )?;
+        if inner.grid().dx >= coarse_dx * 0.92 {
             return None;
         }
-
-        // Synchronized 2-Way coarse <-> Level-1 stepping (`Δt_1 ≈ 0.5 * Δt_c`)
-        let total_fine_steps = steps.max(40);
-        let cycles = 3usize;
-        let fine_per_cycle = (total_fine_steps / cycles).max(8);
-        let coarse_per_cycle = (fine_per_cycle / 2).max(4);
-
-        for cyc in 0..cycles {
-            if cyc > 0 {
-                self.step_n_fast(coarse_per_cycle, true);
-                match &mut lvl1_backend {
-                    ActiveBackend::Gpu(g) => g.update_amr_interface_from_coarse(
-                        self.fields(),
-                        cut_faces_1,
-                        project.domain.ambient_temp_c,
-                    ),
-                    ActiveBackend::Cpu(c) => c.update_amr_interface_from_coarse(
-                        self.fields(),
-                        cut_faces_1,
-                        project.domain.ambient_temp_c,
-                    ),
-                }
-            }
-            match &mut lvl1_backend {
-                ActiveBackend::Gpu(g) => {
-                    g.step_n(fine_per_cycle);
-                }
-                ActiveBackend::Cpu(c) => {
-                    c.step_n(fine_per_cycle);
-                }
-            }
-            let (l1_grid, l1_fields) = match &lvl1_backend {
-                ActiveBackend::Gpu(g) => (&g.grid, &g.fields),
-                ActiveBackend::Cpu(c) => (&c.grid, &c.fields),
-            };
-            let restricted =
-                box_filter_restrict_to_parent(self.grid(), self.fields(), l1_grid, l1_fields);
-            let cur_steps = self.step_count().max(64);
-            match &mut self.backend {
-                ActiveBackend::Gpu(g) => g.restore_state(restricted, cur_steps),
-                ActiveBackend::Cpu(c) => c.restore_state(restricted, cur_steps),
-            }
-        }
-
-        let mut deepest_dims = l1_dims;
-        let mut deepest_dx = l1_dx;
-        let mut amr_levels_used = 1u8;
-        let (mut fine_aero_force_n, mut fine_max_speed, mut fine_max_temp) = {
-            let (g, f) = match &lvl1_backend {
-                ActiveBackend::Gpu(g) => (&g.grid, &g.fields),
-                ActiveBackend::Cpu(c) => (&c.grid, &c.fields),
-            };
-            scan_amr_metrics(g, f, project.domain.ambient_temp_c)
-        };
-
-        // Optional Level-2 (`4:1`, `Δx ≈ 0.25 * Δx_coarse`) tight body-surface shell refinement!
-        if project.domain.amr_levels >= 2 {
-            if let Some((l2_min, l2_max)) = tight_surface_amr_bounds(project, roi_min, roi_max) {
-                let l1_fields_snap = match &lvl1_backend {
-                    ActiveBackend::Gpu(g) => g.fields.clone(),
-                    ActiveBackend::Cpu(c) => c.fields.clone(),
-                };
-                if let Some((mut lvl2_backend, cut_faces_2, l2_dims, l2_dx)) =
-                    build_amr_level_solver(
-                        project,
-                        &l1_fields_snap,
-                        roi_min,
-                        roi_max,
-                        l2_min,
-                        l2_max,
-                        (0.5 * l1_dx).max(1e-5),
-                        128,
-                        shared_gpu,
-                    )
-                {
-                    if l2_dx < l1_dx * 0.90 {
-                        let l2_cycles = 2usize;
-                        let l2_steps = (total_fine_steps / 2).max(20);
-                        for cyc in 0..l2_cycles {
-                            if cyc > 0 {
-                                match &mut lvl1_backend {
-                                    ActiveBackend::Gpu(g) => {
-                                        g.step_n((l2_steps / 2).max(6));
-                                    }
-                                    ActiveBackend::Cpu(c) => {
-                                        c.step_n((l2_steps / 2).max(6));
-                                    }
-                                }
-                                let l1_f = match &lvl1_backend {
-                                    ActiveBackend::Gpu(g) => &g.fields,
-                                    ActiveBackend::Cpu(c) => &c.fields,
-                                };
-                                match &mut lvl2_backend {
-                                    ActiveBackend::Gpu(g) => g.update_amr_interface_from_coarse(
-                                        l1_f,
-                                        cut_faces_2,
-                                        project.domain.ambient_temp_c,
-                                    ),
-                                    ActiveBackend::Cpu(c) => c.update_amr_interface_from_coarse(
-                                        l1_f,
-                                        cut_faces_2,
-                                        project.domain.ambient_temp_c,
-                                    ),
-                                }
-                            }
-                            match &mut lvl2_backend {
-                                ActiveBackend::Gpu(g) => {
-                                    g.step_n(l2_steps);
-                                }
-                                ActiveBackend::Cpu(c) => {
-                                    c.step_n(l2_steps);
-                                }
-                            }
-                            // 2-Way restrict Level-2 -> Level-1 -> Coarse!
-                            let (l2_grid, l2_fields) = match &lvl2_backend {
-                                ActiveBackend::Gpu(g) => (&g.grid, &g.fields),
-                                ActiveBackend::Cpu(c) => (&c.grid, &c.fields),
-                            };
-                            let l1_updated = {
-                                let (l1_g, l1_f) = match &lvl1_backend {
-                                    ActiveBackend::Gpu(g) => (&g.grid, &g.fields),
-                                    ActiveBackend::Cpu(c) => (&c.grid, &c.fields),
-                                };
-                                box_filter_restrict_to_parent(l1_g, l1_f, l2_grid, l2_fields)
-                            };
-                            match &mut lvl1_backend {
-                                ActiveBackend::Gpu(g) => g.restore_state(l1_updated, 96),
-                                ActiveBackend::Cpu(c) => c.restore_state(l1_updated, 96),
-                            }
-                        }
-
-                        let (l2_g, l2_f) = match &lvl2_backend {
-                            ActiveBackend::Gpu(g) => (&g.grid, &g.fields),
-                            ActiveBackend::Cpu(c) => (&c.grid, &c.fields),
-                        };
-                        let (f2, s2, t2) =
-                            scan_amr_metrics(l2_g, l2_f, project.domain.ambient_temp_c);
-                        if (f2[0] * f2[0] + f2[1] * f2[1] + f2[2] * f2[2]) > 1e-16 {
-                            fine_aero_force_n = f2;
-                        }
-                        fine_max_speed = fine_max_speed.max(s2);
-                        fine_max_temp = fine_max_temp.max(t2);
-                        deepest_dims = l2_dims;
-                        deepest_dx = l2_dx;
-                        amr_levels_used = 2;
-
-                        // Final restriction from updated Level-1 into global coarse solver
-                        let (l1_g, l1_f) = match &lvl1_backend {
-                            ActiveBackend::Gpu(g) => (&g.grid, &g.fields),
-                            ActiveBackend::Cpu(c) => (&c.grid, &c.fields),
-                        };
-                        let restricted =
-                            box_filter_restrict_to_parent(self.grid(), self.fields(), l1_g, l1_f);
-                        let cur_steps = self.step_count().max(64);
-                        match &mut self.backend {
-                            ActiveBackend::Gpu(g) => g.restore_state(restricted, cur_steps),
-                            ActiveBackend::Cpu(c) => c.restore_state(restricted, cur_steps),
-                        }
-                    }
-                }
-            }
-        }
-
-        match &mut self.backend {
-            ActiveBackend::Gpu(g) => g.fields.aero_force_n = fine_aero_force_n,
-            ActiveBackend::Cpu(c) => c.fields.aero_force_n = fine_aero_force_n,
-        }
-
-        Some(RoiRefinementResult {
+        let settled =
+            inner.run_until_steady(&inner_project, max_steps, &mut |p| watch(p * share))?;
+        let ambient = project.domain.ambient_temp_c;
+        let (peak, hot) = peak_speed_and_temperature(inner.grid(), inner.fields(), ambient);
+        let mut res = RoiRefinementResult {
             roi_min,
             roi_max,
             coarse_dx_mm: coarse_dx * 1000.0,
-            fine_dx_mm: deepest_dx * 1000.0,
-            fine_dims: deepest_dims,
-            fine_aero_force_n,
-            fine_max_speed_m_s: fine_max_speed,
-            fine_max_temp_c: fine_max_temp,
-            amr_levels_used,
+            fine_dx_mm: inner.grid().dx * 1000.0,
+            fine_dims: inner.grid().dims,
+            fine_aero_force_n: settled.force_n,
+            fine_max_speed_m_s: peak,
+            fine_max_temp_c: hot,
+            amr_levels_used: 1,
+            steady: settled.steady,
+        };
+        let mut inner_fields = inner.fields().clone();
+
+        let tight = tight_surface_amr_bounds(project, roi_min, roi_max).filter(|_| two_levels);
+        let tightest = tight.and_then(|bounds| {
+            let dx = inner.grid().dx;
+            nested_engine(&inner_project, &inner_fields, bounds, 0.5 * dx, 128, shared_gpu)
+                .filter(|(engine, _)| engine.grid().dx < dx * 0.90)
+        });
+        if let Some((mut engine, tight_project)) = tightest {
+            let settled = engine
+                .run_until_steady(&tight_project, max_steps, &mut |p| watch(0.5 + 0.5 * p))?;
+            let (peak, hot) = peak_speed_and_temperature(engine.grid(), engine.fields(), ambient);
+            res.fine_dx_mm = engine.grid().dx * 1000.0;
+            res.fine_dims = engine.grid().dims;
+            res.fine_aero_force_n = settled.force_n;
+            res.fine_max_speed_m_s = res.fine_max_speed_m_s.max(peak);
+            res.fine_max_temp_c = res.fine_max_temp_c.max(hot);
+            res.amr_levels_used = 2;
+            res.steady &= settled.steady;
+            let (grid, fields) = (engine.grid(), engine.fields());
+            inner_fields = box_filter_restrict_to_parent(inner.grid(), &inner_fields, grid, fields);
+        }
+
+        let mut fields =
+            box_filter_restrict_to_parent(self.grid(), self.fields(), inner.grid(), &inner_fields);
+        fields.aero_force_n = res.fine_aero_force_n;
+        let step = self.step_count();
+        match &mut self.backend {
+            ActiveBackend::Gpu(g) => g.restore_state(fields, step),
+            ActiveBackend::Cpu(c) => c.restore_state(fields, step),
+        }
+        Some(res)
+    }
+
+    /// Runs until the flow is steady, for at most `max_steps` steps. `watch` receives the progress
+    /// (0..1) and cancels by returning `false`.
+    pub fn run_until_steady(
+        &mut self,
+        project: &Project,
+        max_steps: usize,
+        watch: &mut dyn FnMut(f32) -> bool,
+    ) -> Option<SettledFlow> {
+        // Every look at the result is a read-back on the GPU
+        let batch = if self.is_gpu() { 40 } else { 20 };
+        let max_steps = max_steps.max(1);
+        let length = self.grid().dims.into_iter().max().unwrap_or(1) as f32 * self.scaling().dx;
+        let start_time = self.fields().sim_time_s;
+        let (mut steps, mut steady, mut crossings) = (0, false, 0.0f32);
+        // (peak speed, pressure drop, force) after every batch
+        let mut trace: Vec<(f32, f32, [f32; 3])> = Vec::new();
+        while steps < max_steps && !steady {
+            if !watch((steps as f32 / max_steps as f32).max(0.9 * crossings.min(1.0))) {
+                return None;
+            }
+            let n = (max_steps - steps).min(batch);
+            let pt = self.step_n(n);
+            steps += n;
+            trace.push((pt.max_speed_m_s, pt.pressure_drop_pa, self.fields().aero_force_n));
+            crossings = (self.fields().sim_time_s - start_time) * pt.max_speed_m_s / length;
+            steady = self.is_converged(project);
+        }
+        // Flows that keep fluctuating are averaged over their last half crossing
+        let span = if steady || project.domain.multiphase_vof || crossings < 1.0 {
+            1
+        } else {
+            (0.5 * trace.len() as f32 / crossings).ceil() as usize
+        };
+        let last = &trace[trace.len() - span.clamp(1, trace.len())..];
+        let mean = |f: &dyn Fn(&(f32, f32, [f32; 3])) -> f32| {
+            last.iter().map(f).sum::<f32>() / last.len() as f32
+        };
+        Some(SettledFlow {
+            steps,
+            steady,
+            max_speed_m_s: mean(&|t| t.0),
+            pressure_drop_pa: mean(&|t| t.1),
+            force_n: [0, 1, 2].map(|axis| mean(&|t| t.2[axis])),
         })
     }
 
@@ -636,109 +566,81 @@ fn auto_gpu_solver(
     GpuSolver::try_new_headless(project, grid.clone()).ok()
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_amr_level_solver(
+/// A solver for the box `(min, max)` inside the domain of `project` with about `target_dx` cells,
+/// whose boundary data come from `parent`, the solution on the coarser grid.
+fn nested_engine(
     project: &Project,
-    parent_fields: &MacroFields,
-    parent_min: [f32; 3],
-    parent_max: [f32; 3],
-    box_min: [f32; 3],
-    box_max: [f32; 3],
+    parent: &MacroFields,
+    (box_min, box_max): ([f32; 3], [f32; 3]),
     target_dx: f32,
     max_axis_cells: usize,
     shared_gpu: Option<(Arc<wgpu::Device>, Arc<wgpu::Queue>, String)>,
-) -> Option<(ActiveBackend, [bool; 6], [usize; 3], f32)> {
-    let span = (box_max[0] - box_min[0])
-        .max(box_max[1] - box_min[1])
-        .max(box_max[2] - box_min[2]);
+) -> Option<(SimulationEngine, Project)> {
+    let target_dx = target_dx.max(1e-5);
+    let size = [0, 1, 2].map(|k| box_max[k] - box_min[k]);
+    let span = size.into_iter().fold(0.0, f32::max);
     if span <= target_dx * 4.0 {
         return None;
     }
-    let fine_max_dim = ((span / target_dx).round() as usize).clamp(24, max_axis_cells);
-    let mut sub_proj = project.clone();
-    sub_proj.domain.min = box_min;
-    sub_proj.domain.max = box_max;
-    sub_proj.domain.grid_preset = GridPreset::Custom;
-    let f_nx = (((box_max[0] - box_min[0]) / span * fine_max_dim as f32).round() as usize)
-        .clamp(8, fine_max_dim);
-    let f_ny = (((box_max[1] - box_min[1]) / span * fine_max_dim as f32).round() as usize)
-        .clamp(8, fine_max_dim);
-    let f_nz = (((box_max[2] - box_min[2]) / span * fine_max_dim as f32).round() as usize)
-        .clamp(8, fine_max_dim);
-    sub_proj.domain.custom_cells = [f_nx, f_ny, f_nz];
-    sub_proj.domain.non_reflecting_outlet = true;
-    sub_proj.domain.outlet_sponge_cells = 0; // Interior AMR cut-planes use exact Latt-Chopard Non-Eq BCs without sponge
+    let most = ((span / target_dx).round() as usize).clamp(24, max_axis_cells);
+    let mut sub = project.clone();
+    sub.domain.min = box_min;
+    sub.domain.max = box_max;
+    sub.domain.grid_preset = GridPreset::Custom;
+    sub.domain.custom_cells =
+        size.map(|len| ((len / span * most as f32).round() as usize).clamp(8, most));
+    sub.domain.non_reflecting_outlet = true;
+    // The solution around the box already has the sponge and the gusts of the inlet in it
+    sub.domain.outlet_sponge_cells = 0;
+    sub.domain.inlet_turbulence_pct = 0.0;
 
-    let mut sub_grid = VoxelGrid::build(&sub_proj);
-    let prolonged = parent_fields.prolong_to_grid(&sub_grid, project.domain.ambient_temp_c);
-
+    let mut grid = VoxelGrid::build(&sub);
+    let mut fields = parent.prolong_to_grid(&grid, project.domain.ambient_temp_c);
+    fields.sim_time_s = 0.0;
+    // Faces inside the parent's domain; the others keep their own boundary condition
     let tol = 1.5 * target_dx;
-    let cut_faces = [
-        (box_min[0] - parent_min[0]).abs() > tol,
-        (box_max[0] - parent_max[0]).abs() > tol,
-        (box_min[1] - parent_min[1]).abs() > tol,
-        (box_max[1] - parent_max[1]).abs() > tol,
-        (box_min[2] - parent_min[2]).abs() > tol,
-        (box_max[2] - parent_max[2]).abs() > tol,
-    ];
-    let [rnx, rny, rnz] = sub_grid.dims;
-    for iz in 0..rnz {
-        for iy in 0..rny {
-            for ix in 0..rnx {
-                let mut inward: Option<[f32; 3]> = None;
-                if ix == 0 && cut_faces[0] {
-                    inward = Some([1.0, 0.0, 0.0]);
-                } else if ix + 1 == rnx && cut_faces[1] {
-                    inward = Some([-1.0, 0.0, 0.0]);
-                } else if iy == 0 && cut_faces[2] {
-                    inward = Some([0.0, 1.0, 0.0]);
-                } else if iy + 1 == rny && cut_faces[3] {
-                    inward = Some([0.0, -1.0, 0.0]);
-                } else if iz == 0 && cut_faces[4] {
-                    inward = Some([0.0, 0.0, 1.0]);
-                } else if iz + 1 == rnz && cut_faces[5] {
-                    inward = Some([0.0, 0.0, -1.0]);
-                }
-                let Some(n_in) = inward else {
-                    continue;
-                };
-                let idx = sub_grid.idx(ix, iy, iz);
-                if sub_grid.part_index[idx] != u16::MAX {
-                    continue;
-                }
-                let vc = prolonged.velocity[idx];
-                let vn = vc[0] * n_in[0] + vc[1] * n_in[1] + vc[2] * n_in[2];
-                if vn >= -0.02 {
-                    sub_grid.cell_type[idx] = CELL_INLET;
-                    sub_grid.prescribed_vel[idx] = vc;
-                    sub_grid.thermal_mode[idx] = THERMAL_MODE_FLUID;
-                } else {
-                    sub_grid.cell_type[idx] = CELL_OUTLET;
-                    sub_grid.outlet_gauge_pa[idx] = prolonged.pressure_pa[idx];
-                    sub_grid.thermal_mode[idx] = THERMAL_MODE_FLUID;
+    let cut = [0, 1, 2].map(|k| {
+        let outer = &project.domain;
+        [(box_min[k] - outer.min[k]).abs() > tol, (box_max[k] - outer.max[k]).abs() > tol]
+    });
+    grid.nested = true;
+    let dims = grid.dims;
+    for iz in 0..dims[2] {
+        for iy in 0..dims[1] {
+            for ix in 0..dims[0] {
+                let at = [ix, iy, iz];
+                let on_cut = (0..3)
+                    .any(|k| (at[k] == 0 && cut[k][0]) || (at[k] + 1 == dims[k] && cut[k][1]));
+                let i = grid.idx(ix, iy, iz);
+                if on_cut && grid.part_index[i] == u16::MAX {
+                    grid.cell_type[i] = CELL_INLET;
+                    grid.prescribed_vel[i] = fields.velocity[i];
+                    grid.thermal_mode[i] = THERMAL_MODE_FLUID;
                 }
             }
         }
     }
 
-    let dims = sub_grid.dims;
-    let dx = sub_grid.dx;
-    let backend = if project.domain.backend_pref == SolverBackendPref::AutoGpu {
-        if let Some(mut gpu) = auto_gpu_solver(&sub_proj, &sub_grid, shared_gpu) {
-            gpu.restore_state(prolonged, 64);
-            ActiveBackend::Gpu(Box::new(gpu))
-        } else {
-            let mut cpu = CpuSolver::new(&sub_proj, sub_grid);
-            cpu.restore_state(prolonged, 64);
-            ActiveBackend::Cpu(Box::new(cpu))
-        }
+    // Past the ramp-up of the inlets
+    const STEP: u64 = 64;
+    let gpu = (project.domain.backend_pref == SolverBackendPref::AutoGpu)
+        .then(|| auto_gpu_solver(&sub, &grid, shared_gpu))
+        .flatten();
+    let backend = if let Some(mut gpu) = gpu {
+        gpu.restore_state(fields, STEP);
+        ActiveBackend::Gpu(Box::new(gpu))
     } else {
-        let mut cpu = CpuSolver::new(&sub_proj, sub_grid);
-        cpu.restore_state(prolonged, 64);
+        let mut cpu = CpuSolver::new(&sub, grid);
+        cpu.restore_state(fields, STEP);
         ActiveBackend::Cpu(Box::new(cpu))
     };
-
-    Some((backend, cut_faces, dims, dx))
+    let engine = SimulationEngine {
+        backend,
+        backend_label: String::new(),
+        history: Vec::new(),
+        probe_history: Vec::new(),
+    };
+    Some((engine, sub))
 }
 
 /// 2×2×2 Box-Filtered Lagrava Restriction from a fine AMR block back into its parent grid.
@@ -895,7 +797,7 @@ fn tight_surface_amr_bounds(
     }
 }
 
-fn scan_amr_metrics(grid: &VoxelGrid, fields: &MacroFields, amb_temp: f32) -> ([f32; 3], f32, f32) {
+fn peak_speed_and_temperature(grid: &VoxelGrid, fields: &MacroFields, amb_temp: f32) -> (f32, f32) {
     let mut max_sp = 0.0f32;
     let mut max_t = amb_temp;
     for (i, &ct) in grid.cell_type.iter().enumerate() {
@@ -907,5 +809,5 @@ fn scan_amr_metrics(grid: &VoxelGrid, fields: &MacroFields, amb_temp: f32) -> ([
             max_t = max_t.max(fields.temperature_c[i]);
         }
     }
-    (fields.aero_force_n, max_sp, max_t)
+    (max_sp, max_t)
 }

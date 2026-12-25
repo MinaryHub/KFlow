@@ -1,6 +1,9 @@
 use std::sync::atomic::AtomicBool;
 
-use kflow_model::{preset_by_id, FaceBoundary, GridPreset, PartRole, PartShape, SolverBackendPref};
+use kflow_model::{
+    preset_by_id, FaceBoundary, FlowDirection, GridPreset, PartRole, PartShape, Project,
+    SimulationGoal, SolverBackendPref,
+};
 use kflow_solver::{
     export_sweep_csv, load_checkpoint_bytes, run_grid_independence_study, run_parametric_sweep,
     save_checkpoint_bytes, CpuSolver, GpuSolver, SimulationEngine, SweepParam, VoxelGrid,
@@ -737,7 +740,7 @@ fn test_coupled_2_to_1_roi_auto_focus_refinement() {
     let coarse_dx_mm = sim.grid().dx * 1000.0;
 
     let roi = sim
-        .run_roi_focus_pass(&proj, 45, None)
+        .run_roi_focus_pass(&proj, 45, None, &|_| true)
         .expect("2:1 ROI Auto-Focus pass should succeed around wind-tunnel obstacle");
     assert!(
         roi.fine_dx_mm < coarse_dx_mm * 0.70,
@@ -752,6 +755,83 @@ fn test_coupled_2_to_1_roi_auto_focus_refinement() {
     );
     let sum = sim.summary(&proj);
     assert!(sum.max_velocity_m_s.is_finite() && sum.aero_force_n[0].is_finite());
+}
+
+/// The refinement must improve a steady solution, not replace it by a start-up transient or let the
+/// flow at the edges of the fine grid run away (this once reported 66 m/s in a 15 m/s wind tunnel).
+#[test]
+fn test_focus_refinement_is_steady_and_agrees_on_cpu_and_gpu() {
+    let mut proj = preset_by_id("wind_tunnel");
+    proj.domain.grid_preset = GridPreset::Fast;
+    let mut sim = SimulationEngine::new_cpu(&proj);
+    let coarse = sim.run_until_steady(&proj, 4000, &mut |_| true).expect("not cancelled");
+    assert!(coarse.steady);
+    let before = sim.fields().clone();
+
+    // Cancelling leaves the solution alone
+    assert!(sim.run_roi_focus_pass(&proj, 4000, None, &|p| p < 0.2).is_none());
+    assert_eq!(sim.fields().velocity, before.velocity);
+
+    let roi = sim.run_roi_focus_pass(&proj, 4000, None, &|_| true).expect("has parts");
+    assert!(roi.steady && roi.fine_dx_mm < 0.55 * roi.coarse_dx_mm);
+    let peak = roi.fine_max_speed_m_s;
+    assert!(
+        peak < 1.2 * coarse.max_speed_m_s && peak > 0.8 * coarse.max_speed_m_s,
+        "peak speed {peak:.1} m/s on the fine grid, {:.1} m/s before",
+        coarse.max_speed_m_s
+    );
+    // A grid of 35 mm cells everywhere gives 25.6 N drag and 23.4 N lift, the coarse one -7.6 N lift
+    let sum = sim.summary(&proj);
+    assert!((sum.drag_force_n - 25.6).abs() < 4.0, "drag {:.1} N", sum.drag_force_n);
+    assert!((sum.lift_force_n - 23.4).abs() < 6.0, "lift {:.1} N", sum.lift_force_n);
+
+    let grid = VoxelGrid::build(&proj);
+    if let Ok(gpu) = GpuSolver::try_new_headless(&proj, grid) {
+        let mut twin = SimulationEngine::new_cpu(&proj);
+        twin.step_n(200);
+        let mut cpu = SimulationEngine::new_cpu(&proj);
+        cpu.step_n(200);
+        let on_gpu = twin
+            .run_roi_focus_pass(&proj, 80, Some(gpu.shared_device()), &|_| true)
+            .expect("has parts");
+        let on_cpu = cpu.run_roi_focus_pass(&proj, 80, None, &|_| true).expect("has parts");
+        for k in 0..3 {
+            let (g, c) = (on_gpu.fine_aero_force_n[k], on_cpu.fine_aero_force_n[k]);
+            assert!((g - c).abs() < 1.5, "force {k}: {g:.2} N on the GPU, {c:.2} N on the CPU");
+        }
+    }
+}
+
+/// Drag is the force along the wind, whichever way it blows.
+#[test]
+fn test_drag_follows_the_wind_direction() {
+    let mut proj = Project::default();
+    proj.parts.clear();
+    proj.add_part(
+        "Cube",
+        PartShape::Box { min: [-0.1; 3], max: [0.1; 3] },
+        PartRole::SolidObstacle { color_rgb: [0.5; 3] },
+    );
+    let run = |dir: FlowDirection| {
+        let mut p = proj.clone();
+        p.apply_goal_wizard(SimulationGoal::WindTunnel, dir, 10.0, GridPreset::Fast);
+        p.domain.min = [-0.5; 3];
+        p.domain.max = [0.5; 3];
+        p.domain.boundaries.min_z = FaceBoundary::FreeSlipSymmetry;
+        p.domain.grid_preset = GridPreset::Custom;
+        p.domain.custom_cells = [25; 3];
+        let mut sim = SimulationEngine::new_cpu(&p);
+        sim.run_until_steady(&p, 1500, &mut |_| true);
+        sim.summary(&p)
+    };
+    let along_x = run(FlowDirection::PlusX);
+    assert!(along_x.drag_force_n > 1.0 && along_x.drag_coeff_cd > 0.5);
+    for dir in [FlowDirection::MinusX, FlowDirection::PlusY, FlowDirection::MinusY] {
+        let sum = run(dir);
+        let ratio = sum.drag_force_n / along_x.drag_force_n;
+        assert!((0.95..1.05).contains(&ratio), "{dir:?}: {ratio:.3} of the drag along +X");
+        assert!((sum.projected_area_m2 - along_x.projected_area_m2).abs() < 1e-3);
+    }
 }
 
 #[test]
@@ -1199,7 +1279,7 @@ fn test_rotating_zone_mrf_real_blades_4to1_amr_and_probe_fft() {
     amr_sim.step_n(30);
     let coarse_dx = amr_sim.grid().dx * 1000.0;
     let roi = amr_sim
-        .run_roi_focus_pass(&amr_proj, 36, None)
+        .run_roi_focus_pass(&amr_proj, 36, None, &|_| true)
         .expect("4:1 Multi-Level Lagrava AMR should succeed");
     assert_eq!(roi.amr_levels_used, 2);
     assert!(

@@ -1177,8 +1177,8 @@ impl SimulationGoal {
             (Self::FanDuct, false) => "Internal duct, pipe, and cooling channel velocity, flow split, and pressure drop (ΔP).",
             (Self::IndoorVentilation, true) => "실내 환기 횟수(ACH), 공기 정체 구역, CO₂ 농도 분포를 점검합니다.",
             (Self::IndoorVentilation, false) => "Room ventilation (ACH), stagnant dead-zones, and CO₂ air quality.",
-            (Self::WaterFlow, true) => "물·액체의 자유표면(VOF) 낙하·충돌·유동 거동을 시뮬레이션합니다.",
-            (Self::WaterFlow, false) => "Free-surface water/liquid flow (VOF) with gravity and splashing.",
+            (Self::WaterFlow, true) => "수로·배관 속 물의 유속과 압력 손실을 확인합니다. 액체 영역 부품이 있으면 자유표면(VOF)도 풉니다.",
+            (Self::WaterFlow, false) => "Speed and pressure drop of water in channels and pipes; with a liquid region part, also its free surface (VOF).",
             (Self::ThermalCooling, true) => "부품 발열량(W)·방열판 열전도(CHT)와 공기 부력/강제냉각 최고온도(°C)를 GPU로 분석합니다.",
             (Self::ThermalCooling, false) => "GPU 3D conjugate heat transfer (W), heatsink conduction, and buoyancy/forced cooling.",
         }
@@ -1303,7 +1303,15 @@ impl Project {
         self.next_part_id += 1;
         let mut copy = orig;
         copy.id = id;
-        copy.name = format!("{} (복사)", copy.name);
+        // "Wing" -> "Wing (2)" -> "Wing (3)": readable in every language, never used twice
+        let base = match copy.name.rsplit_once(" (") {
+            Some((base, n)) if n.strip_suffix(')').is_some_and(|n| n.parse::<u32>().is_ok()) => base,
+            _ => &copy.name,
+        };
+        copy.name = (2..)
+            .map(|n| format!("{base} ({n})"))
+            .find(|name| self.parts.iter().all(|p| p.name != *name))
+            .unwrap_or_default();
         copy.shape.translate(offset);
         self.parts.push(copy);
         Some(id)
@@ -1793,6 +1801,8 @@ impl Project {
             SimulationGoal::WaterFlow => {
                 self.category = ScenarioCategory::InternalDuct;
                 self.domain.fluid_id = "water_25c".into();
+                self.domain.multiphase_vof =
+                    self.parts.iter().any(|p| matches!(p.role, PartRole::LiquidRegion));
                 self.fit_domain_around_parts(0.7, 1.4, 0.5);
             }
             SimulationGoal::ThermalCooling => {
@@ -1854,7 +1864,8 @@ impl Project {
                 b.max_x = FaceBoundary::PressureOutlet { gauge_pa: 0.0 };
             }
         }
-        if goal == SimulationGoal::ThermalCooling {
+        // Warm air may leave through the top unless the fan blows in there
+        if goal == SimulationGoal::ThermalCooling && dir != FlowDirection::MinusZ {
             b.max_z = FaceBoundary::OpenVent;
         }
         self.domain.boundaries = b;

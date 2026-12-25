@@ -1621,6 +1621,18 @@ pub struct SimulationSummary {
     pub reynolds_number: f32,
     pub pressure_drop_pa: f32,
     pub aero_force_n: [f32; 3],
+    /// Force along the inflow [N].
+    #[serde(default)]
+    pub drag_force_n: f32,
+    /// Upward force across the inflow [N] (along X when the air comes from above or below).
+    #[serde(default)]
+    pub lift_force_n: f32,
+    /// Direction of the inflow; `+X` when nothing is blown in.
+    #[serde(default)]
+    pub inflow_dir: [f32; 3],
+    /// Dynamic pressure times `projected_area_m2` [N]: the force that `Cd = 1` stands for.
+    #[serde(default)]
+    pub reference_force_n: f32,
     pub drag_coeff_cd: f32,
     pub lift_coeff_cl: f32,
     /// Exact projected frontal area `A_ref` [m²] used for `Cd` / `Cl`.
@@ -1748,6 +1760,7 @@ struct CellTotals {
     fl_count: usize,
     sum_inlet_p: f64,
     sum_inlet_spd: f64,
+    sum_inlet_vel: [f64; 3],
     cnt_inlet: usize,
     sum_outlet_p: f64,
     cnt_outlet: usize,
@@ -1791,6 +1804,7 @@ impl CellTotals {
             fl_count: 0,
             sum_inlet_p: 0.0,
             sum_inlet_spd: 0.0,
+            sum_inlet_vel: [0.0; 3],
             cnt_inlet: 0,
             sum_outlet_p: 0.0,
             cnt_outlet: 0,
@@ -1816,6 +1830,9 @@ impl CellTotals {
         self.fl_count += o.fl_count;
         self.sum_inlet_p += o.sum_inlet_p;
         self.sum_inlet_spd += o.sum_inlet_spd;
+        for k in 0..3 {
+            self.sum_inlet_vel[k] += o.sum_inlet_vel[k];
+        }
         self.cnt_inlet += o.cnt_inlet;
         self.sum_outlet_p += o.sum_outlet_p;
         self.cnt_outlet += o.cnt_outlet;
@@ -1871,6 +1888,9 @@ impl CellTotals {
             let v = grid.prescribed_vel[i];
             let sp = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt() as f64;
             self.sum_inlet_spd += sp;
+            for (sum, v) in self.sum_inlet_vel.iter_mut().zip(v) {
+                *sum += v as f64;
+            }
             self.inlet_vol_flow += sp * cell_area;
         } else if ct == CELL_OUTLET {
             let p = fields.pressure_pa[i] as f64;
@@ -1964,6 +1984,7 @@ pub fn summarize_simulation(
         fl_count,
         sum_inlet_p,
         sum_inlet_spd,
+        sum_inlet_vel,
         cnt_inlet,
         sum_outlet_p,
         cnt_outlet,
@@ -2418,7 +2439,10 @@ pub fn summarize_simulation(
         .iter()
         .filter(|p| p.visible && matches!(p.role, PartRole::SolidObstacle { .. }))
         .collect();
-    let proj_yz = if visible_solids.len() == 1 {
+    let inflow = Vec3::from_array(sum_inlet_vel.map(|v| v as f32)).normalize_or(Vec3::X);
+    let flow_axis = inflow.abs().max_position();
+    let (side_a, side_b) = ((flow_axis + 1) % 3, (flow_axis + 2) % 3);
+    let frontal_area = if visible_solids.len() == 1 {
         match &visible_solids[0].shape {
             PartShape::Sphere { radius, .. } => std::f32::consts::PI * radius * radius,
             PartShape::Cylinder {
@@ -2427,20 +2451,21 @@ pub fn summarize_simulation(
                 radius,
             } => {
                 let axis_v = Vec3::from_array(*center_b) - Vec3::from_array(*center_a);
-                let perp_yz = (axis_v.y * axis_v.y + axis_v.z * axis_v.z).sqrt();
-                if perp_yz > 0.5 * axis_v.length() {
-                    2.0 * radius * perp_yz
+                let across = axis_v[side_a].hypot(axis_v[side_b]);
+                if across > 0.5 * axis_v.length() {
+                    2.0 * radius * across
                 } else {
                     std::f32::consts::PI * radius * radius
                 }
             }
             PartShape::Box { min, max } => {
-                ((max[1] - min[1]).abs() * (max[2] - min[2]).abs()).max(dx * dx)
+                let side = |k: usize| (max[k] - min[k]).abs();
+                (side(side_a) * side(side_b)).max(dx * dx)
             }
-            PartShape::TriMesh { .. } => compute_sdf_projected_yz_area(grid),
+            PartShape::TriMesh { .. } => projected_solid_area(grid, flow_axis),
         }
     } else {
-        compute_sdf_projected_yz_area(grid)
+        projected_solid_area(grid, flow_axis)
     };
     let u_inlet_mean = if cnt_inlet > 0 {
         (sum_inlet_spd / cnt_inlet as f64) as f32
@@ -2453,9 +2478,8 @@ pub fn summarize_simulation(
         mean_vel.max(max_vel * 0.7)
     };
     let q_dyn = 0.5 * fluid.density * u_aero * u_aero;
-    let denom_aero = (q_dyn * proj_yz.max(dx * dx)).max(1e-6);
-    let cd = (fields.aero_force_n[0].abs() / denom_aero).clamp(0.0, 9.99);
-    let cl = (fields.aero_force_n[2] / denom_aero).clamp(-9.99, 9.99);
+    let reference_force = (q_dyn * frontal_area.max(dx * dx)).max(1e-6);
+    let [drag, lift, cd, cl] = aero_loads(fields.aero_force_n, inflow, reference_force);
 
     let q_flow_m3s = inlet_vol_flow.max(outlet_vol_flow) as f32;
     let (flow_coeff_kv, flow_coeff_cv) = if dp > 0.5 && q_flow_m3s > 1e-7 {
@@ -2655,9 +2679,13 @@ pub fn summarize_simulation(
         reynolds_number: re,
         pressure_drop_pa: dp,
         aero_force_n: fields.aero_force_n,
+        drag_force_n: drag,
+        lift_force_n: lift,
+        inflow_dir: inflow.to_array(),
+        reference_force_n: reference_force,
         drag_coeff_cd: cd,
         lift_coeff_cl: cl,
-        projected_area_m2: proj_yz,
+        projected_area_m2: frontal_area,
         flow_coeff_kv,
         flow_coeff_cv,
         air_changes_per_hour: ach,
@@ -2862,27 +2890,58 @@ pub fn populate_probe_spectra(
     }
 }
 
-fn compute_sdf_projected_yz_area(grid: &VoxelGrid) -> f32 {
-    let [nx, ny, nz] = grid.dims;
-    let dx = grid.dx;
-    let mut proj_yz = 0.0f32;
-    for iy in 1..ny.saturating_sub(1) {
-        for iz in 1..nz.saturating_sub(1) {
+/// Shadow of the solid parts on a plane across `axis` [m²].
+fn projected_solid_area(grid: &VoxelGrid, axis: usize) -> f32 {
+    let (a, b) = ((axis + 1) % 3, (axis + 2) % 3);
+    let inner = |k: usize| 1..grid.dims[k].saturating_sub(1);
+    let mut cells = 0.0f32;
+    let mut at = [0usize; 3];
+    for ia in inner(a) {
+        for ib in inner(b) {
+            (at[a], at[b]) = (ia, ib);
             let mut min_sdf = f32::INFINITY;
-            for ix in 1..nx.saturating_sub(1) {
-                let id = grid.idx(ix, iy, iz);
+            for i in inner(axis) {
+                at[axis] = i;
+                let id = grid.idx(at[0], at[1], at[2]);
                 if grid.part_index[id] != u16::MAX && grid.cell_type[id] == CELL_SOLID {
                     min_sdf = min_sdf.min(grid.solid_sdf_dx[id]);
                 }
             }
             if min_sdf <= 0.0 {
                 // Smooth sub-cell boundary coverage weight eliminates staircase jaggedness
-                let w = (-min_sdf / 0.5).clamp(0.35, 1.0);
-                proj_yz += w * dx * dx;
+                cells += (-min_sdf / 0.5).clamp(0.35, 1.0);
             }
         }
     }
-    proj_yz
+    cells * grid.dx * grid.dx
+}
+
+/// `[drag, lift, Cd, Cl]` of a force on the parts.
+fn aero_loads(force_n: [f32; 3], inflow: Vec3, reference_force_n: f32) -> [f32; 4] {
+    let force = Vec3::from_array(force_n);
+    let up = if inflow.z.abs() > 0.8 { Vec3::X } else { Vec3::Z };
+    let (drag, lift) = (force.dot(inflow), force.dot(up));
+    let per_reference = 1.0 / reference_force_n.max(1e-6);
+    // Without an inflow (fans, buoyancy) the sign of the drag has no meaning
+    let cd = (drag * per_reference).abs().min(9.99);
+    [drag, lift, cd, (lift * per_reference).clamp(-9.99, 9.99)]
+}
+
+impl SimulationSummary {
+    /// Sets the total force on the parts with the drag, lift and coefficients that follow from it.
+    pub fn set_aero_force(&mut self, force_n: [f32; 3]) {
+        self.aero_force_n = force_n;
+        let inflow = Vec3::from_array(self.inflow_dir);
+        [self.drag_force_n, self.lift_force_n, self.drag_coeff_cd, self.lift_coeff_cl] =
+            aero_loads(force_n, inflow, self.reference_force_n);
+    }
+
+    /// Replaces the momentary values of a fluctuating flow by averages.
+    pub fn set_mean_flow(&mut self, flow: &crate::SettledFlow) {
+        self.max_velocity_m_s = flow.max_speed_m_s;
+        self.pressure_drop_pa = flow.pressure_drop_pa;
+        self.set_aero_force(flow.force_n);
+    }
 }
 
 fn build_engineering_sign_off(

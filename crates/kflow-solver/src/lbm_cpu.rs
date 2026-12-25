@@ -21,7 +21,7 @@ use crate::lbm_simd::{
     SpeciesCtx, ThermalCtx, TransportCtx, BULK, COLLIDE, THERMAL, TRANSPORT,
 };
 use crate::voxel::{
-    decode_link_q, VoxelGrid, CELL_FAN_DISK, CELL_FLUID, CELL_INLET, CELL_MOVING_WALL, CELL_OUTLET,
+    decode_link_q, VoxelGrid, CELL_FAN_DISK, CELL_FLUID, CELL_INLET, CELL_MOVING_WALL,
     CELL_POROUS, CELL_SOLID, D3Q27_C, D3Q27_OPP, D3Q27_W, Q27, THERMAL_MODE_CHT_SOLID,
     THERMAL_MODE_FIXED_T,
 };
@@ -1054,6 +1054,62 @@ pub(crate) fn outlet_relaxation(grid: &VoxelGrid) -> f32 {
     }
 }
 
+/// Rebuilds the particle populations from velocity, pressure and eddy viscosity:
+/// `f = f_eq(ρ, u) + f_neq(Π)` with the viscous stress of the velocity gradient in `Π`.
+pub(crate) struct PopulationsOf<'a> {
+    grid: &'a VoxelGrid,
+    scaling: &'a LatticeScaling,
+    fields: &'a MacroFields,
+}
+
+impl<'a> PopulationsOf<'a> {
+    pub fn new(grid: &'a VoxelGrid, scaling: &'a LatticeScaling, fields: &'a MacroFields) -> Self {
+        Self { grid, scaling, fields }
+    }
+
+    /// Density, lattice velocity and non-equilibrium stress of cell `i`.
+    fn moments(&self, i: usize) -> (f32, [f32; 3], [f32; 6]) {
+        let (sc, fields) = (self.scaling, self.fields);
+        let [nx, ny, _] = self.grid.dims;
+        let (ix, iy, iz) = (i % nx, i / nx % ny, i / (nx * ny));
+        let u = fields.velocity[i].map(|v| (v / sc.vel_scale).clamp(-0.18, 0.18));
+        let p_scale = sc.rho_phys * sc.vel_scale * sc.vel_scale / 3.0;
+        let rho = (1.0 + fields.pressure_pa[i] / p_scale).clamp(0.85, 1.15);
+        let nu_scale = (sc.dx * sc.vel_scale).max(1e-9);
+        let nut = (fields.eddy_viscosity[i] / nu_scale).clamp(0.0, 0.25);
+        let tau = sc.tau0 + 3.0 * nut;
+        // The solver stores populations after the collision, which leaves `1 - 1/tau` of the stress
+        // `-2 ρ c_s² tau S`. Lattice strain rate: S_lb = S_phys * dt.
+        let factor = -2.0 / 3.0 * rho * (tau - 1.0) * sc.dt;
+        let strain = compute_strain_rate_phys(&fields.velocity, self.grid, ix, iy, iz);
+        (rho, u, strain.map(|s| factor * s))
+    }
+
+    fn neq(w: f32, [cx, cy, cz]: [f32; 3], p: &[f32; 6]) -> f32 {
+        4.5 * w
+            * ((cx * cx - 1.0 / 3.0) * p[0]
+                + (cy * cy - 1.0 / 3.0) * p[1]
+                + (cz * cz - 1.0 / 3.0) * p[2]
+                + 2.0 * (cx * cy * p[3] + cx * cz * p[4] + cy * cz * p[5]))
+    }
+
+    pub fn d3q19(&self, i: usize) -> [f32; Q] {
+        let (rho, u, p) = self.moments(i);
+        std::array::from_fn(|k| {
+            let c = [CX[k] as f32, CY[k] as f32, CZ[k] as f32];
+            (feq(k, rho, u) + Self::neq(WEIGHTS[k], c, &p)).max(0.0)
+        })
+    }
+
+    pub fn d3q27(&self, i: usize) -> [f32; Q27] {
+        let (rho, u, p) = self.moments(i);
+        std::array::from_fn(|k| {
+            let c = D3Q27_C[k].map(|c| c as f32);
+            (feq27(k, rho, u) + Self::neq(D3Q27_W[k], c, &p)).max(0.0)
+        })
+    }
+}
+
 pub struct CpuSolver {
     pub grid: VoxelGrid,
     pub scaling: LatticeScaling,
@@ -1213,129 +1269,28 @@ impl CpuSolver {
         }
     }
 
-    /// Restores full 3D macroscopic fields and reconstructs Lagrava stress-consistent
-    /// `f = f^eq(ρ, u) + f^(1)(Π^(1))` populations (`Π^(1) = -2 ρ c_s² τ_eff S_lb`)!
+    /// Continues from `fields`; see [`PopulationsOf`].
     pub fn restore_state(&mut self, mut fields: MacroFields, step_count: u64) {
-        let [nx, ny, nz] = self.grid.dims;
-        let total = nx * ny * nz;
+        let total = self.grid.dims.iter().product();
         if fields.dims != self.grid.dims || fields.velocity.len() != total {
             return;
         }
         if fields.temperature_c.len() != total {
             fields.temperature_c = vec![self.scaling.ambient_temp_c; total];
         }
-        let use_q27 = self.scaling.precision_mode.is_d3q27_cumulant();
-        let inv_vs = 1.0 / self.scaling.vel_scale;
-        let inv_rho_cs2 =
-            3.0 / (self.scaling.rho_phys * self.scaling.vel_scale * self.scaling.vel_scale);
-        let nu_scale = self.scaling.dx * self.scaling.vel_scale;
-
-        let (grid, sc, src) = (&self.grid, &self.scaling, &fields);
-        // Density, lattice velocity and non-equilibrium stress of one cell
-        let moments = |i: usize| -> (f32, [f32; 3], [f32; 6]) {
-            let slice = nx * ny;
-            let (iz, rem) = (i / slice, i % slice);
-            let (iy, ix) = (rem / nx, rem % nx);
-            let u_lb = src.velocity[i].map(|v| (v * inv_vs).clamp(-0.18, 0.18));
-            let rho_lb = (1.0 + src.pressure_pa[i] * inv_rho_cs2).clamp(0.85, 1.15);
-            let nut_lb = (src.eddy_viscosity[i] / nu_scale.max(1e-9)).clamp(0.0, 0.25);
-            let tau_eff = sc.tau0 + 3.0 * nut_lb;
-            // Physical strain rate -> lattice strain rate S_lb = S_phys * dt
-            let s_p = compute_strain_rate_phys(&src.velocity, grid, ix, iy, iz);
-            let pref = -2.0 * (1.0 / 3.0) * rho_lb * tau_eff * sc.dt;
-            (rho_lb, u_lb, s_p.map(|s| pref * s))
-        };
-        let f_neq = |w: f32, c: [f32; 3], p: &[f32; 6]| {
-            let [cx, cy, cz] = c;
-            4.5 * w
-                * ((cx * cx - 1.0 / 3.0) * p[0]
-                    + (cy * cy - 1.0 / 3.0) * p[1]
-                    + (cz * cz - 1.0 / 3.0) * p[2]
-                    + 2.0 * (cx * cy * p[3] + cx * cz * p[4] + cy * cz * p[5]))
-        };
-        if use_q27 {
-            self.f27_curr
-                .par_iter_mut()
-                .enumerate()
-                .with_min_len(1024)
-                .for_each(|(i, f)| {
-                    let (rho, u, p) = moments(i);
-                    *f = std::array::from_fn(|k| {
-                        let c = D3Q27_C[k].map(|c| c as f32);
-                        (feq27(k, rho, u) + f_neq(D3Q27_W[k], c, &p)).max(0.0)
-                    });
-                });
+        let state = PopulationsOf::new(&self.grid, &self.scaling, &fields);
+        if self.scaling.precision_mode.is_d3q27_cumulant() {
+            let cells = self.f27_curr.par_iter_mut().enumerate().with_min_len(1024);
+            cells.for_each(|(i, f)| *f = state.d3q27(i));
             self.f27_next.copy_from_slice(&self.f27_curr);
         } else {
-            self.f_curr
-                .par_iter_mut()
-                .enumerate()
-                .with_min_len(1024)
-                .for_each(|(i, f)| {
-                    let (rho, u, p) = moments(i);
-                    *f = std::array::from_fn(|k| {
-                        let c = [CX[k] as f32, CY[k] as f32, CZ[k] as f32];
-                        (feq(k, rho, u) + f_neq(WEIGHTS[k], c, &p)).max(0.0)
-                    });
-                });
+            let cells = self.f_curr.par_iter_mut().enumerate().with_min_len(1024);
+            cells.for_each(|(i, f)| *f = state.d3q19(i));
             self.f_next.copy_from_slice(&self.f_curr);
         }
         self.temp_prev.copy_from_slice(&fields.temperature_c);
         self.fields = fields;
         self.step_count = step_count;
-    }
-
-    /// Updates cut-plane Dirichlet/Neumann boundary cells on a fine AMR block directly from a live coarse `MacroFields`
-    /// during synchronized 2-Way Lagrava AMR stepping without resetting interior distributions!
-    pub fn update_amr_interface_from_coarse(
-        &mut self,
-        coarse: &MacroFields,
-        cut_faces: [bool; 6],
-        default_temp_c: f32,
-    ) {
-        let prolonged = coarse.prolong_to_grid(&self.grid, default_temp_c);
-        let [rnx, rny, rnz] = self.grid.dims;
-        for iz in 0..rnz {
-            for iy in 0..rny {
-                for ix in 0..rnx {
-                    let mut inward: Option<[f32; 3]> = None;
-                    if ix == 0 && cut_faces[0] {
-                        inward = Some([1.0, 0.0, 0.0]);
-                    } else if ix + 1 == rnx && cut_faces[1] {
-                        inward = Some([-1.0, 0.0, 0.0]);
-                    } else if iy == 0 && cut_faces[2] {
-                        inward = Some([0.0, 1.0, 0.0]);
-                    } else if iy + 1 == rny && cut_faces[3] {
-                        inward = Some([0.0, -1.0, 0.0]);
-                    } else if iz == 0 && cut_faces[4] {
-                        inward = Some([0.0, 0.0, 1.0]);
-                    } else if iz + 1 == rnz && cut_faces[5] {
-                        inward = Some([0.0, 0.0, -1.0]);
-                    }
-                    let Some(n_in) = inward else {
-                        continue;
-                    };
-                    let idx = self.grid.idx(ix, iy, iz);
-                    if self.grid.part_index[idx] != u16::MAX {
-                        continue;
-                    }
-                    let vc = prolonged.velocity[idx];
-                    let vn = vc[0] * n_in[0] + vc[1] * n_in[1] + vc[2] * n_in[2];
-                    if vn >= -0.02 {
-                        self.grid.cell_type[idx] = CELL_INLET;
-                        self.grid.prescribed_vel[idx] = vc;
-                    } else {
-                        self.grid.cell_type[idx] = CELL_OUTLET;
-                        self.grid.outlet_gauge_pa[idx] = prolonged.pressure_pa[idx];
-                    }
-                    if idx < self.fields.temperature_c.len()
-                        && idx < prolonged.temperature_c.len()
-                    {
-                        self.fields.temperature_c[idx] = prolonged.temperature_c[idx];
-                    }
-                }
-            }
-        }
     }
 
     /// Advances `n_steps` of coupled fluid LBM (`D3Q19 RR` or `D3Q27 Cumulant`) + VOF + Species + CHT Thermal + Air-Age.
@@ -1516,6 +1471,14 @@ impl CpuSolver {
                 for k in 0..Q {
                     f_out[k] = WEIGHTS[k];
                 }
+                return (0.0, 0.0, [0.0; 3]);
+            }
+
+            if ct == CELL_INLET && grid.nested {
+                *f_out = f_curr[idx];
+                *v_out = self.fields.velocity[idx];
+                *p_out = self.fields.pressure_pa[idx];
+                *nut_out = self.fields.eddy_viscosity[idx];
                 return (0.0, 0.0, [0.0; 3]);
             }
 
@@ -1992,6 +1955,14 @@ impl CpuSolver {
                 for k in 0..Q27 {
                     f_out[k] = D3Q27_W[k];
                 }
+                return (0.0, 0.0, [0.0; 3]);
+            }
+
+            if ct == CELL_INLET && grid.nested {
+                *f_out = f_curr[idx];
+                *v_out = self.fields.velocity[idx];
+                *p_out = self.fields.pressure_pa[idx];
+                *nut_out = self.fields.eddy_viscosity[idx];
                 return (0.0, 0.0, [0.0; 3]);
             }
 

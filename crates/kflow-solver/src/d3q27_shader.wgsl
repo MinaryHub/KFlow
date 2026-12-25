@@ -430,6 +430,11 @@ fn lbm_step(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
+    // Boundary cells of a nested grid keep the state of the coarser solution
+    if ct == 2u && (params.flags & 128u) != 0u {
+        return;
+    }
+
     let inv_vs = 1.0 / params.vel_scale;
     let p_scale = (1.0 / 3.0) * params.rho_phys * params.vel_scale * params.vel_scale;
     let nu_scale = params.dx * params.vel_scale;

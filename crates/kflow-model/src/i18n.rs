@@ -73,6 +73,12 @@ pub fn display_name(name: &str, ko: bool) -> Cow<'_, str> {
             return format!("{en} {rest}").into();
         }
     }
+    // Copies are numbered: "name (2)"
+    if let Some((base, n)) = name.rsplit_once(" (") {
+        if n.strip_suffix(')').is_some_and(|n| n.parse::<u32>().is_ok()) {
+            return format!("{} ({n}", display_name(base, ko)).into();
+        }
+    }
     let preset = || {
         list_presets()
             .into_iter()

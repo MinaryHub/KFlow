@@ -43,7 +43,9 @@ use crate::ui::{
     draw_shell, viewport_bucket_size, viewport_pixel_size, AutoSolveEvent, AutoSolvePhase,
     AutoSolveState, BaselineSnapshot, EasyStep, ExitChoice, UiAction, UiState, UpdateUiStatus,
 };
-use crate::worker::{BatchDone, BatchJob, EngineSlot, SharedGpu, SolverWorker, WorkerLost};
+use crate::worker::{
+    BatchDone, BatchJob, EngineSlot, RoiWatch, SharedGpu, SolverWorker, WorkerLost,
+};
 
 /// Shortest pause between two live batches: the picture changes at most ~30 times per second.
 const MIN_BATCH_INTERVAL: Duration = Duration::from_millis(33);
@@ -349,7 +351,7 @@ pub struct KFlowApp {
     batch_idle_secs: f32,
     reset_avg_request: bool,
     /// Fine steps of a requested focus refinement.
-    roi_request: Option<usize>,
+    roi_request: bool,
     /// The line profile needs resampling although nothing else changed.
     rake_dirty: bool,
     /// Recorded field snapshots for slow-motion replay / frame stepping.
@@ -457,7 +459,7 @@ impl KFlowApp {
             step_request: 0,
             batch_idle_secs: 0.0,
             reset_avg_request: false,
-            roi_request: None,
+            roi_request: false,
             rake_dirty: false,
             recorder: FrameRecorder::new(if cfg!(target_os = "android") {
                 48 << 20
@@ -541,20 +543,26 @@ impl KFlowApp {
     }
 
     /// Waits for the running batch, so that the engine can be used directly.
+    ///
+    /// A focus refinement can take many seconds and is stopped.
     fn settle(&mut self) {
+        self.stop_refinement();
         if let Some(res) = self.solver.wait() {
             self.finish_batch(res);
         }
     }
 
+    fn stop_refinement(&self) {
+        if let Some(watch) = &self.ui_state.roi_watch {
+            watch.cancel();
+        }
+    }
+
     /// Ends the running batch without using its result (the solver is about to be replaced).
     fn discard_batch(&mut self) {
-        if self.ui_state.roi_running {
-            // A focus refinement can take many seconds: let it finish on its own
-            let fresh = Self::spawn_solver(&self.proxy);
-            std::mem::replace(&mut self.solver, fresh).abandon();
-            self.ui_state.roi_running = false;
-        } else if matches!(self.solver.wait(), Some(Err(WorkerLost))) {
+        self.stop_refinement();
+        self.ui_state.roi_watch = None;
+        if matches!(self.solver.wait(), Some(Err(WorkerLost))) {
             self.solver = Self::spawn_solver(&self.proxy);
         }
     }
@@ -632,7 +640,7 @@ impl KFlowApp {
                 && (!playing
                     || self.last_static_build.elapsed() >= self.static_rebuild_interval(auto)));
         let reset_averages = std::mem::take(&mut self.reset_avg_request);
-        let roi = self.roi_request.take();
+        let roi = std::mem::take(&mut self.roi_request).then(Arc::<RoiWatch>::default);
         let rake_wanted = self.rake_dirty || (self.ui_state.rake_show_3d && fields_changed);
         if steps == 0 && !geometry_due && !reset_averages && roi.is_none() && !self.rake_dirty {
             if fields_changed && playing {
@@ -652,14 +660,14 @@ impl KFlowApp {
         let Some(engine) = self.engine.take() else {
             return;
         };
-        self.ui_state.roi_running = roi.is_some();
+        self.ui_state.roi_watch = roi.clone();
         self.solver.submit(BatchJob {
             engine,
             project: self.project.clone(),
             view: self.view.clone(),
             steps,
             reset_averages,
-            roi: roi.map(|fine_steps| (fine_steps, shared_gpu)),
+            roi: roi.map(|watch| (watch, shared_gpu)),
             rake,
             geometry: geometry_due.then_some(self.anim_clock),
             replay,
@@ -677,7 +685,7 @@ impl KFlowApp {
 
     /// Applies everything a finished batch produced.
     fn finish_batch(&mut self, res: Result<Box<BatchDone>, WorkerLost>) {
-        self.ui_state.roi_running = false;
+        let roi_watch = self.ui_state.roi_watch.take();
         let done = match res {
             Ok(done) => *done,
             Err(WorkerLost) => return self.recover_solver(),
@@ -719,7 +727,7 @@ impl KFlowApp {
             return;
         }
         if let Some(roi) = done.roi {
-            self.finish_roi_pass(roi);
+            self.finish_roi_pass(roi, roi_watch.is_some_and(|w| w.cancelled()));
         }
         if done.steps > 0 {
             self.drive_auto_solve();
@@ -754,7 +762,7 @@ impl KFlowApp {
         self.solver = Self::spawn_solver(&self.proxy);
         self.ui_state.running = false;
         self.ui_state.auto_solve = None;
-        self.roi_request = None;
+        self.roi_request = false;
         let failures = self.worker_failures;
         self.rebuild_solver();
         self.worker_failures = failures;
@@ -852,7 +860,7 @@ impl KFlowApp {
                     self.ui_state.running = false;
                     if self.project.domain.auto_focus_mesh && !self.project.domain.multiphase_vof {
                         auto.phase = AutoSolvePhase::Refining;
-                        self.roi_request = Some(80);
+                        self.roi_request = true;
                     } else {
                         self.complete_auto_solve();
                     }
@@ -887,19 +895,24 @@ impl KFlowApp {
         );
     }
 
-    fn finish_roi_pass(&mut self, res: Option<RoiRefinementResult>) {
+    fn finish_roi_pass(&mut self, res: Option<RoiRefinementResult>, cancelled: bool) {
         self.geom_dirty = true;
         let ko = self.ui_state.lang.is_ko();
         let info = res.map(|r| {
             let ratio = if r.amr_levels_used >= 2 { "4:1" } else { "2:1" };
             let [nx, ny, nz] = r.fine_dims;
             let head = if ko {
-                format!("✓ {ratio} Lagrava 국소 정밀 격자 반영됨")
+                format!("✓ {ratio} 정밀 격자 결과 반영됨")
             } else {
-                format!("✓ {ratio} Lagrava ROI Focus applied")
+                format!("✓ {ratio} fine-grid result applied")
+            };
+            let note = match (r.steady, ko) {
+                (true, _) => "",
+                (false, true) => " · 변동 유동의 평균값",
+                (false, false) => " · average of a fluctuating flow",
             };
             format!(
-                "{head} ({nx}×{ny}×{nz}, Δx = {:.2} mm, |u|_max = {:.2} m/s)",
+                "{head} ({nx}×{ny}×{nz}, Δx = {:.2} mm, |u|_max = {:.2} m/s{note})",
                 r.fine_dx_mm, r.fine_max_speed_m_s
             )
         });
@@ -909,6 +922,8 @@ impl KFlowApp {
             self.complete_auto_solve();
         } else if let Some(info) = info {
             self.ui_state.status_banner = info;
+        } else if cancelled {
+            self.say("⏹ 정밀 집중 해석을 중지했습니다.", "⏹ Focus refinement stopped.");
         } else {
             self.say(
                 "ℹ 현재 도메인은 이미 충분히 조밀하거나 관심영역(ROI) 세분화 대상 부품이 없습니다.",
@@ -1001,7 +1016,7 @@ impl KFlowApp {
         self.secs_per_step = 0.0;
         self.step_request = 0;
         self.reset_avg_request = false;
-        self.roi_request = None;
+        self.roi_request = false;
         self.shown_history.clear();
         self.shown_probe_history.clear();
         self.view.active_rake = None;
@@ -1711,6 +1726,7 @@ impl KFlowApp {
                     };
                 }
                 UiAction::CancelAutoSolve => {
+                    self.stop_refinement();
                     self.ui_state.auto_solve = None;
                     self.ui_state.running = false;
                     self.ui_state.status_banner = if self.ui_state.lang.is_ko() {
@@ -1939,12 +1955,21 @@ impl KFlowApp {
                 }
                 UiAction::RunRoiFocusPass => {
                     self.replay_pos = None;
-                    self.roi_request = Some(140);
-                    self.say(
-                        "🔬 관심 영역(ROI)을 정밀 격자로 해석하는 중…",
-                        "🔬 Solving the region of interest on a fine grid…",
-                    );
+                    self.roi_request = true;
+                    self.ui_state.running = false;
+                    if self.summary.converged {
+                        self.say(
+                            "🔬 부품 주변을 정밀 격자로 해석하는 중…",
+                            "🔬 Solving the surroundings of the parts on a fine grid…",
+                        );
+                    } else {
+                        self.say(
+                            "🔬 정밀 격자로 해석하는 중… 전체 유동이 아직 정상 상태가 아니어서 결과가 부정확할 수 있습니다.",
+                            "🔬 Solving on a fine grid… The flow around it is not steady yet, so the result may be off.",
+                        );
+                    }
                 }
+                UiAction::CancelRoiFocusPass => self.stop_refinement(),
                 UiAction::SnapCadPort {
                     port_index,
                     is_inlet,

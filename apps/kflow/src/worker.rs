@@ -6,6 +6,7 @@
 //! window keeps responding while the simulation runs.
 
 use std::ops::{Deref, DerefMut};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -14,7 +15,7 @@ use kflow_model::Project;
 use kflow_render::{build_scene_geometry, SceneGeometryBuffers, ViewportSettings};
 use kflow_solver::{
     probe_at_point, sample_line_rake, LineRakePoint, MacroFields, PointProbe,
-    RoiRefinementResult, SimulationEngine, SimulationSummary,
+    RoiRefinementResult, SimulationEngine, SimulationSummary, MAX_CASE_STEPS,
 };
 
 /// wgpu device shared between the viewport and the GPU solver, with the adapter name.
@@ -57,6 +58,34 @@ impl DerefMut for EngineSlot {
     }
 }
 
+/// Progress of a running focus refinement, and the switch that stops it.
+#[derive(Debug, Default)]
+pub struct RoiWatch {
+    cancelled: AtomicBool,
+    /// Bits of an `f32` in 0..1.
+    progress: AtomicU32,
+}
+
+impl RoiWatch {
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+
+    pub fn cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
+    }
+
+    pub fn progress(&self) -> f32 {
+        f32::from_bits(self.progress.load(Ordering::Relaxed))
+    }
+
+    /// Takes the progress from the solver; `false` tells it to stop.
+    fn report(&self, progress: f32) -> bool {
+        self.progress.store(progress.to_bits(), Ordering::Relaxed);
+        !self.cancelled()
+    }
+}
+
 /// One batch of work for the solver thread.
 pub struct BatchJob {
     pub engine: SimulationEngine,
@@ -66,8 +95,8 @@ pub struct BatchJob {
     pub steps: usize,
     /// Clears the running time averages before stepping.
     pub reset_averages: bool,
-    /// Runs a 2:1 / 4:1 focus refinement with this many fine steps after stepping.
-    pub roi: Option<(usize, Option<SharedGpu>)>,
+    /// Runs a 2:1 / 4:1 focus refinement after stepping.
+    pub roi: Option<(Arc<RoiWatch>, Option<SharedGpu>)>,
     /// Samples the line profile between these points.
     pub rake: Option<([f32; 3], [f32; 3])>,
     /// Builds the scene geometry for this animation clock.
@@ -90,7 +119,7 @@ pub struct BatchDone {
     pub probe: Option<PointProbe>,
     pub rake: Option<Vec<LineRakePoint>>,
     pub frame: Option<(u64, MacroFields)>,
-    /// `Some(None)` when a focus refinement was requested but had nothing to refine.
+    /// `Some(None)` when a focus refinement was cancelled or had nothing to refine.
     pub roi: Option<Option<RoiRefinementResult>>,
     pub geometry: Option<(SceneGeometryBuffers, Duration)>,
 }
@@ -187,12 +216,6 @@ impl SolverWorker {
         self.busy = false;
         Some(self.rx.recv().map_err(|_| WorkerLost))
     }
-
-    /// Lets the running batch finish on its own and drops its result.
-    pub fn abandon(mut self) {
-        self.tx = None;
-        self.thread = None;
-    }
 }
 
 impl Drop for SolverWorker {
@@ -234,7 +257,9 @@ fn run_batch(job: BatchJob) -> BatchDone {
         left -= n;
     }
     let step_time = t0.elapsed();
-    let roi = roi.map(|(fine_steps, gpu)| engine.run_roi_focus_pass(&project, fine_steps, gpu));
+    let roi = roi.map(|(watch, gpu)| {
+        engine.run_roi_focus_pass(&project, MAX_CASE_STEPS, gpu, &|p| watch.report(p))
+    });
 
     let changed = steps > 0 || reset_averages || roi.is_some();
     let summary = changed.then(|| engine.summary(&project));

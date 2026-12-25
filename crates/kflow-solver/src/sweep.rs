@@ -16,8 +16,6 @@ use crate::{SafetyVerdict, SimulationEngine, SimulationSummary};
 pub const MAX_CASE_STEPS: usize = 4000;
 /// Free-surface cases never become steady; they are compared after this many steps.
 const TRANSIENT_STEPS: usize = 400;
-/// Solver steps between two looks at the result.
-const CASE_BATCH: usize = 20;
 
 /// Result of solving one case of a study.
 #[derive(Clone, Debug)]
@@ -40,36 +38,13 @@ pub fn solve_case(project: &Project, max_steps: usize, cancel: &AtomicBool) -> O
     }
     .max(1);
     let mut engine = SimulationEngine::new_cpu(project);
-    let (mut steps, mut steady) = (0, false);
-    // (peak speed, pressure drop, force) after every batch
-    let mut trace = Vec::new();
-    while steps < limit && !steady {
-        if cancel.load(Ordering::Relaxed) {
-            return None;
-        }
-        let batch = (limit - steps).min(CASE_BATCH);
-        let pt = engine.step_n(batch);
-        steps += batch;
-        trace.push((pt.max_speed_m_s, pt.pressure_drop_pa, engine.fields().aero_force_n));
-        steady = engine.is_converged(project);
-    }
+    let flow =
+        engine.run_until_steady(project, limit, &mut |_| !cancel.load(Ordering::Relaxed))?;
     let mut summary = engine.summary(project);
-    if !steady && !project.domain.multiphase_vof && summary.flow_throughs >= 1.0 {
-        let span = (0.5 * trace.len() as f32 / summary.flow_throughs).ceil() as usize;
-        let last = &trace[trace.len() - span.clamp(1, trace.len())..];
-        let mean = |f: &dyn Fn(&(f32, f32, [f32; 3])) -> f32| {
-            last.iter().map(f).sum::<f32>() / last.len() as f32
-        };
-        let now = summary.aero_force_n[0];
-        let force = [0, 1, 2].map(|axis| mean(&|t| t.2[axis]));
-        if now.abs() > 1e-9 {
-            summary.drag_coeff_cd *= force[0] / now;
-        }
-        summary.aero_force_n = force;
-        summary.max_velocity_m_s = mean(&|t| t.0);
-        summary.pressure_drop_pa = mean(&|t| t.1);
+    if !flow.steady && !project.domain.multiphase_vof {
+        summary.set_mean_flow(&flow);
     }
-    Some(CaseResult { summary, steps, steady })
+    Some(CaseResult { summary, steps: flow.steps, steady: flow.steady })
 }
 
 /// Solves several cases side by side and reports `(finished, total)`. Cancelled cases are `None`.
@@ -642,7 +617,7 @@ fn candidate_objective_cost(project: &Project, sum: &SimulationSummary) -> f32 {
             + 0.25 * sum.mean_air_age_s
     } else if project.category == ScenarioCategory::ExternalWindTunnel {
         // Force rather than Cd, whose reference area changes with the shape
-        sum.aero_force_n[0].abs()
+        sum.drag_force_n.abs()
     } else {
         sum.pressure_drop_pa.max(0.2) + 0.8 * sum.dead_zone_pct
     }

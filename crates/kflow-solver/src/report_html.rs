@@ -393,7 +393,7 @@ pub fn export_client_html_report(
         sum.max_pressure_pa,
         if ko { "공력 계수 / 밸브 용량" } else { "Aero / Flow Coefficient" },
         esc_html(&aero_or_cv_val),
-        sum.aero_force_n[0],
+        sum.drag_force_n,
         sum.projected_area_m2,
         if ko { "체적 유량 / 질량 보존" } else { "Flow Rate & Mass Balance" },
         vol_cmh,

@@ -136,6 +136,9 @@ pub struct VoxelGrid {
     pub prescribed_vel: Vec<[f32; 3]>,
     /// Target static gauge pressure [Pa] for `CELL_OUTLET`.
     pub outlet_gauge_pa: Vec<f32>,
+    /// The boundary data come from the solution on a coarser grid: `CELL_INLET` cells keep the state
+    /// they were given.
+    pub nested: bool,
     /// Loss coefficient per metre `K` [1/m] of `CELL_POROUS`: `Δp = K · L · ½ρu²`.
     pub porous_loss: Vec<f32>,
     /// Additional loss coefficient per axis `[C2_x, C2_y, C2_z]` [1/m] of `CELL_POROUS`.
@@ -596,6 +599,7 @@ impl VoxelGrid {
             part_index: vec![u16::MAX; total],
             prescribed_vel: vec![[0.0; 3]; total],
             outlet_gauge_pa: vec![0.0; total],
+            nested: false,
             porous_loss: vec![0.0; total],
             porous_c2: vec![[0.0; 3]; total],
             fan_pq: vec![[0.0; 2]; total],
