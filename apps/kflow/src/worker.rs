@@ -84,6 +84,7 @@ pub struct BatchDone {
     pub steps: usize,
     /// Time spent stepping, without summary and geometry.
     pub step_time: Duration,
+    pub finished_at: Instant,
     /// Present when the solver state changed.
     pub summary: Option<SimulationSummary>,
     pub probe: Option<PointProbe>,
@@ -258,6 +259,7 @@ fn run_batch(job: BatchJob) -> BatchDone {
         engine,
         steps,
         step_time,
+        finished_at: Instant::now(),
         summary,
         probe,
         rake,

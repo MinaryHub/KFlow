@@ -14,7 +14,7 @@ use kflow_render::{OrbitCamera, PartShadeMode, SliceAxis, ViewportSettings};
 use kflow_solver::{
     cd_realworld_hint, speed_realworld_hint, BottleneckKind, ColormapKind, DesignCandidateRow,
     FieldKind, GridStudyRow, LineRakePoint, PointProbe, ProbeHistoryPoint, ResidualPoint,
-    SafetyVerdict, SimulationSummary, SweepParam, SweepRow,
+    SafetyVerdict, SimulationSummary, SweepParam, SweepRow, MAX_CASE_STEPS,
 };
 use kflow_updater::{InstallOutcome, ReleaseInfo, TargetPlatform, CURRENT_VERSION};
 
@@ -570,9 +570,9 @@ impl Default for UiState {
             rake_points: Vec::new(),
             sweep_param: SweepParam::InletVelocity,
             sweep_values_str: SweepParam::InletVelocity.default_values_str().into(),
-            sweep_steps: 80,
+            sweep_steps: MAX_CASE_STEPS,
             sweep_results: Vec::new(),
-            grid_steps: 70,
+            grid_steps: MAX_CASE_STEPS,
             grid_results: Vec::new(),
             opt_results: Vec::new(),
             show_bottleneck_pins: true,
@@ -6328,8 +6328,7 @@ fn draw_step_results(
             );
         });
         ui.horizontal(|ui| {
-            ui.label(if ko { "점당 스텝" } else { "Steps/pt" });
-            ui.add(egui::Slider::new(&mut state.sweep_steps, 40..=180));
+            step_limit_slider(ui, &mut state.sweep_steps, ko);
         });
         ui.horizontal(|ui| {
             let run_btn = egui::Button::new(
@@ -6388,12 +6387,14 @@ fn draw_step_results(
                         let vc = verdict_color(r.verdict, pal);
                         ui.label(RichText::new(format!("{:.2}", r.param_value)).monospace().size(11.0));
                         ui.label(RichText::new(format!("{:.2}m/s", r.max_velocity_m_s)).monospace().size(11.0));
-                        ui.label(RichText::new(format!("{:.1}Pa", r.pressure_drop_pa)).monospace().size(11.0));
-                        ui.label(RichText::new(format!("{:.2}", r.drag_coeff_cd)).monospace().size(11.0));
+                        let about = if r.steady { "" } else { "≈" };
+                        ui.label(RichText::new(format!("{about}{:.1}Pa", r.pressure_drop_pa)).monospace().size(11.0));
+                        ui.label(RichText::new(format!("{about}{:.2}", r.drag_coeff_cd)).monospace().size(11.0));
                         ui.label(RichText::new("●").color(vc));
                         ui.end_row();
                     }
                 });
+            unsteady_note(ui, pal, state.sweep_results.iter().all(|r| r.steady), ko);
         }
     });
 
@@ -6410,8 +6411,7 @@ fn draw_step_results(
         state,
         |ui, state| {
             ui.horizontal(|ui| {
-                ui.label(if ko { "레벨당 스텝" } else { "Steps/lvl" });
-                ui.add(egui::Slider::new(&mut state.grid_steps, 40..=160));
+                step_limit_slider(ui, &mut state.grid_steps, ko);
             });
             ui.horizontal(|ui| {
                 let btn = egui::Button::new(
@@ -6478,9 +6478,13 @@ fn draw_step_results(
                                     .size(11.0),
                             );
                             ui.label(
-                                RichText::new(format!("{:.1}Pa", r.pressure_drop_pa))
-                                    .monospace()
-                                    .size(11.0),
+                                RichText::new(format!(
+                                    "{}{:.1}Pa",
+                                    if r.steady { "" } else { "≈" },
+                                    r.pressure_drop_pa
+                                ))
+                                .monospace()
+                                .size(11.0),
                             );
                             let (gci_txt, gci_col) = match r.gci_pct {
                                 Some(v) if v < 3.0 => (format!("{v:.1}%"), pal.safe),
@@ -6492,6 +6496,7 @@ fn draw_step_results(
                             ui.end_row();
                         }
                     });
+                unsteady_note(ui, pal, state.grid_results.iter().all(|r| r.steady), ko);
             }
         },
     );
@@ -8934,6 +8939,37 @@ fn toolbar_button(
 }
 
 /// Thin vertical divider between toolbar groups.
+/// Upper limit of solver steps for each case of a study.
+fn step_limit_slider(ui: &mut egui::Ui, steps: &mut usize, ko: bool) {
+    let hint = if ko {
+        "각 경우를 유동이 정상 상태가 될 때까지 풉니다. 이 스텝 수에 이르면 정상 상태가 아니어도 멈춥니다."
+    } else {
+        "Every case is solved until the flow is steady. At this many steps it stops anyway."
+    };
+    ui.label(if ko { "최대 스텝" } else { "Step limit" }).on_hover_text(hint);
+    ui.add(
+        egui::Slider::new(steps, 500..=20_000)
+            .logarithmic(true)
+            .step_by(100.0),
+    )
+    .on_hover_text(hint);
+}
+
+/// Explains the "≈" in front of values of cases that had not become steady.
+fn unsteady_note(ui: &mut egui::Ui, pal: Palette, all_steady: bool, ko: bool) {
+    if !all_steady {
+        ui.label(
+            RichText::new(if ko {
+                "≈ 최대 스텝까지 정상 상태가 되지 않은 값 (자유표면·주기 유동이거나 스텝 부족)"
+            } else {
+                "≈ not steady at the step limit (free surface, periodic flow, or too few steps)"
+            })
+            .size(10.5)
+            .color(pal.caution),
+        );
+    }
+}
+
 fn toolbar_divider(ui: &mut egui::Ui, pal: Palette) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(9.0, 20.0), Sense::hover());
     ui.painter().line_segment(

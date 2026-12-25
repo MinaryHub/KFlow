@@ -3090,3 +3090,105 @@ mod tests {
         assert_eq!(head_positions(&old), head_positions(&new));
     }
 }
+
+/// The pictures of an engineering report: `(caption, view, camera)`.
+///
+/// The first one shows the scene as `camera` sees it.
+pub fn report_views(
+    project: &Project,
+    view: &ViewportSettings,
+    camera: &OrbitCamera,
+    ko: bool,
+) -> Vec<(&'static str, ViewportSettings, OrbitCamera)> {
+    let mut shots = Vec::with_capacity(4);
+    let mut cam_iso = camera.clone();
+    cam_iso.fit_bounds(project.domain.min, project.domain.max);
+    cam_iso.set_standard_view("iso");
+
+    // 1. 3D Isometric Velocity Streamlines (using user's live camera or clean iso)
+    let mut vs1 = view.clone();
+    vs1.dark_background = false;
+    vs1.show_streamlines = !project.domain.multiphase_vof;
+    vs1.show_slice = true;
+    shots.push((
+            if ko {
+                "1. 3D 현재 뷰포트 · 유선 및 유동 분포"
+            } else {
+                "1. 3D Isometric Streamlines & Flow Distribution"
+            },
+            vs1.clone(),
+            camera.clone(),
+    ));
+
+    // 2. Side Section: Temperature CHT (if thermal) or Static Pressure
+    let mut vs2 = vs1.clone();
+    vs2.slice_axis = SliceAxis::Y;
+    vs2.slice_pos = 0.5;
+    vs2.show_streamlines = false;
+    vs2.show_contours = true;
+    if project.domain.thermal_enabled {
+        vs2.field = FieldKind::TemperatureC;
+        vs2.colormap = ColormapKind::Inferno;
+    } else {
+        vs2.field = FieldKind::Pressure;
+        vs2.colormap = ColormapKind::Coolwarm;
+        vs2.part_mode = PartShadeMode::PressureSurface;
+    }
+    let mut cam_front = cam_iso.clone();
+    cam_front.set_standard_view("front");
+    shots.push((
+            if project.domain.thermal_enabled {
+                if ko {
+                    "2. 측면 중심 단면 · 온도 및 고체 복합열전달 (°C)"
+                } else {
+                    "2. Side Center Section — Temperature & CHT (°C)"
+                }
+            } else if ko {
+                "2. 측면 중심 단면 · 정압 분포 및 표면 압력 (Pa)"
+            } else {
+                "2. Side Center Section — Static & Surface Pressure (Pa)"
+            },
+            vs2,
+            cam_front.clone(),
+    ));
+
+    // 3. Top Horizontal Plan Slice (Wake & Circulation)
+    let mut vs3 = vs1.clone();
+    vs3.slice_axis = SliceAxis::Z;
+    vs3.slice_pos = 0.5;
+    vs3.field = FieldKind::VelocityMag;
+    vs3.colormap = ColormapKind::Turbo;
+    vs3.show_vectors = true;
+    vs3.show_streamlines = false;
+    let mut cam_top = cam_iso.clone();
+    cam_top.set_standard_view("top");
+    shots.push((
+            if ko {
+                "3. 상면 수평 단면 · 유속 벡터 및 후류 재순환"
+            } else {
+                "3. Top Plan Section — Velocity Vectors & Wake"
+            },
+            vs3,
+            cam_top.clone(),
+    ));
+
+    // 4. Cross-Flow X Slice (Downstream Wake / Vorticity)
+    let mut vs4 = vs1.clone();
+    vs4.slice_axis = SliceAxis::X;
+    vs4.slice_pos = 0.65;
+    vs4.field = FieldKind::Vorticity;
+    vs4.colormap = ColormapKind::Viridis;
+    vs4.show_contours = true;
+    let mut cam_right = cam_iso;
+    cam_right.set_standard_view("right");
+    shots.push((
+            if ko {
+                "4. 하류 횡단면 (X=65%) · 와도(Vorticity) 및 이차 유동"
+            } else {
+                "4. Downstream Cross-Section (X=65%) — Vorticity & Swirl"
+            },
+            vs4,
+            cam_right.clone(),
+    ));
+    shots
+}

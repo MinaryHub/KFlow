@@ -1,14 +1,104 @@
 //! Parametric Design Sweep & Grid-Independence Study Engine (Pure Fluid CFD).
 
 use std::fmt::Write as _;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use kflow_model::{
-    FaceBoundary, GridPreset, PartRole, PartShape, PartThermal, Project, ScenarioCategory,
+    FaceBoundary, FaceId, GridPreset, PartRole, PartShape, PartThermal, Project, ScenarioCategory,
 };
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::{SafetyVerdict, SimulationEngine, SimulationSummary};
+
+/// Usual upper limit of solver steps for one case of a study. A steady flow needs far fewer.
+pub const MAX_CASE_STEPS: usize = 4000;
+/// Free-surface cases never become steady; they are compared after this many steps.
+const TRANSIENT_STEPS: usize = 400;
+/// Solver steps between two looks at the result.
+const CASE_BATCH: usize = 20;
+
+/// Result of solving one case of a study.
+#[derive(Clone, Debug)]
+pub struct CaseResult {
+    pub summary: SimulationSummary,
+    pub steps: usize,
+    /// The flow stopped changing before the step limit was reached.
+    pub steady: bool,
+}
+
+/// Solves a project from rest until the flow is steady, for at most `max_steps` steps.
+///
+/// Flows that keep fluctuating are averaged over their last half domain crossing. Returns `None`
+/// when cancelled.
+pub fn solve_case(project: &Project, max_steps: usize, cancel: &AtomicBool) -> Option<CaseResult> {
+    let limit = if project.domain.multiphase_vof {
+        max_steps.min(TRANSIENT_STEPS)
+    } else {
+        max_steps
+    }
+    .max(1);
+    let mut engine = SimulationEngine::new_cpu(project);
+    let (mut steps, mut steady) = (0, false);
+    // (peak speed, pressure drop, force) after every batch
+    let mut trace = Vec::new();
+    while steps < limit && !steady {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        let batch = (limit - steps).min(CASE_BATCH);
+        let pt = engine.step_n(batch);
+        steps += batch;
+        trace.push((pt.max_speed_m_s, pt.pressure_drop_pa, engine.fields().aero_force_n));
+        steady = engine.is_converged(project);
+    }
+    let mut summary = engine.summary(project);
+    if !steady && !project.domain.multiphase_vof && summary.flow_throughs >= 1.0 {
+        let span = (0.5 * trace.len() as f32 / summary.flow_throughs).ceil() as usize;
+        let last = &trace[trace.len() - span.clamp(1, trace.len())..];
+        let mean = |f: &dyn Fn(&(f32, f32, [f32; 3])) -> f32| {
+            last.iter().map(f).sum::<f32>() / last.len() as f32
+        };
+        let now = summary.aero_force_n[0];
+        let force = [0, 1, 2].map(|axis| mean(&|t| t.2[axis]));
+        if now.abs() > 1e-9 {
+            summary.drag_coeff_cd *= force[0] / now;
+        }
+        summary.aero_force_n = force;
+        summary.max_velocity_m_s = mean(&|t| t.0);
+        summary.pressure_drop_pa = mean(&|t| t.1);
+    }
+    Some(CaseResult { summary, steps, steady })
+}
+
+/// Solves several cases side by side and reports `(finished, total)`. Cancelled cases are `None`.
+fn solve_cases(
+    projects: &[Project],
+    max_steps: usize,
+    cancel: &AtomicBool,
+    on_progress: impl FnMut(usize, usize) + Send,
+) -> Vec<Option<CaseResult>> {
+    let total = projects.len();
+    let progress = Mutex::new((0usize, on_progress));
+    if let Ok(mut p) = progress.lock() {
+        (p.1)(0, total);
+    }
+    // The slowest case usually has the most cells; `with_max_len` lets idle threads take single cases
+    projects
+        .par_iter()
+        .with_max_len(1)
+        .map(|project| {
+            let res = solve_case(project, max_steps, cancel)?;
+            if let Ok(mut p) = progress.lock() {
+                p.0 += 1;
+                let done = p.0;
+                (p.1)(done, total);
+            }
+            Some(res)
+        })
+        .collect()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SweepParam {
@@ -86,6 +176,12 @@ pub struct SweepRow {
     pub fan_flow_cfm: f32,
     pub dead_zone_pct: f32,
     pub verdict: SafetyVerdict,
+    /// Solver steps this case took.
+    #[serde(default)]
+    pub steps: usize,
+    /// The flow became steady; otherwise the values describe a flow that still changes.
+    #[serde(default)]
+    pub steady: bool,
 }
 
 fn apply_sweep_param(base: &Project, param: SweepParam, value: f32) -> Project {
@@ -93,66 +189,54 @@ fn apply_sweep_param(base: &Project, param: SweepParam, value: f32) -> Project {
     match param {
         SweepParam::InletVelocity => {
             let v_mag = value.max(0.05);
-            let faces = [
-                &mut proj.domain.boundaries.min_x,
-                &mut proj.domain.boundaries.max_x,
-                &mut proj.domain.boundaries.min_y,
-                &mut proj.domain.boundaries.max_y,
-                &mut proj.domain.boundaries.min_z,
-                &mut proj.domain.boundaries.max_z,
-            ];
-            for f in faces {
-                match f {
-                    FaceBoundary::VelocityInlet { velocity } => {
-                        let cur =
-                            (velocity[0].powi(2) + velocity[1].powi(2) + velocity[2].powi(2))
-                                .sqrt();
-                        if cur > 1e-5 {
-                            let s = v_mag / cur;
-                            velocity[0] *= s;
-                            velocity[1] *= s;
-                            velocity[2] *= s;
-                        } else {
-                            velocity[0] = v_mag;
-                        }
-                    }
-                    FaceBoundary::AblWindInlet { ref_speed_m_s, .. } => {
-                        *ref_speed_m_s = v_mag;
-                    }
-                    FaceBoundary::VolumeFlowInlet { flow_m3_s, .. } => {
-                        let ratio = (v_mag / 5.0).clamp(0.2, 5.0);
-                        *flow_m3_s *= ratio;
-                    }
-                    _ => {}
+            let with_speed = |v: &mut [f32; 3]| {
+                let cur = v.iter().map(|c| c * c).sum::<f32>().sqrt();
+                if cur > 1e-5 {
+                    *v = v.map(|c| c * v_mag / cur);
+                } else {
+                    *v = [v_mag, 0.0, 0.0];
                 }
+            };
+            let size = proj.domain.size();
+            let mut has_supply = false;
+            for face in FaceId::ALL {
+                let area = match face {
+                    FaceId::MinX | FaceId::MaxX => size[1] * size[2],
+                    FaceId::MinY | FaceId::MaxY => size[0] * size[2],
+                    FaceId::MinZ | FaceId::MaxZ => size[0] * size[1],
+                };
+                match proj.domain.boundaries.get_mut(face) {
+                    FaceBoundary::VelocityInlet { velocity } => with_speed(velocity),
+                    FaceBoundary::AblWindInlet { ref_speed_m_s, .. } => *ref_speed_m_s = v_mag,
+                    FaceBoundary::VolumeFlowInlet { flow_m3_s, .. } => *flow_m3_s = v_mag * area,
+                    _ => continue,
+                }
+                has_supply = true;
             }
             for part in &mut proj.parts {
-                match &mut part.role {
-                    PartRole::SupplyFan { velocity } => {
-                        let cur =
-                            (velocity[0].powi(2) + velocity[1].powi(2) + velocity[2].powi(2))
-                                .sqrt();
-                        if cur > 1e-5 {
-                            let s = v_mag / cur;
-                            velocity[0] *= s;
-                            velocity[1] *= s;
-                            velocity[2] *= s;
-                        } else {
-                            velocity[0] = v_mag;
-                        }
-                    }
-                    PartRole::AxialFan {
+                if let PartRole::SupplyFan { velocity } = &mut part.role {
+                    with_speed(velocity);
+                    has_supply = true;
+                }
+            }
+            if !has_supply {
+                // Only fans move the air: give them this free-delivery speed (fan laws)
+                for part in &mut proj.parts {
+                    let (lo, hi) = part.shape.bounds();
+                    if let PartRole::AxialFan {
+                        axis,
                         max_pressure_pa,
                         max_flow_m3s,
                         rpm,
-                        ..
-                    } => {
-                        let ratio = (v_mag / 5.0).clamp(0.25, 4.0);
+                    } = &mut part.role
+                    {
+                        let thrust = (0..3).fold(0, |a, b| if axis[b].abs() > axis[a].abs() { b } else { a });
+                        let area: f32 = (0..3).filter(|&a| a != thrust).map(|a| hi[a] - lo[a]).product();
+                        let ratio = v_mag * area.max(1e-6) / max_flow_m3s.max(1e-6);
                         *max_flow_m3s *= ratio;
                         *max_pressure_pa *= ratio * ratio;
                         *rpm *= ratio;
                     }
-                    _ => {}
                 }
             }
         }
@@ -188,12 +272,13 @@ fn apply_sweep_param(base: &Project, param: SweepParam, value: f32) -> Project {
     proj
 }
 
-/// Runs a multi-point parametric fluid study over `values`, returning one `SweepRow` per point.
+/// Solves the project for every value of `param` until the flow is steady (at most `max_steps`
+/// steps per value), returning one `SweepRow` per value.
 pub fn run_parametric_sweep(
     base: &Project,
     param: SweepParam,
     values: &[f32],
-    steps: usize,
+    max_steps: usize,
     use_fast_grid: bool,
 ) -> Vec<SweepRow> {
     let cancel = std::sync::atomic::AtomicBool::new(false);
@@ -201,7 +286,7 @@ pub fn run_parametric_sweep(
         base,
         param,
         values,
-        steps,
+        max_steps,
         use_fast_grid,
         &cancel,
         |_, _| {},
@@ -213,51 +298,39 @@ pub fn run_parametric_sweep_with_progress(
     base: &Project,
     param: SweepParam,
     values: &[f32],
-    steps: usize,
+    max_steps: usize,
     use_fast_grid: bool,
-    cancel: &std::sync::atomic::AtomicBool,
-    mut on_progress: impl FnMut(usize, usize),
+    cancel: &AtomicBool,
+    on_progress: impl FnMut(usize, usize) + Send,
 ) -> Vec<SweepRow> {
-    use std::sync::atomic::Ordering;
-
-    let n_steps = steps.clamp(20, 600);
-    let total = values.len();
-    let mut rows = Vec::with_capacity(total);
-    on_progress(0, total);
-    for (idx, &val) in values.iter().enumerate() {
-        if cancel.load(Ordering::Relaxed) {
-            break;
-        }
-        let mut proj = apply_sweep_param(base, param, val);
-        if use_fast_grid {
-            proj.domain.grid_preset = GridPreset::Fast;
-        }
-        let mut engine = SimulationEngine::new_cpu(&proj);
-        let mut done = 0usize;
-        while done < n_steps {
-            if cancel.load(Ordering::Relaxed) {
-                break;
+    let projects: Vec<Project> = values
+        .iter()
+        .map(|&value| {
+            let mut proj = apply_sweep_param(base, param, value);
+            if use_fast_grid {
+                proj.domain.grid_preset = GridPreset::Fast;
             }
-            let chunk = (n_steps - done).min(20);
-            engine.step_n(chunk);
-            done += chunk;
-        }
-        if cancel.load(Ordering::Relaxed) {
-            break;
-        }
-        let sum = engine.summary(&proj);
-        rows.push(SweepRow {
-            param_value: val,
-            max_velocity_m_s: sum.max_velocity_m_s,
-            pressure_drop_pa: sum.pressure_drop_pa,
-            drag_coeff_cd: sum.drag_coeff_cd,
-            fan_flow_cfm: sum.fan_flow_cfm,
-            dead_zone_pct: sum.dead_zone_pct,
-            verdict: sum.overall_verdict,
-        });
-        on_progress(idx + 1, total);
-    }
-    rows
+            proj
+        })
+        .collect();
+    solve_cases(&projects, max_steps, cancel, on_progress)
+        .into_iter()
+        .zip(values)
+        .filter_map(|(case, &param_value)| {
+            let CaseResult { summary: sum, steps, steady } = case?;
+            Some(SweepRow {
+                param_value,
+                max_velocity_m_s: sum.max_velocity_m_s,
+                pressure_drop_pa: sum.pressure_drop_pa,
+                drag_coeff_cd: sum.drag_coeff_cd,
+                fan_flow_cfm: sum.fan_flow_cfm,
+                dead_zone_pct: sum.dead_zone_pct,
+                verdict: sum.overall_verdict,
+                steps,
+                steady,
+            })
+        })
+        .collect()
 }
 
 /// Single grid resolution point in a Fast → Standard → Fine Grid-Independence Study.
@@ -271,47 +344,41 @@ pub struct GridStudyRow {
     pub drag_coeff_cd: f32,
     /// Roache Grid Convergence Index estimate (%) relative to previous coarser mesh.
     pub gci_pct: Option<f32>,
+    /// Solver steps this grid took.
+    #[serde(default)]
+    pub steps: usize,
+    /// The flow became steady; otherwise the values describe a flow that still changes.
+    #[serde(default)]
+    pub steady: bool,
 }
 
 /// Runs a 3-level Grid-Independence Study (`Fast → Standard → Fine`) with Roache GCI estimate.
+///
+/// Every grid is solved until the flow is steady, for at most `max_steps` steps.
 pub fn run_grid_independence_study(
     base: &Project,
-    steps: usize,
-    cancel: &std::sync::atomic::AtomicBool,
-    mut on_progress: impl FnMut(usize, usize),
+    max_steps: usize,
+    cancel: &AtomicBool,
+    on_progress: impl FnMut(usize, usize) + Send,
 ) -> Vec<GridStudyRow> {
-    use std::sync::atomic::Ordering;
-
     let presets = [
         ("Fast", GridPreset::Fast),
         ("Standard", GridPreset::Standard),
         ("Fine", GridPreset::Fine),
     ];
-    let n_steps = steps.clamp(30, 600);
-    let mut rows: Vec<GridStudyRow> = Vec::with_capacity(presets.len());
-    on_progress(0, presets.len());
-
-    for (idx, (label, preset)) in presets.iter().enumerate() {
-        if cancel.load(Ordering::Relaxed) {
-            break;
-        }
+    let projects = presets.map(|(_, preset)| {
         let mut proj = base.clone();
-        proj.domain.grid_preset = *preset;
-        let (dims, dx) = proj.domain.resolved_grid();
-        let mut engine = SimulationEngine::new_cpu(&proj);
-        let mut done = 0usize;
-        while done < n_steps {
-            if cancel.load(Ordering::Relaxed) {
-                break;
-            }
-            let chunk = (n_steps - done).min(20);
-            engine.step_n(chunk);
-            done += chunk;
-        }
-        if cancel.load(Ordering::Relaxed) {
+        proj.domain.grid_preset = preset;
+        proj
+    });
+    let cases = solve_cases(&projects, max_steps, cancel, on_progress);
+    let mut rows: Vec<GridStudyRow> = Vec::with_capacity(presets.len());
+    for (((label, _), project), case) in presets.iter().zip(&projects).zip(cases) {
+        // Each grid is judged against the next coarser one
+        let Some(CaseResult { summary: sum, steps, steady }) = case else {
             break;
-        }
-        let sum = engine.summary(&proj);
+        };
+        let (dims, dx) = project.domain.resolved_grid();
         let gci_pct = rows.last().map(|prev| {
             let r = (prev.cell_size_mm / (dx * 1000.0).max(1e-4)).max(1.05);
             let denom = (r * r - 1.0).max(0.25);
@@ -332,8 +399,9 @@ pub fn run_grid_independence_study(
             pressure_drop_pa: sum.pressure_drop_pa,
             drag_coeff_cd: sum.drag_coeff_cd,
             gci_pct,
+            steps,
+            steady,
         });
-        on_progress(idx + 1, presets.len());
     }
     rows
 }
@@ -341,13 +409,13 @@ pub fn run_grid_independence_study(
 /// Exports grid-independence study rows as CSV.
 pub fn export_grid_study_csv(rows: &[GridStudyRow]) -> String {
     let mut out = String::from(
-        "preset,nx,ny,nz,cell_size_mm,max_velocity_m_s,pressure_drop_Pa,drag_coeff_Cd,gci_pct\n",
+        "preset,nx,ny,nz,cell_size_mm,max_velocity_m_s,pressure_drop_Pa,drag_coeff_Cd,gci_pct,steps,steady\n",
     );
     for r in rows {
         let gci = r.gci_pct.map(|v| format!("{v:.3}")).unwrap_or_default();
         let _ = writeln!(
             out,
-            "{},{},{},{},{:.3},{:.3},{:.4},{:.4},{}",
+            "{},{},{},{},{:.3},{:.3},{:.4},{:.4},{},{},{}",
             r.preset_label,
             r.dims[0],
             r.dims[1],
@@ -356,7 +424,9 @@ pub fn export_grid_study_csv(rows: &[GridStudyRow]) -> String {
             r.max_velocity_m_s,
             r.pressure_drop_pa,
             r.drag_coeff_cd,
-            gci
+            gci,
+            r.steps,
+            r.steady
         );
     }
     out
@@ -392,21 +462,23 @@ pub fn export_probe_history_csv(
 /// Exports parametric sweep results as a spreadsheet-ready CSV table.
 pub fn export_sweep_csv(param: SweepParam, rows: &[SweepRow]) -> String {
     let mut out = format!(
-        "{} ({}),max_velocity_m_s,pressure_drop_Pa,drag_coeff_Cd,fan_flow_CFM,dead_zone_pct,verdict\n",
+        "{} ({}),max_velocity_m_s,pressure_drop_Pa,drag_coeff_Cd,fan_flow_CFM,dead_zone_pct,verdict,steps,steady\n",
         param.id(),
         param.unit()
     );
     for r in rows {
         let _ = writeln!(
             out,
-            "{:.4},{:.3},{:.3},{:.4},{:.2},{:.1},{:?}",
+            "{:.4},{:.3},{:.3},{:.4},{:.2},{:.1},{:?},{},{}",
             r.param_value,
             r.max_velocity_m_s,
             r.pressure_drop_pa,
             r.drag_coeff_cd,
             r.fan_flow_cfm,
             r.dead_zone_pct,
-            r.verdict
+            r.verdict,
+            r.steps,
+            r.steady
         );
     }
     out
@@ -424,6 +496,9 @@ pub struct DesignCandidateRow {
     pub dead_zone_pct: f32,
     pub max_temp_c: f32,
     pub verdict: SafetyVerdict,
+    /// The flow became steady; otherwise the values describe a flow that still changes.
+    #[serde(default)]
+    pub steady: bool,
     /// Composite objective improvement over Baseline (`> 0%` = better engineering performance).
     pub improvement_pct: f32,
     /// Full modified `Project` (preserving original `grid_preset`) for instant 1-click application.
@@ -477,6 +552,7 @@ fn scale_project_airflow(proj: &mut Project, factor: f32) {
     }
 }
 
+/// Narrows every obstacle across the flow (Y) without changing its length or height where possible.
 fn slim_obstacles_lateral(proj: &mut Project, shrink_yz: f32) {
     let s = shrink_yz.clamp(0.65, 1.0);
     for p in &mut proj.parts {
@@ -494,8 +570,25 @@ fn slim_obstacles_lateral(proj: &mut Project, shrink_yz: f32) {
                 min[1] = cy - hy;
                 max[1] = cy + hy;
             }
-            PartShape::Sphere { radius, .. } | PartShape::Cylinder { radius, .. } => {
-                *radius *= s.sqrt();
+            PartShape::Sphere { radius, .. } => *radius *= s.sqrt(),
+            PartShape::Cylinder {
+                center_a,
+                center_b,
+                radius,
+            } => {
+                let len = (0..3)
+                    .map(|k| (center_b[k] - center_a[k]).powi(2))
+                    .sum::<f32>()
+                    .sqrt();
+                if (center_b[1] - center_a[1]).abs() > 0.7 * len {
+                    // Lies across the flow: its length is the width
+                    let mid = 0.5 * (center_a[1] + center_b[1]);
+                    for end in [center_a, center_b] {
+                        end[1] = mid + (end[1] - mid) * s;
+                    }
+                } else {
+                    *radius *= s;
+                }
             }
             PartShape::TriMesh { vertices, .. } => {
                 if !vertices.is_empty() {
@@ -548,7 +641,8 @@ fn candidate_objective_cost(project: &Project, sum: &SimulationSummary) -> f32 {
             + 0.025 * (sum.mean_species_ppm - project.domain.species_ambient_ppm).max(0.0)
             + 0.25 * sum.mean_air_age_s
     } else if project.category == ScenarioCategory::ExternalWindTunnel {
-        sum.aero_force_n[0].abs() * 10.0 + sum.drag_coeff_cd * 25.0
+        // Force rather than Cd, whose reference area changes with the shape
+        sum.aero_force_n[0].abs()
     } else {
         sum.pressure_drop_pa.max(0.2) + 0.8 * sum.dead_zone_pct
     }
@@ -556,15 +650,14 @@ fn candidate_objective_cost(project: &Project, sum: &SimulationSummary) -> f32 {
 
 /// Evaluates Baseline + 3 physics-guided candidate design improvements on a fast screening grid,
 /// ranking the non-baseline variants by objective improvement (`improvement_pct`).
+///
+/// Every variant is solved until the flow is steady, for at most `max_steps` steps.
 pub fn run_auto_design_optimizer(
     base: &Project,
-    steps_per_case: usize,
-    cancel: &std::sync::atomic::AtomicBool,
-    mut on_progress: impl FnMut(usize, usize),
+    max_steps: usize,
+    cancel: &AtomicBool,
+    on_progress: impl FnMut(usize, usize) + Send,
 ) -> Vec<DesignCandidateRow> {
-    use std::sync::atomic::Ordering;
-
-    let n_steps = steps_per_case.clamp(60, 400);
     let user_preset = base.domain.grid_preset;
 
     // Synthesize 4 scenario-aware candidates: 0 = Baseline, 1..=3 = Physics-guided improvements
@@ -616,10 +709,17 @@ pub fn run_auto_design_optimizer(
         )
     } else {
         slim_obstacles_lateral(&mut cand2, 0.82);
-        (
-            "안 2: 내부 유로 간극 18% 확장".to_string(),
-            "Option 2: +18% Internal Passage Clearance".to_string(),
-        )
+        if base.category == ScenarioCategory::ExternalWindTunnel {
+            (
+                "안 2: 물체 폭 18% 축소".to_string(),
+                "Option 2: -18% Body Width".to_string(),
+            )
+        } else {
+            (
+                "안 2: 내부 유로 간극 18% 확장".to_string(),
+                "Option 2: +18% Internal Passage Clearance".to_string(),
+            )
+        }
     };
 
     let mut cand3 = base.clone();
@@ -659,56 +759,44 @@ pub fn run_auto_design_optimizer(
         (false, c3_ko, c3_en, cand3),
     ];
 
-    let total = specs.len();
-    on_progress(0, total);
-    let mut results = Vec::with_capacity(total);
+    let screening: Vec<Project> = specs
+        .iter()
+        .map(|(_, _, _, design)| {
+            let mut proj = design.clone();
+            proj.domain.grid_preset = GridPreset::Fast;
+            proj
+        })
+        .collect();
+    let cases = solve_cases(&screening, max_steps, cancel, on_progress);
+    if cases.iter().any(Option::is_none) {
+        return Vec::new();
+    }
+    let cost = |proj: &Project, sum: &SimulationSummary| candidate_objective_cost(proj, sum).max(1e-9);
     let mut base_cost = 1.0f32;
-
-    for (idx, (is_base, l_ko, l_en, mut full_proj)) in specs.into_iter().enumerate() {
-        if cancel.load(Ordering::Relaxed) {
-            break;
-        }
-        let mut run_proj = full_proj.clone();
-        run_proj.domain.grid_preset = GridPreset::Fast;
-        full_proj.domain.grid_preset = user_preset;
-
-        let mut engine = SimulationEngine::new_cpu(&run_proj);
-        let mut done = 0usize;
-        while done < n_steps {
-            if cancel.load(Ordering::Relaxed) {
-                break;
-            }
-            let chunk = (n_steps - done).min(20);
-            engine.step_n(chunk);
-            done += chunk;
-        }
-        if cancel.load(Ordering::Relaxed) {
-            break;
-        }
-        let sum = engine.summary(&run_proj);
-        let cost = candidate_objective_cost(&run_proj, &sum).max(1e-4);
-        if is_base {
+    let mut results = Vec::with_capacity(specs.len());
+    for (((is_baseline, label_ko, label_en, mut design), run), case) in
+        specs.into_iter().zip(&screening).zip(cases.into_iter().flatten())
+    {
+        design.domain.grid_preset = user_preset;
+        let sum = case.summary;
+        let cost = cost(run, &sum);
+        if is_baseline {
             base_cost = cost;
         }
-        let improvement_pct = if is_base {
-            0.0
-        } else {
-            ((base_cost - cost) / base_cost * 100.0).clamp(-99.0, 99.0)
-        };
         results.push(DesignCandidateRow {
-            is_baseline: is_base,
-            label_ko: l_ko,
-            label_en: l_en,
+            is_baseline,
+            label_ko,
+            label_en,
             pressure_drop_pa: sum.pressure_drop_pa,
             max_velocity_m_s: sum.max_velocity_m_s,
             drag_coeff_cd: sum.drag_coeff_cd,
             dead_zone_pct: sum.dead_zone_pct,
             max_temp_c: sum.max_temp_c,
             verdict: sum.overall_verdict,
-            improvement_pct,
-            candidate_project: full_proj,
+            steady: case.steady,
+            improvement_pct: ((base_cost - cost) / base_cost * 100.0).clamp(-99.0, 99.0),
+            candidate_project: design,
         });
-        on_progress(idx + 1, total);
     }
 
     // Keep Baseline at index 0, sort remaining candidates descending by improvement_pct

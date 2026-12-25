@@ -38,6 +38,57 @@ pub enum FieldKind {
 }
 
 impl FieldKind {
+    /// Name used by the command line and the MCP server.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::VelocityMag => "velocity",
+            Self::MeanVelocityMag => "mean_velocity",
+            Self::Pressure => "pressure",
+            Self::Vorticity => "vorticity",
+            Self::QCriterion => "q_criterion",
+            Self::TurbulenceRms => "vel_rms",
+            Self::WallShearStress => "wss",
+            Self::YPlus => "y_plus",
+            Self::TurbulentViscosity => "eddy_viscosity",
+            Self::AirAge => "air_age",
+            Self::LiquidFraction => "liquid_alpha",
+            Self::SpeciesConc => "species_ppm",
+            Self::TemperatureC => "temperature",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        let id = match id.trim().to_ascii_lowercase().as_str() {
+            "nut" => "eddy_viscosity".to_string(),
+            "temp" => "temperature".to_string(),
+            other => other.to_string(),
+        };
+        Self::ALL.into_iter().find(|f| f.id() == id)
+    }
+
+    /// Field that shows the point of a project at first sight.
+    pub fn main_of(project: &Project) -> Self {
+        if project.domain.multiphase_vof {
+            Self::LiquidFraction
+        } else if project.domain.thermal_enabled {
+            Self::TemperatureC
+        } else if project.domain.species_enabled {
+            Self::SpeciesConc
+        } else {
+            Self::VelocityMag
+        }
+    }
+
+    /// Colours that suit the field.
+    pub fn default_colormap(self) -> ColormapKind {
+        match self {
+            Self::SpeciesConc | Self::TurbulenceRms | Self::YPlus => ColormapKind::Viridis,
+            Self::Pressure => ColormapKind::Coolwarm,
+            Self::WallShearStress | Self::TemperatureC => ColormapKind::Inferno,
+            _ => ColormapKind::Turbo,
+        }
+    }
+
     pub const ALL: [Self; 13] = [
         Self::VelocityMag,
         Self::MeanVelocityMag,

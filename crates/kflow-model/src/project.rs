@@ -48,6 +48,15 @@ pub enum GridPreset {
 }
 
 impl GridPreset {
+    /// Presets with a fixed resolution and the names the command line and the MCP server use.
+    pub const NAMED: [(&'static str, Self); 5] = [
+        ("fast", Self::Fast),
+        ("standard", Self::Standard),
+        ("fine", Self::Fine),
+        ("ultra", Self::Ultra),
+        ("contract", Self::Contract),
+    ];
+
     pub fn label(self, ko: bool) -> &'static str {
         match (self, ko) {
             (Self::Fast, true) => "빠름 (초기 검토 · 실시간)",

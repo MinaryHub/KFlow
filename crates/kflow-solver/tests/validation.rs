@@ -211,20 +211,17 @@ fn test_parametric_sweep_velocity_pressure_drop() {
     proj.domain.grid_preset = GridPreset::Custom;
     proj.domain.custom_cells = [28, 16, 14];
 
-    let rows = run_parametric_sweep(&proj, SweepParam::InletVelocity, &[4.0, 12.0], 70, false);
+    let limit = kflow_solver::MAX_CASE_STEPS;
+    let rows = run_parametric_sweep(&proj, SweepParam::InletVelocity, &[4.0, 12.0], limit, false);
     assert_eq!(rows.len(), 2);
-    assert!(
-        rows[1].max_velocity_m_s > rows[0].max_velocity_m_s * 1.8,
-        "Higher inlet velocity should scale peak flow speed: {:.2} vs {:.2} m/s",
-        rows[0].max_velocity_m_s,
-        rows[1].max_velocity_m_s
-    );
-    assert!(
-        rows[1].pressure_drop_pa >= rows[0].pressure_drop_pa,
-        "Higher velocity should yield higher ΔP: {:.2} vs {:.2} Pa",
-        rows[0].pressure_drop_pa,
-        rows[1].pressure_drop_pa
-    );
+    assert!(rows.iter().all(|r| r.steady), "every case is solved to a steady flow: {rows:?}");
+    // Three times the speed: three times the peak speed, nine times the losses, the same Cd
+    let ratio = |f: fn(&kflow_solver::SweepRow) -> f32| f(&rows[1]) / f(&rows[0]);
+    let (speed, drop, cd) =
+        (ratio(|r| r.max_velocity_m_s), ratio(|r| r.pressure_drop_pa), ratio(|r| r.drag_coeff_cd));
+    assert!((speed / 3.0 - 1.0).abs() < 0.05, "peak speed grew {speed:.2} times");
+    assert!((drop / 9.0 - 1.0).abs() < 0.10, "pressure drop grew {drop:.2} times");
+    assert!((cd - 1.0).abs() < 0.05, "Cd changed {cd:.2} times");
     let csv = export_sweep_csv(SweepParam::InletVelocity, &rows);
     assert!(csv.contains("inlet_velocity (m/s),max_velocity_m_s,pressure_drop_Pa"));
 }
@@ -270,6 +267,36 @@ fn test_checkpoint_save_and_restore_roundtrip() {
         (sum_before.pressure_drop_pa - sum_after.pressure_drop_pa).abs() < 1e-3,
         "Restored checkpoint ΔP should match exactly"
     );
+}
+
+#[test]
+fn test_checkpoint_keeps_temperature_and_time_averages() {
+    let mut proj = preset_by_id("room_ventilation");
+    proj.domain.thermal_enabled = true;
+    proj.domain.grid_preset = GridPreset::Custom;
+    proj.domain.custom_cells = [20, 16, 12];
+    let mut sim = SimulationEngine::new_cpu(&proj);
+    sim.step_n(30);
+    // Give every cell its own temperature
+    let bytes = save_checkpoint_bytes(&proj, &sim).expect("saved");
+    let mut ckpt = load_checkpoint_bytes(&bytes).expect("loaded").1.expect("fields");
+    let n = ckpt.fields.temperature_c.len();
+    for (i, t) in ckpt.fields.temperature_c.iter_mut().enumerate() {
+        *t = 20.0 + 30.0 * i as f32 / n as f32;
+    }
+    sim.restore_checkpoint(ckpt);
+    let before = sim.fields().clone();
+    assert!(before.avg_samples > 0, "the run collects time averages");
+
+    let bytes = save_checkpoint_bytes(&proj, &sim).expect("saved");
+    let after = load_checkpoint_bytes(&bytes).expect("loaded").1.expect("fields").fields;
+    assert_eq!(after.temperature_c, before.temperature_c);
+    assert_eq!(after.mean_velocity, before.mean_velocity);
+    assert_eq!(after.mean_pressure_pa, before.mean_pressure_pa);
+    assert_eq!(after.avg_samples, before.avg_samples);
+    for (a, b) in after.vel_rms.iter().zip(&before.vel_rms) {
+        assert!((a - b).abs() < 1e-4, "fluctuation {a} vs {b}");
+    }
 }
 
 #[test]

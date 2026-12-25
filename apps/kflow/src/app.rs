@@ -1,5 +1,7 @@
 //! Native cross-platform winit + wgpu + egui application loop for Windows, macOS, Linux, and Android.
 
+use std::cell::Cell;
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
@@ -8,21 +10,21 @@ use std::time::{Duration, Instant};
 use kflow_kreate::{
     read_kreate_or_cad_file, KreateBridgeClient, KreateSessionLink, SessionEvent,
 };
-use kflow_mcp_core::bridge::BridgeServer;
-use kflow_mcp_core::execute_on_parts;
+use kflow_mcp_core::bridge::{BridgeRequest, BridgeServer};
+use kflow_mcp_core::{execute_on_parts, run_report, run_study, Host, RunRequest};
 use kflow_model::{display_name, preset_by_id, Project};
 use kflow_render::{
-    build_scene_geometry, render_png_with_device, DrawOptions, OrbitCamera, PartShadeMode,
-    SceneGeometryBuffers, SliceAxis, ViewportRenderer, ViewportSettings,
+    build_scene_geometry, render_png_with_device, DrawOptions, OrbitCamera, SceneGeometryBuffers,
+    ViewportRenderer, ViewportSettings,
 };
 use kflow_solver::{
     encode_png_base64, export_client_html_report, export_colored_mesh_obj, export_grid_study_csv,
     export_line_rake_csv, export_markdown_report, export_probe_history_csv, export_slice_csv,
     export_sweep_csv, export_vti_xml, export_vtk, load_checkpoint_file, probe_at_point,
     run_auto_design_optimizer, run_grid_independence_study, run_parametric_sweep_with_progress,
-    save_checkpoint_file, ColormapKind, DesignCandidateRow, FieldKind, GridStudyRow,
+    save_checkpoint_file, DesignCandidateRow, GridStudyRow,
     ProbeHistoryPoint, ResidualPoint, RoiRefinementResult, SimulationEngine, SimulationSummary,
-    SweepRow,
+    SweepRow, MAX_CASE_STEPS,
 };
 use kflow_updater::{
     check_for_update, cleanup_previous_update, download_and_install_update_with_options,
@@ -49,6 +51,8 @@ const MIN_BATCH_INTERVAL: Duration = Duration::from_millis(33);
 const LIVE_BATCH_SECS: f32 = 0.06;
 /// Batch length while Auto-Solve runs flat out.
 const AUTO_BATCH_SECS: f32 = 0.12;
+/// Longest batch when the window is so slow that short ones would leave the solver idle.
+const MAX_BATCH_SECS: f32 = 0.4;
 /// Batch length while the user is changing the view, so that edits show up quickly.
 const EDIT_BATCH_SECS: f32 = 0.015;
 /// Batches that may crash in a row before the solver stops retrying the project.
@@ -255,6 +259,46 @@ impl GfxState {
     }
 }
 
+/// A simulation that an MCP client asked for and that runs in the window's own solver.
+struct RemoteRun {
+    req: BridgeRequest,
+    /// Steps still to do.
+    left: usize,
+    until_converged: bool,
+}
+
+/// Runs MCP tools with the window's graphics device.
+struct WindowHost {
+    solver_gpu: Option<SharedGpu>,
+    viewport: Option<(Arc<wgpu::Device>, Arc<wgpu::Queue>)>,
+    /// The tool replaced the solver.
+    replaced: Cell<bool>,
+}
+
+impl Host for WindowHost {
+    fn new_engine(&self, project: &Project) -> SimulationEngine {
+        self.replaced.set(true);
+        SimulationEngine::new(project, self.solver_gpu.clone())
+    }
+
+    fn render_png(
+        &self,
+        project: &Project,
+        engine: &SimulationEngine,
+        view: &ViewportSettings,
+        camera: &OrbitCamera,
+        size: [u32; 2],
+    ) -> Result<Vec<u8>, String> {
+        let (grid, fields, [w, h]) = (engine.grid(), engine.fields(), size);
+        match &self.viewport {
+            Some((device, queue)) => {
+                render_png_with_device(device, queue, project, grid, fields, view, camera, w, h)
+            }
+            None => kflow_render::render_headless_png(project, grid, fields, view, camera, w, h),
+        }
+    }
+}
+
 pub struct KFlowApp {
     proxy: EventLoopProxy<UserWake>,
     egui_ctx: egui::Context,
@@ -301,6 +345,8 @@ pub struct KFlowApp {
     secs_per_step: f32,
     /// Steps requested by "step once" / frame stepping.
     step_request: usize,
+    /// How long finished batches wait for the window on average.
+    batch_idle_secs: f32,
     reset_avg_request: bool,
     /// Fine steps of a requested focus refinement.
     roi_request: Option<usize>,
@@ -316,6 +362,9 @@ pub struct KFlowApp {
     /// Next time egui asked to be repainted (tooltips, animations, cursor blink).
     next_repaint_at: Option<Instant>,
     bridge: Option<BridgeServer>,
+    /// Requests of MCP clients that wait for the running one.
+    remote_queue: VecDeque<BridgeRequest>,
+    remote_run: Option<RemoteRun>,
     kreate_session: Option<KreateSessionLink>,
     initial_file: Option<PathBuf>,
     worker_rx: Option<mpsc::Receiver<WorkerMessage>>,
@@ -406,6 +455,7 @@ impl KFlowApp {
             next_batch_at: None,
             secs_per_step: 0.0,
             step_request: 0,
+            batch_idle_secs: 0.0,
             reset_avg_request: false,
             roi_request: None,
             rake_dirty: false,
@@ -419,6 +469,8 @@ impl KFlowApp {
             last_frame_at: Instant::now(),
             next_repaint_at: None,
             bridge,
+            remote_queue: VecDeque::new(),
+            remote_run: None,
             kreate_session: None,
             initial_file,
             worker_rx: None,
@@ -529,13 +581,14 @@ impl KFlowApp {
 
         let live = self.ui_state.running && !self.pending_rebuild && self.replay_pos.is_none();
         let auto = self.ui_state.auto_solve_active();
+        let remote = self.remote_run.as_ref().map(|run| run.left);
         let mut steps = std::mem::take(&mut self.step_request);
         self.last_accum_at = now;
-        if live {
+        if live || remote.is_some() {
             let budget = if self.geom_dirty {
                 EDIT_BATCH_SECS
-            } else if auto {
-                AUTO_BATCH_SECS
+            } else if auto || remote.is_some() {
+                (2.0 * self.batch_idle_secs).clamp(AUTO_BATCH_SECS, MAX_BATCH_SECS)
             } else {
                 LIVE_BATCH_SECS
             };
@@ -544,7 +597,9 @@ impl KFlowApp {
             } else {
                 self.ui_state.steps_per_frame.max(1)
             };
-            if auto {
+            if let Some(left) = remote {
+                steps += max_steps.min(left);
+            } else if auto {
                 steps += max_steps;
             } else {
                 let rate = if self.ui_state.sync_solver_speed {
@@ -569,7 +624,7 @@ impl KFlowApp {
             self.step_accum = 0.0;
         }
 
-        let playing = self.ui_state.running && !self.pending_rebuild;
+        let playing = (self.ui_state.running && !self.pending_rebuild) || remote.is_some();
         let fields_changed = self.fields_dirty || steps > 0;
         let geometry_due = self.geom_dirty
             || self.cached_geom.is_none()
@@ -629,6 +684,8 @@ impl KFlowApp {
         };
         self.engine.put(done.engine);
         self.worker_failures = 0;
+        let idle = done.finished_at.elapsed().as_secs_f32();
+        self.batch_idle_secs = self.batch_idle_secs * 0.8 + idle * 0.2;
         if done.steps > 0 {
             let per_step = (done.step_time.as_secs_f32() / done.steps as f32).max(1e-7);
             self.secs_per_step = if self.secs_per_step > 0.0 {
@@ -666,6 +723,28 @@ impl KFlowApp {
         }
         if done.steps > 0 {
             self.drive_auto_solve();
+            self.drive_remote_run(done.steps);
+        }
+    }
+
+    /// Answers the MCP client once its simulation has run.
+    fn drive_remote_run(&mut self, steps: usize) {
+        let Some(run) = self.remote_run.as_mut() else {
+            return;
+        };
+        run.left = run.left.saturating_sub(steps);
+        let steady = run.until_converged && self.engine.is_converged(&self.project);
+        if run.left > 0 && !steady {
+            return;
+        }
+        if let Some(run) = self.remote_run.take() {
+            let step = self.engine.step_count();
+            run.req.answer(Ok(run_report(&self.project, &self.engine)));
+            self.geom_dirty = true;
+            self.say(
+                format!("🔌 MCP 요청 해석 완료 (Step {step})"),
+                format!("🔌 Simulation requested over MCP finished (step {step})"),
+            );
         }
     }
 
@@ -901,13 +980,23 @@ impl KFlowApp {
 
     fn rebuild_solver(&mut self) {
         self.discard_batch();
-        let engine = SimulationEngine::new(&self.project, self.shared_gpu());
-        self.summary = engine.summary(&self.project);
+        self.engine
+            .put(SimulationEngine::new(&self.project, self.shared_gpu()));
+        self.solver_replaced();
+    }
+
+    /// Brings everything that belonged to the previous solver in line with a new one.
+    fn solver_replaced(&mut self) {
+        self.summary = self.engine.summary(&self.project);
         self.ui_state.last_click_probe = self
             .view
             .active_probe
-            .map(|ap| probe_at_point(ap, engine.grid(), engine.fields()));
-        self.engine.put(engine);
+            .map(|ap| probe_at_point(ap, self.engine.grid(), self.engine.fields()));
+        if let Some(run) = self.remote_run.take() {
+            run.req.answer(Err(
+                "the setup changed in the KFlow window during the run; run the simulation again".into(),
+            ));
+        }
         self.worker_failures = 0;
         self.secs_per_step = 0.0;
         self.step_request = 0;
@@ -1424,13 +1513,15 @@ impl KFlowApp {
                     if self.worker_rx.is_some() {
                         continue;
                     }
-                    let values: Vec<f32> = self
+                    let values: Option<Vec<f32>> = self
                         .ui_state
                         .sweep_values_str
                         .split(',')
-                        .filter_map(|s| s.trim().parse::<f32>().ok())
-                        .filter(|v| v.is_finite())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.parse::<f32>().ok().filter(|v| v.is_finite()))
                         .collect();
+                    let values = values.unwrap_or_default();
                     if values.is_empty() {
                         self.say(
                             "스윕 값 형식 오류 (예: 1.0, 2.5, 4.5)",
@@ -1916,7 +2007,7 @@ impl KFlowApp {
                             .into()
                     };
                     std::thread::spawn(move || {
-                        let rows = run_auto_design_optimizer(&base, 90, &cancel, |done, tot| {
+                        let rows = run_auto_design_optimizer(&base, MAX_CASE_STEPS, &cancel, |done, tot| {
                             let _ = tx.send(WorkerMessage::OptProgress(done, tot));
                             let _ = proxy.send_event(UserWake::WorkerUpdate);
                         });
@@ -1996,102 +2087,10 @@ impl KFlowApp {
             Some(encode_png_base64(&png))
         };
 
-        let mut shots = Vec::with_capacity(4);
-        let mut cam_iso = self.camera.clone();
-        cam_iso.fit_bounds(self.project.domain.min, self.project.domain.max);
-        cam_iso.set_standard_view("iso");
-
-        // 1. 3D Isometric Velocity Streamlines (using user's live camera or clean iso)
-        let mut vs1 = self.view.clone();
-        vs1.dark_background = false;
-        vs1.show_streamlines = !self.project.domain.multiphase_vof;
-        vs1.show_slice = true;
-        if let Some(b64) = render_view(&vs1, &self.camera) {
-            shots.push((
-                if ko {
-                    "1. 3D 현재 뷰포트 · 유선 및 유동 분포"
-                } else {
-                    "1. 3D Isometric Streamlines & Flow Distribution"
-                },
-                b64,
-            ));
-        }
-
-        // 2. Side Section: Temperature CHT (if thermal) or Static Pressure
-        let mut vs2 = vs1.clone();
-        vs2.slice_axis = SliceAxis::Y;
-        vs2.slice_pos = 0.5;
-        vs2.show_streamlines = false;
-        vs2.show_contours = true;
-        if self.project.domain.thermal_enabled {
-            vs2.field = FieldKind::TemperatureC;
-            vs2.colormap = ColormapKind::Inferno;
-        } else {
-            vs2.field = FieldKind::Pressure;
-            vs2.colormap = ColormapKind::Coolwarm;
-            vs2.part_mode = PartShadeMode::PressureSurface;
-        }
-        let mut cam_front = cam_iso.clone();
-        cam_front.set_standard_view("front");
-        if let Some(b64) = render_view(&vs2, &cam_front) {
-            shots.push((
-                if self.project.domain.thermal_enabled {
-                    if ko {
-                        "2. 측면 중심 단면 · 온도 및 고체 복합열전달 (°C)"
-                    } else {
-                        "2. Side Center Section — Temperature & CHT (°C)"
-                    }
-                } else if ko {
-                    "2. 측면 중심 단면 · 정압 분포 및 표면 압력 (Pa)"
-                } else {
-                    "2. Side Center Section — Static & Surface Pressure (Pa)"
-                },
-                b64,
-            ));
-        }
-
-        // 3. Top Horizontal Plan Slice (Wake & Circulation)
-        let mut vs3 = vs1.clone();
-        vs3.slice_axis = SliceAxis::Z;
-        vs3.slice_pos = 0.5;
-        vs3.field = FieldKind::VelocityMag;
-        vs3.colormap = ColormapKind::Turbo;
-        vs3.show_vectors = true;
-        vs3.show_streamlines = false;
-        let mut cam_top = cam_iso.clone();
-        cam_top.set_standard_view("top");
-        if let Some(b64) = render_view(&vs3, &cam_top) {
-            shots.push((
-                if ko {
-                    "3. 상면 수평 단면 · 유속 벡터 및 후류 재순환"
-                } else {
-                    "3. Top Plan Section — Velocity Vectors & Wake"
-                },
-                b64,
-            ));
-        }
-
-        // 4. Cross-Flow X Slice (Downstream Wake / Vorticity)
-        let mut vs4 = vs1.clone();
-        vs4.slice_axis = SliceAxis::X;
-        vs4.slice_pos = 0.65;
-        vs4.field = FieldKind::Vorticity;
-        vs4.colormap = ColormapKind::Viridis;
-        vs4.show_contours = true;
-        let mut cam_right = cam_iso;
-        cam_right.set_standard_view("right");
-        if let Some(b64) = render_view(&vs4, &cam_right) {
-            shots.push((
-                if ko {
-                    "4. 하류 횡단면 (X=65%) · 와도(Vorticity) 및 이차 유동"
-                } else {
-                    "4. Downstream Cross-Section (X=65%) — Vorticity & Swirl"
-                },
-                b64,
-            ));
-        }
-
-        shots
+        kflow_render::report_views(&self.project, &self.view, &self.camera, ko)
+            .iter()
+            .filter_map(|(caption, vs, cam)| Some((*caption, render_view(vs, cam)?)))
+            .collect()
     }
 
     /// World-space end points of the line profile.
@@ -2599,54 +2598,112 @@ impl KFlowApp {
         }
     }
 
+    /// Answers requests of MCP clients in the order they came in.
     fn poll_mcp_bridge(&mut self) {
-        let Some(bridge) = self.bridge.as_ref() else {
-            return;
-        };
-        let pending = bridge.pending();
-        if pending.is_empty() {
-            return;
+        if let Some(bridge) = self.bridge.as_ref() {
+            self.remote_queue.extend(bridge.pending());
         }
-        self.settle();
-        for req in pending {
-            let dev_pair = self.gfx.as_ref().map(|g| (g.device.clone(), g.queue.clone()));
-            let capture_fn = |proj: &Project,
-                              eng: &SimulationEngine,
-                              view: &ViewportSettings,
-                              cam: &OrbitCamera,
-                              w: u32,
-                              h: u32|
-             -> Result<Vec<u8>, String> {
-                if let Some((dev, queue)) = &dev_pair {
-                    render_png_with_device(
-                        dev,
-                        queue,
-                        proj,
-                        eng.grid(),
-                        eng.fields(),
-                        view,
-                        cam,
-                        w,
-                        h,
-                    )
-                } else {
-                    kflow_render::render_headless_png(proj, eng.grid(), eng.fields(), view, cam, w, h)
-                }
+        while self.remote_run.is_none() {
+            let Some(req) = self.remote_queue.pop_front() else {
+                return;
             };
-            let res = execute_on_parts(
-                &mut self.project,
-                &mut self.engine,
-                &mut self.view,
-                &mut self.camera,
-                &req.method,
-                &req.params,
-                Some(&capture_fn),
-            );
-            req.answer(res);
-            self.summary = self.engine.summary(&self.project);
-            self.geom_dirty = true;
+            self.answer_remote(req);
         }
-        self.sync_undo_base();
+    }
+
+    fn answer_remote(&mut self, req: BridgeRequest) {
+        let method = req.method.as_str();
+        if method == "run_simulation" {
+            match RunRequest::parse(&self.project, &req.params) {
+                Ok(run) => {
+                    let steps = run.steps;
+                    self.remote_run = Some(RemoteRun {
+                        req,
+                        left: steps,
+                        until_converged: run.until_converged,
+                    });
+                    self.replay_pos = None;
+                    self.say(
+                        format!("🔌 MCP 요청 해석 실행 중… (최대 {steps} 스텝)"),
+                        format!("🔌 Running a simulation requested over MCP… (up to {steps} steps)"),
+                    );
+                    self.pump_solver();
+                }
+                Err(why) => req.answer(Err(why)),
+            }
+            return;
+        }
+        if matches!(method, "run_parametric_sweep" | "run_grid_independence") {
+            // Works on copies of the project, so the window can go on
+            let project = self.project.clone();
+            self.say(
+                "🔌 MCP 요청 비교 해석을 백그라운드에서 실행 중…",
+                "🔌 Running a study requested over MCP in the background…",
+            );
+            std::thread::spawn(move || {
+                let never = AtomicBool::new(false);
+                let res = run_study(&project, &req.method, &req.params, &never);
+                req.answer(res.unwrap_or_else(|| Err("unknown study".into())));
+            });
+            return;
+        }
+
+        self.settle();
+        let before = self.project.clone();
+        let host = WindowHost {
+            solver_gpu: self.shared_gpu(),
+            viewport: self.gfx.as_ref().map(|g| (g.device.clone(), g.queue.clone())),
+            replaced: Cell::new(false),
+        };
+        let res = execute_on_parts(
+            &mut self.project,
+            &mut self.engine,
+            &mut self.view,
+            &mut self.camera,
+            method,
+            &req.params,
+            &host,
+        );
+        if res.is_ok() {
+            let path = req.params.get("path").and_then(|p| p.as_str()).map(PathBuf::from);
+            let is_project = path
+                .as_ref()
+                .and_then(|p| p.extension())
+                .is_some_and(|e| e.eq_ignore_ascii_case("kflow") || e.eq_ignore_ascii_case("json"));
+            match method {
+                "load_preset" => {
+                    self.saved_project = self.project.clone();
+                    self.project_path = None;
+                }
+                "open_file" if is_project => {
+                    self.saved_project = self.project.clone();
+                    self.project_path = path;
+                }
+                "open_file" => self.project_path = None,
+                "save_project" => {
+                    self.saved_project = self.project.clone();
+                    self.project_path = path;
+                }
+                _ => {}
+            }
+        }
+        if self.project != before {
+            self.push_undo_snapshot(before);
+        }
+        if host.replaced.get() {
+            let restored = self.engine.step_count() > 0;
+            self.solver_replaced();
+            if restored {
+                self.ui_state.running = false;
+                self.ui_state.auto_solve = None;
+            }
+        } else {
+            self.summary = self.engine.summary(&self.project);
+            self.sync_undo_base();
+        }
+        self.sync_histories();
+        self.geom_dirty = true;
+        req.answer(res);
     }
 
     /// Minimum interval between full geometry rebuilds while the solver is running. Adapts to the
@@ -2971,9 +3028,17 @@ impl ApplicationHandler<UserWake> for KFlowApp {
     }
 
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserWake) {
-        if matches!(event, UserWake::SolverBatch) {
+        match event {
             // Keep the solver busy without waiting for the next display refresh
-            self.pump_solver();
+            UserWake::SolverBatch => {
+                self.pump_solver();
+                if self.remote_run.is_none() && !self.remote_queue.is_empty() {
+                    self.poll_mcp_bridge();
+                }
+            }
+            // A minimised window is not redrawn but still has to answer
+            UserWake::BridgeRequest => self.poll_mcp_bridge(),
+            _ => {}
         }
         if let Some(g) = &self.gfx {
             g.window.request_redraw();

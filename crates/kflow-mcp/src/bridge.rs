@@ -7,12 +7,20 @@
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, SystemTime};
 
 use serde_json::{json, Value};
 
-const ANSWER_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long a caller waits for the window. Solving can take minutes, everything else is quick.
+fn answer_timeout(method: &str) -> Duration {
+    Duration::from_secs(match method {
+        "run_simulation" | "run_parametric_sweep" | "run_grid_independence" => 3600,
+        _ => 120,
+    })
+}
+
+const BAD_TOKEN: &str = "invalid bridge token";
 
 pub struct BridgeRequest {
     pub method: String,
@@ -129,7 +137,7 @@ fn handle_conn(
         };
         let tok = msg.get("token").and_then(Value::as_str).unwrap_or("");
         if tok != expected_token {
-            let _ = writeln!(writer, "{}", json!({"error": "invalid bridge token"}));
+            let _ = writeln!(writer, "{}", json!({"error": BAD_TOKEN}));
             let _ = writer.flush();
             break;
         }
@@ -140,6 +148,7 @@ fn handle_conn(
             .to_string();
         let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
 
+        let timeout = answer_timeout(&method);
         let (rtx, rrx) = mpsc::channel();
         if tx
             .send(BridgeRequest {
@@ -153,10 +162,15 @@ fn handle_conn(
         }
         wake();
 
-        let reply = match rrx.recv_timeout(ANSWER_TIMEOUT) {
+        let reply = match rrx.recv_timeout(timeout) {
             Ok(Ok(val)) => json!({ "ok": val }),
             Ok(Err(why)) => json!({ "error": why }),
-            Err(_) => json!({ "error": "KFlow window timed out answering request" }),
+            Err(RecvTimeoutError::Timeout) => {
+                json!({ "error": "KFlow window timed out answering request" })
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                json!({ "error": "the KFlow window was closed before it could answer" })
+            }
         };
         if writeln!(writer, "{reply}")
             .and_then(|_| writer.flush())
@@ -235,7 +249,8 @@ impl BridgeClient {
             else {
                 continue;
             };
-            let _ = stream.set_read_timeout(Some(ANSWER_TIMEOUT));
+            // The window reports its own timeout first
+            let _ = stream.set_read_timeout(Some(answer_timeout(method) + Duration::from_secs(5)));
             let req = json!({
                 "token": token,
                 "method": method,
@@ -249,13 +264,21 @@ impl BridgeClient {
             }
             let mut reader = BufReader::new(stream);
             let mut line = String::new();
-            if reader.read_line(&mut line).is_err() || line.is_empty() {
-                continue;
+            match reader.read_line(&mut line) {
+                Ok(0) => continue,
+                Ok(_) => {}
+                // The window has the request: running it once more elsewhere would give an answer
+                // for another project
+                Err(e) => return Some(Err(format!("no answer from the KFlow window: {e}"))),
             }
             let Ok(reply) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
             if let Some(err) = reply.get("error").and_then(Value::as_str) {
+                if err == BAD_TOKEN {
+                    // Left over from a window that is gone; its port belongs to another one now
+                    continue;
+                }
                 return Some(Err(err.to_string()));
             }
             return Some(Ok(reply.get("ok").cloned().unwrap_or(Value::Null)));

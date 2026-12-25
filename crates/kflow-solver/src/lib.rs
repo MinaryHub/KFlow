@@ -42,7 +42,7 @@ pub use post::{
     PointProbe, ProbeReading, SafetyVerdict, SimulationSummary, StreamlinePoint,
 };
 pub use report_html::{encode_png_base64, export_client_html_report};
-pub use sweep::{
+pub use sweep::{solve_case, CaseResult, MAX_CASE_STEPS, 
     export_grid_study_csv, export_probe_history_csv, export_sweep_csv, run_auto_design_optimizer,
     run_grid_independence_study, run_parametric_sweep, run_parametric_sweep_with_progress,
     DesignCandidateRow, GridStudyRow, SweepParam, SweepRow,
@@ -59,6 +59,9 @@ pub struct ResidualPoint {
     pub velocity_residual: f32,
     pub max_speed_m_s: f32,
     pub pressure_drop_pa: f32,
+    /// Hottest cell [°C]; 0 without heat transfer.
+    #[serde(default)]
+    pub max_temp_c: f32,
 }
 
 /// Summary returned by a coupled 2-Way Multi-Level Lagrava AMR (`2:1` / `4:1`) Auto-Focus mesh refinement pass.
@@ -470,7 +473,7 @@ impl SimulationEngine {
     }
 
     /// Returns `true` once the flow has crossed the domain, its velocity hardly changes any more and
-    /// pressure drop and peak speed have stayed level for half a crossing.
+    /// pressure drop, peak speed and peak temperature have stayed level for half a crossing.
     pub fn is_converged(&self, project: &Project) -> bool {
         let steps = self.step_count();
         if project.domain.multiphase_vof || steps < 40 || self.history.len() < 3 {
@@ -490,16 +493,22 @@ impl SimulationEngine {
         }
         // Pressure waves from the start-up fade much more slowly than the velocity residual
         let since = steps - (0.5 * steps as f32 / crossings) as u64;
-        let (mut drop, mut speed) = ((f32::MAX, f32::MIN), (f32::MAX, f32::MIN));
+        let mut drop = (f32::MAX, f32::MIN);
+        let (mut speed, mut temp) = (drop, drop);
         for (i, pt) in self.history.iter().rev().enumerate() {
             if i >= 3 && pt.step < since {
                 break;
             }
             drop = (drop.0.min(pt.pressure_drop_pa), drop.1.max(pt.pressure_drop_pa));
             speed = (speed.0.min(pt.max_speed_m_s), speed.1.max(pt.max_speed_m_s));
+            temp = (temp.0.min(pt.max_temp_c), temp.1.max(pt.max_temp_c));
         }
         let dynamic = 0.5 * self.scaling().rho_phys * peak * peak;
-        drop.1 - drop.0 <= 0.05 * dynamic.max(drop.1) && speed.1 - speed.0 <= 0.03 * speed.1
+        // Solids heat up more slowly than the flow develops
+        let heating = (temp.1 - project.domain.ambient_temp_c).abs().max(1.0);
+        drop.1 - drop.0 <= 0.05 * dynamic.max(drop.1)
+            && speed.1 - speed.0 <= 0.03 * speed.1
+            && (!project.domain.thermal_enabled || temp.1 - temp.0 <= 0.01 * heating)
     }
 
     /// Resets running time-averaging (`ū`, `p̄`) and RMS turbulence (`u'_rms`) statistics.
@@ -568,12 +577,18 @@ impl SimulationEngine {
             }
         }
         let [p_in, p_out] = port.map(|(sum, n)| (sum / n.max(1) as f64) as f32);
+        let max_temp_c = if self.scaling().thermal_enabled {
+            fields.temperature_c.par_iter().copied().reduce(|| f32::MIN, f32::max)
+        } else {
+            0.0
+        };
 
         let pt = ResidualPoint {
             step: self.step_count(),
             velocity_residual: vel_res,
             max_speed_m_s: max_sp,
             pressure_drop_pa: (p_in - p_out).abs(),
+            max_temp_c,
         };
         self.history.push(pt);
         if self.history.len() > 2000 {

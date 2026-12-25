@@ -5,15 +5,16 @@ use std::path::Path;
 
 use kflow_kreate::read_kreate_or_cad_file;
 use kflow_model::{
-    list_presets, preset_by_id, GridPreset, Language, Project, SolverBackendPref,
+    find_preset, list_presets, preset_by_id, GridPreset, Language, Project, SolverBackendPref,
     SolverPrecisionMode,
 };
-use kflow_render::{render_headless_png, OrbitCamera, ViewportSettings};
+use kflow_render::{render_headless_png, report_views, OrbitCamera, ViewportSettings};
 use kflow_solver::{
     encode_png_base64, export_client_html_report, export_grid_study_csv, export_markdown_report,
     export_slice_csv, export_sweep_csv, export_vti_xml, export_vtk, export_vv_markdown_report,
     load_checkpoint_file, run_grid_independence_study, run_parametric_sweep,
-    run_vv_benchmark_suite, save_checkpoint_file, FieldKind, SimulationEngine, SweepParam,
+    run_vv_benchmark_suite, save_checkpoint_file, FieldKind, LoadedCheckpoint, SimulationEngine,
+    SweepParam, MAX_CASE_STEPS,
 };
 use kflow_updater::{
     check_for_update, cleanup_previous_update, download_and_install_update, InstallOutcome,
@@ -21,6 +22,7 @@ use kflow_updater::{
 };
 
 fn print_help() {
+    let fields = FieldKind::ALL.map(FieldKind::id).join("|");
     println!(
         "kflowc {} — KFlow Headless 3D Fluid Dynamics (CFD) CLI\n\
          \n\
@@ -28,14 +30,65 @@ fn print_help() {
            kflowc presets\n\
            kflowc validate [--report <OUT.md>]\n\
            kflowc update [--check] [--force]\n\
-           kflowc run [--preset <ID> | --file <PATH>] [--steps <N>] [--grid fast|standard|fine|ultra|contract]\n\
-                      [--precision balanced|high] [--cpu] [--field velocity|mean_velocity|pressure|vorticity|q_criterion|vel_rms|wss|y_plus|nut|air_age|liquid_alpha|species_ppm|temperature]\n\
-                      [--vectors] [--no-contours] [--save <OUT.kflow>] [--vti <OUT.vti>] [--vtk <OUT.vtk>] [--csv <OUT.csv>] [--report <OUT.md>] [--html-report <OUT.html>] [--png <OUT.png>]\n\
+           kflowc run [--preset <ID> | --file <PATH>] [--steps <N> | --until-converged]\n\
+                      [--grid fast|standard|fine|ultra|contract] [--precision balanced|high] [--cpu]\n\
+                      [--save <OUT.kflow>] [--vti <OUT.vti>] [--vtk <OUT.vtk>] [--csv <OUT.csv>]\n\
+                      [--report <OUT.md>] [--html-report <OUT.html>] [--lang ko|en]\n\
+                      [--png <OUT.png>] [--vectors] [--no-contours]\n\
+                      [--field {fields}]\n\
            kflowc sweep [--preset <ID> | --file <PATH>] --param <inlet_velocity|fan_pressure|porous_resistance|altitude_m>\n\
-                        --values <v1,v2,...> [--steps <N>] [--full-grid] [--csv <OUT.csv>]\n\
-           kflowc grid-study [--preset <ID> | --file <PATH>] [--steps <N>] [--csv <OUT.csv>]\n",
+                        --values <v1,v2,...> [--max-steps <N>] [--full-grid] [--csv <OUT.csv>]\n\
+           kflowc grid-study [--preset <ID> | --file <PATH>] [--max-steps <N>] [--csv <OUT.csv>]\n\
+         \n\
+         `run` does 160 steps unless told otherwise. The flow needs hundreds to thousands of steps to\n\
+         become steady: use --until-converged (at most {MAX_CASE_STEPS} steps, or --steps) for design values.\n\
+         `sweep` and `grid-study` solve every case until it is steady or --max-steps is reached.\n\
+         <PATH> is a .kflow project, a Kreate scene or a CAD/mesh file.\n",
         env!("CARGO_PKG_VERSION")
     );
+}
+
+/// The project named by `--file` (project, Kreate scene or CAD file) or `--preset`, with the
+/// solution stored in the file.
+fn load_input(
+    preset: &str,
+    file: Option<&str>,
+) -> Result<(Project, Option<LoadedCheckpoint>), String> {
+    let Some(file) = file else {
+        let project = find_preset(preset).ok_or_else(|| {
+            let ids: Vec<_> = list_presets().iter().map(|p| p.id).collect();
+            format!("unknown preset `{preset}` (use {})", ids.join("|"))
+        })?;
+        return Ok((project, None));
+    };
+    let path = Path::new(file);
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if ext == "kflow" || ext == "json" {
+        return load_checkpoint_file(path);
+    }
+    let mut project = Project::default();
+    project.preset_id = None;
+    project.replace_parts(read_kreate_or_cad_file(path, None, 1)?);
+    project.name = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Model")
+        .to_string();
+    project.fit_domain_around_parts(0.6, 1.4, 0.5);
+    Ok((project, None))
+}
+
+fn parse_steps(name: &str, value: Option<&String>) -> Result<usize, String> {
+    value
+        .ok_or_else(|| format!("{name} needs N"))?
+        .parse()
+        .ok()
+        .filter(|n| *n > 0)
+        .ok_or_else(|| format!("{name} needs a whole number above 0"))
 }
 
 fn main() {
@@ -97,7 +150,9 @@ fn main() {
 fn cmd_run(args: &[String]) -> Result<(), String> {
     let mut preset = "wind_tunnel".to_string();
     let mut file_path: Option<String> = None;
-    let mut steps = 160usize;
+    let mut steps: Option<usize> = None;
+    let mut until_converged = false;
+    let mut lang = Language::Ko;
     let mut grid_override: Option<GridPreset> = None;
     let mut precision_override: Option<SolverPrecisionMode> = None;
     let mut force_cpu = false;
@@ -108,7 +163,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     let mut out_report: Option<String> = None;
     let mut out_html_report: Option<String> = None;
     let mut out_png: Option<String> = None;
-    let mut field_str = "auto".to_string();
+    let mut field: Option<FieldKind> = None;
     let mut show_vectors = false;
     let mut show_contours = true;
 
@@ -117,22 +172,23 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         match a.as_str() {
             "--preset" => preset = it.next().ok_or("--preset needs ID")?.clone(),
             "--file" => file_path = Some(it.next().ok_or("--file needs PATH")?.clone()),
-            "--steps" => {
-                steps = it
-                    .next()
-                    .ok_or("--steps needs N")?
-                    .parse()
-                    .map_err(|_| "invalid --steps")?
+            "--steps" => steps = Some(parse_steps("--steps", it.next())?),
+            "--until-converged" => until_converged = true,
+            "--lang" => {
+                lang = match it.next().ok_or("--lang needs ko|en")?.as_str() {
+                    "ko" => Language::Ko,
+                    "en" => Language::En,
+                    other => return Err(format!("unknown --lang `{other}` (expected ko|en)")),
+                }
             }
             "--grid" => {
                 let g = it.next().ok_or("--grid needs value")?;
-                grid_override = Some(match g.as_str() {
-                    "fast" => GridPreset::Fast,
-                    "fine" => GridPreset::Fine,
-                    "ultra" => GridPreset::Ultra,
-                    "contract" => GridPreset::Contract,
-                    _ => GridPreset::Standard,
-                });
+                let named = GridPreset::NAMED.into_iter().find(|(id, _)| id == g);
+                let (_, preset) = named.ok_or_else(|| {
+                    let ids = GridPreset::NAMED.map(|(id, _)| id).join("|");
+                    format!("unknown --grid `{g}` (expected {ids})")
+                })?;
+                grid_override = Some(preset);
             }
             "--precision" => {
                 let pm = it.next().ok_or("--precision needs balanced|high")?;
@@ -148,7 +204,13 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
             "--vectors" => show_vectors = true,
             "--no-contours" => show_contours = false,
             "--save" => out_save = Some(it.next().ok_or("--save needs PATH")?.clone()),
-            "--field" => field_str = it.next().ok_or("--field needs name")?.clone(),
+            "--field" => {
+                let f = it.next().ok_or("--field needs name")?;
+                field = Some(FieldKind::from_id(f).ok_or_else(|| {
+                    let ids = FieldKind::ALL.map(FieldKind::id).join("|");
+                    format!("unknown --field `{f}` (expected {ids})")
+                })?);
+            }
             "--vti" => out_vti = Some(it.next().ok_or("--vti needs PATH")?.clone()),
             "--vtk" => out_vtk = Some(it.next().ok_or("--vtk needs PATH")?.clone()),
             "--csv" => out_csv = Some(it.next().ok_or("--csv needs PATH")?.clone()),
@@ -161,32 +223,8 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         }
     }
 
-    let mut restored_ckpt = None;
-    let mut project = if let Some(fp) = &file_path {
-        let p = Path::new(fp);
-        let ext = p
-            .extension()
-            .and_then(|s| s.to_str())
-            .map(str::to_ascii_lowercase)
-            .unwrap_or_default();
-        if ext == "kflow" || ext == "json" {
-            let (proj, ckpt) = load_checkpoint_file(p)?;
-            restored_ckpt = ckpt;
-            proj
-        } else {
-            let mut base = Project::default();
-            base.parts = read_kreate_or_cad_file(p, None, 1)?;
-            base.name = p
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("Model")
-                .to_string();
-            base.fit_domain_around_parts(0.6, 1.4, 0.5);
-            base
-        }
-    } else {
-        preset_by_id(&preset)
-    };
+    let (mut project, mut restored_ckpt) = load_input(&preset, file_path.as_deref())?;
+    let steps = steps.unwrap_or(if until_converged { MAX_CASE_STEPS } else { 160 });
 
     if let Some(gp) = grid_override {
         project.domain.grid_preset = gp;
@@ -226,9 +264,20 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
             "  step {:>4}/{} | vel_res={:.4e} | |u|_max={:.2} m/s | dP={:.2} Pa",
             res.step, steps, res.velocity_residual, res.max_speed_m_s, res.pressure_drop_pa
         );
+        if until_converged && engine.is_converged(&project) {
+            break;
+        }
     }
 
     let sum = engine.summary(&project);
+    if sum.converged {
+        println!("  steady after {} steps", engine.step_count());
+    } else if !project.domain.multiphase_vof {
+        println!(
+            "  NOT STEADY: the flow has crossed the domain {:.1} times and still changes; use --until-converged for design values",
+            sum.flow_throughs
+        );
+    }
     println!(
         "[Result] Verdict: {} | |u|_max: {:.2} m/s | dP: {:.2} Pa | Cd: {:.3} | Re: {:.0} | y+: {:.1} | WSS_max: {:.3} Pa | Fan: {:.1} CFM | CO2: {:.0}/{:.0} ppm | VOF: {:.2} L",
         sum.overall_verdict.label(false),
@@ -280,55 +329,26 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         println!("  wrote CSV -> {cp}");
     }
     if let Some(rp) = out_report {
-        std::fs::write(&rp, export_markdown_report(&project, &sum, Language::Ko))
+        std::fs::write(&rp, export_markdown_report(&project, &sum, lang))
             .map_err(|e| e.to_string())?;
         println!("  wrote Report -> {rp}");
     }
     if let Some(hp) = out_html_report {
+        let mut camera = OrbitCamera::default();
+        camera.fit_bounds(project.domain.min, project.domain.max);
+        let mut view = ViewportSettings::default();
+        view.field = FieldKind::main_of(&project);
+        view.colormap = view.field.default_colormap();
         let mut shots: Vec<(&str, String)> = Vec::new();
-        let mut cam_iso = OrbitCamera::default();
-        cam_iso.fit_bounds(project.domain.min, project.domain.max);
-        let vs_vel = ViewportSettings::default();
-        if let Ok(png) = render_headless_png(
-            &project,
-            engine.grid(),
-            engine.fields(),
-            &vs_vel,
-            &cam_iso,
-            960,
-            560,
-        ) {
-            shots.push(("1. 3D Isometric Velocity Streamlines", encode_png_base64(&png)));
-        }
-        let mut vs_p = ViewportSettings::default();
-        vs_p.field = if project.domain.thermal_enabled {
-            FieldKind::TemperatureC
-        } else {
-            FieldKind::Pressure
-        };
-        vs_p.colormap = if project.domain.thermal_enabled {
-            kflow_solver::ColormapKind::Inferno
-        } else {
-            kflow_solver::ColormapKind::Coolwarm
-        };
-        let mut cam_side = cam_iso.clone();
-        cam_side.yaw = -std::f32::consts::FRAC_PI_2;
-        cam_side.pitch = 0.08;
-        if let Ok(png) = render_headless_png(
-            &project,
-            engine.grid(),
-            engine.fields(),
-            &vs_p,
-            &cam_side,
-            960,
-            560,
-        ) {
-            let cap = if project.domain.thermal_enabled {
-                "2. Side Section — Temperature & CHT (°C)"
-            } else {
-                "2. Side Section — Static Pressure Δp (Pa)"
-            };
-            shots.push((cap, encode_png_base64(&png)));
+        for (caption, vs, cam) in report_views(&project, &view, &camera, lang.is_ko()) {
+            let (grid, fields) = (engine.grid(), engine.fields());
+            match render_headless_png(&project, grid, fields, &vs, &cam, 960, 560) {
+                Ok(png) => shots.push((caption, encode_png_base64(&png))),
+                Err(e) => {
+                    eprintln!("  report without pictures: {e}");
+                    break;
+                }
+            }
         }
         let html = export_client_html_report(
             &project,
@@ -337,7 +357,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
             &engine.probe_history,
             None,
             &shots,
-            Language::Ko,
+            lang,
         );
         std::fs::write(&hp, html).map_err(|e| e.to_string())?;
         println!("  wrote Client HTML/PDF Report -> {hp}");
@@ -346,45 +366,11 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         let mut vs = ViewportSettings::default();
         vs.show_vectors = show_vectors;
         vs.show_contours = show_contours;
-        vs.field = match field_str.as_str() {
-            "velocity" => FieldKind::VelocityMag,
-            "mean_velocity" => FieldKind::MeanVelocityMag,
-            "pressure" => FieldKind::Pressure,
-            "vorticity" => FieldKind::Vorticity,
-            "q_criterion" => FieldKind::QCriterion,
-            "vel_rms" => FieldKind::TurbulenceRms,
-            "wss" => FieldKind::WallShearStress,
-            "y_plus" => FieldKind::YPlus,
-            "nut" => FieldKind::TurbulentViscosity,
-            "air_age" => FieldKind::AirAge,
-            "liquid_alpha" => FieldKind::LiquidFraction,
-            "species_ppm" => FieldKind::SpeciesConc,
-            "temperature" | "temp" => FieldKind::TemperatureC,
-            _ => {
-                if project.domain.multiphase_vof {
-                    FieldKind::LiquidFraction
-                } else if project.domain.thermal_enabled {
-                    FieldKind::TemperatureC
-                } else if project.domain.species_enabled {
-                    FieldKind::SpeciesConc
-                } else {
-                    FieldKind::VelocityMag
-                }
-            }
-        };
+        vs.field = field.unwrap_or(FieldKind::main_of(&project));
+        vs.colormap = vs.field.default_colormap();
         if vs.field == FieldKind::LiquidFraction {
-            vs.colormap = kflow_solver::ColormapKind::Turbo;
             vs.show_streamlines = false;
             vs.show_particles = false;
-        } else if matches!(
-            vs.field,
-            FieldKind::SpeciesConc | FieldKind::TurbulenceRms | FieldKind::YPlus
-        ) {
-            vs.colormap = kflow_solver::ColormapKind::Viridis;
-        } else if vs.field == FieldKind::Pressure {
-            vs.colormap = kflow_solver::ColormapKind::Coolwarm;
-        } else if matches!(vs.field, FieldKind::WallShearStress | FieldKind::TemperatureC) {
-            vs.colormap = kflow_solver::ColormapKind::Inferno;
         }
         let mut cam = OrbitCamera::default();
         cam.fit_bounds(project.domain.min, project.domain.max);
@@ -483,7 +469,7 @@ fn cmd_sweep(args: &[String]) -> Result<(), String> {
     let mut file_path: Option<String> = None;
     let mut param_str = "inlet_velocity".to_string();
     let mut values_str = "5.0,10.0,15.0".to_string();
-    let mut steps = 90usize;
+    let mut max_steps = MAX_CASE_STEPS;
     let mut fast_grid = true;
     let mut out_csv: Option<String> = None;
 
@@ -494,13 +480,7 @@ fn cmd_sweep(args: &[String]) -> Result<(), String> {
             "--file" => file_path = Some(it.next().ok_or("--file needs PATH")?.clone()),
             "--param" => param_str = it.next().ok_or("--param needs name")?.clone(),
             "--values" => values_str = it.next().ok_or("--values needs v1,v2,...")?.clone(),
-            "--steps" => {
-                steps = it
-                    .next()
-                    .ok_or("--steps needs N")?
-                    .parse()
-                    .map_err(|_| "invalid --steps")?
-            }
+            "--max-steps" | "--steps" => max_steps = parse_steps(a, it.next())?,
             "--full-grid" => fast_grid = false,
             "--csv" => out_csv = Some(it.next().ok_or("--csv needs PATH")?.clone()),
             other => return Err(format!("unknown option `{other}`")),
@@ -510,50 +490,48 @@ fn cmd_sweep(args: &[String]) -> Result<(), String> {
     let param = SweepParam::from_id(&param_str).ok_or_else(|| {
         format!("unknown --param `{param_str}` (use inlet_velocity|fan_pressure|porous_resistance|altitude_m)")
     })?;
-    let values: Vec<f32> = values_str
+    let values = values_str
         .split(',')
-        .filter_map(|s| s.trim().parse::<f32>().ok())
-        .collect();
-    if values.is_empty() {
-        return Err("no numeric values parsed from --values".into());
-    }
-
-    let project = if let Some(fp) = &file_path {
-        Project::load_file(Path::new(fp))?
-    } else {
-        preset_by_id(&preset)
-    };
+        .map(|s| {
+            let v = s.trim().parse::<f32>().ok().filter(|v| v.is_finite());
+            v.ok_or_else(|| format!("--values: `{}` is not a number", s.trim()))
+        })
+        .collect::<Result<Vec<f32>, String>>()?;
+    let (project, _) = load_input(&preset, file_path.as_deref())?;
 
     println!(
-        "[KFlow Sweep] Project: {} | Param: {} ({}) | Points: {:?} | Steps: {}",
+        "[KFlow Sweep] Project: {} | Param: {} ({}) | Points: {:?} | Steps: until steady, at most {}",
         project.name,
         param.id(),
         param.unit(),
         values,
-        steps
+        max_steps
     );
-    let rows = run_parametric_sweep(&project, param, &values, steps, fast_grid);
+    let rows = run_parametric_sweep(&project, param, &values, max_steps, fast_grid);
     println!(
-        "  {:>10} | {:>9} | {:>9} | {:>8} | {:>8} | {:>8} | {}",
+        "  {:>10} | {:>9} | {:>9} | {:>8} | {:>8} | {:>8} | {:>6} | {}",
         param.unit(),
         "|u|_max",
         "dP Pa",
         "Cd",
         "Fan CFM",
         "Dead %",
+        "Steps",
         "Verdict"
     );
     println!("  {}", "-".repeat(78));
     for r in &rows {
         println!(
-            "  {:>10.3} | {:>9.2} | {:>9.2} | {:>8.3} | {:>8.1} | {:>7.1}% | {}",
+            "  {:>10.3} | {:>9.2} | {:>9.2} | {:>8.3} | {:>8.1} | {:>7.1}% | {:>6} | {}{}",
             r.param_value,
             r.max_velocity_m_s,
             r.pressure_drop_pa,
             r.drag_coeff_cd,
             r.fan_flow_cfm,
             r.dead_zone_pct,
-            r.verdict.label(false)
+            r.steps,
+            r.verdict.label(false),
+            if r.steady { "" } else { " (not steady)" }
         );
     }
 
@@ -567,7 +545,7 @@ fn cmd_sweep(args: &[String]) -> Result<(), String> {
 fn cmd_grid_study(args: &[String]) -> Result<(), String> {
     let mut preset = "wind_tunnel".to_string();
     let mut file_path: Option<String> = None;
-    let mut steps = 80usize;
+    let mut max_steps = MAX_CASE_STEPS;
     let mut out_csv: Option<String> = None;
 
     let mut it = args.iter();
@@ -575,37 +553,27 @@ fn cmd_grid_study(args: &[String]) -> Result<(), String> {
         match a.as_str() {
             "--preset" => preset = it.next().ok_or("--preset needs ID")?.clone(),
             "--file" => file_path = Some(it.next().ok_or("--file needs PATH")?.clone()),
-            "--steps" => {
-                steps = it
-                    .next()
-                    .ok_or("--steps needs N")?
-                    .parse()
-                    .map_err(|_| "invalid --steps")?
-            }
+            "--max-steps" | "--steps" => max_steps = parse_steps(a, it.next())?,
             "--csv" => out_csv = Some(it.next().ok_or("--csv needs PATH")?.clone()),
             other => return Err(format!("unknown option `{other}`")),
         }
     }
 
-    let project = if let Some(fp) = &file_path {
-        Project::load_file(Path::new(fp))?
-    } else {
-        preset_by_id(&preset)
-    };
+    let (project, _) = load_input(&preset, file_path.as_deref())?;
 
     println!(
-        "[KFlow Grid-Independence Study] Project: {} | Levels: Fast -> Standard -> Fine | Steps: {}",
-        project.name, steps
+        "[KFlow Grid-Independence Study] Project: {} | Levels: Fast -> Standard -> Fine | Steps: until steady, at most {}",
+        project.name, max_steps
     );
     let cancel = std::sync::atomic::AtomicBool::new(false);
-    let rows = run_grid_independence_study(&project, steps, &cancel, |done, total| {
+    let rows = run_grid_independence_study(&project, max_steps, &cancel, |done, total| {
         if done > 0 {
             println!("  completed level {done}/{total}");
         }
     });
     println!(
-        "  {:<10} | {:>14} | {:>8} | {:>9} | {:>9} | {:>8} | {:>8}",
-        "Preset", "Grid", "dx (mm)", "|u|_max", "dP Pa", "Cd", "GCI (%)"
+        "  {:<10} | {:>14} | {:>8} | {:>9} | {:>9} | {:>8} | {:>8} | {:>6}",
+        "Preset", "Grid", "dx (mm)", "|u|_max", "dP Pa", "Cd", "GCI (%)", "Steps"
     );
     println!("  {}", "-".repeat(80));
     for r in &rows {
@@ -614,7 +582,7 @@ fn cmd_grid_study(args: &[String]) -> Result<(), String> {
             .map(|v| format!("{v:>7.2}%"))
             .unwrap_or_else(|| format!("{:>8}", "-"));
         println!(
-            "  {:<10} | {:>3}x{:>3}x{:<4} | {:>8.2} | {:>9.2} | {:>9.2} | {:>8.3} | {}",
+            "  {:<10} | {:>3}x{:>3}x{:<4} | {:>8.2} | {:>9.2} | {:>9.2} | {:>8.3} | {} | {:>6}{}",
             r.preset_label,
             r.dims[0],
             r.dims[1],
@@ -623,7 +591,9 @@ fn cmd_grid_study(args: &[String]) -> Result<(), String> {
             r.max_velocity_m_s,
             r.pressure_drop_pa,
             r.drag_coeff_cd,
-            gci
+            gci,
+            r.steps,
+            if r.steady { "" } else { " (not steady)" }
         );
     }
     if let Some(cp) = out_csv {

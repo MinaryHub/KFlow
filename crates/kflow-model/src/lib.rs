@@ -13,7 +13,7 @@ pub use materials::{
     fluid_thermal_cond_temp_multiplier, fluid_viscosity_temp_multiplier, FanDatasheetPreset,
     FluidMaterial, SolidMaterial, ThermalComponentPreset,
 };
-pub use presets::{list_presets, preset_by_id, PresetInfo};
+pub use presets::{find_preset, list_presets, preset_by_id, PresetInfo};
 pub use project::{
     AblTerrain, DetectedCadPort, DomainBoundaries, DomainConfig, FaceBoundary, FaceId,
     FlowDirection, FlowRateUnit, GridPreset, MonitorProbe, PartRole, PartShape, PartThermal,

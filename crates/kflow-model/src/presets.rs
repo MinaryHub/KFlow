@@ -70,15 +70,21 @@ pub fn list_presets() -> Vec<PresetInfo> {
     ]
 }
 
+/// The built-in example `id`, or the wind tunnel when there is none of that name.
 pub fn preset_by_id(id: &str) -> Project {
-    match id {
+    find_preset(id).unwrap_or_else(build_wind_tunnel)
+}
+
+pub fn find_preset(id: &str) -> Option<Project> {
+    Some(match id {
+        "wind_tunnel" => build_wind_tunnel(),
         "axial_fan_duct" | "axial_fan_server" => build_axial_fan_duct(),
         "dam_break_tank" => build_dam_break_tank(),
         "room_ventilation" | "room_hvac" => build_room_ventilation(),
         "pipe_manifold" | "liquid_coldplate" => build_pipe_manifold(),
         "urban_wind" => build_urban_wind(),
-        _ => build_wind_tunnel(),
-    }
+        _ => return None,
+    })
 }
 
 fn build_wind_tunnel() -> Project {

@@ -40,6 +40,9 @@ struct CheckpointMeta {
     step_count: u64,
     sim_time_s: f32,
     aero_force_n: [f32; 3],
+    /// Samples in `averages.bin`.
+    #[serde(default)]
+    avg_samples: u32,
     #[serde(default)]
     history: Vec<ResidualPoint>,
     #[serde(default)]
@@ -86,6 +89,7 @@ pub fn save_checkpoint_bytes(
                 step_count: engine.step_count(),
                 sim_time_s: fields.sim_time_s,
                 aero_force_n: fields.aero_force_n,
+                avg_samples: fields.avg_samples,
                 history: engine.history.clone(),
                 probe_history: engine.probe_history.clone(),
             };
@@ -108,10 +112,31 @@ pub fn save_checkpoint_bytes(
                 packed.push(fields.liquid_alpha[i]);
                 packed.push(fields.species_ppm[i]);
             }
-            zip.start_file("fields.bin", opts)
-                .map_err(|e| e.to_string())?;
-            let raw_bytes: &[u8] = bytemuck::cast_slice(&packed);
-            zip.write_all(raw_bytes).map_err(|e| e.to_string())?;
+            // Solver fields hardly compress, so a higher level would only cost time
+            let fast = opts.compression_level(Some(1));
+            let mut write_f32s = |name: &str, data: &[f32]| -> Result<(), String> {
+                zip.start_file(name, fast).map_err(|e| e.to_string())?;
+                zip.write_all(bytemuck::cast_slice(data))
+                    .map_err(|e| e.to_string())
+            };
+            write_f32s("fields.bin", &packed)?;
+            if project.domain.thermal_enabled && fields.temperature_c.len() == total {
+                write_f32s("temperature.bin", &fields.temperature_c)?;
+            }
+            if fields.avg_samples > 0
+                && fields.mean_velocity.len() == total
+                && fields.mean_pressure_pa.len() == total
+                && fields.vel_m2.len() == total
+            {
+                // [mean ux, uy, uz, mean p, m2] per cell
+                let averages: Vec<f32> = (0..total)
+                    .flat_map(|i| {
+                        let [x, y, z] = fields.mean_velocity[i];
+                        [x, y, z, fields.mean_pressure_pa[i], fields.vel_m2[i]]
+                    })
+                    .collect();
+                write_f32s("averages.bin", &averages)?;
+            }
         }
 
         zip.finish().map_err(|e| e.to_string())?;
@@ -163,69 +188,58 @@ pub fn load_checkpoint_bytes(bytes: &[u8]) -> Result<(Project, Option<LoadedChec
     }
 
     let total = meta.dims[0] * meta.dims[1] * meta.dims[2];
-    let expected_bytes = total * 8 * std::mem::size_of::<f32>();
-    let raw_bytes = match archive.by_name("fields.bin") {
-        Ok(entry) => {
-            if entry.size() as usize != expected_bytes || entry.size() > (512 << 20) {
-                return Ok((project, None));
-            }
-            let mut buf = Vec::with_capacity(expected_bytes);
-            entry
-                .take(512 << 20)
-                .read_to_end(&mut buf)
-                .map_err(|e| e.to_string())?;
-            buf
+    // Reads an array of exactly `count` numbers
+    let mut read_f32s = |name: &str, count: usize| -> Option<Vec<f32>> {
+        let mut entry = archive.by_name(name).ok()?;
+        if entry.size() != 4 * count as u64 {
+            return None;
         }
-        Err(_) => return Ok((project, None)),
+        let mut data = vec![0.0f32; count];
+        entry.read_exact(bytemuck::cast_slice_mut(&mut data)).ok()?;
+        Some(data)
     };
-
-    if raw_bytes.len() != expected_bytes {
+    let Some(packed) = read_f32s("fields.bin", total * 8) else {
         return Ok((project, None));
-    }
+    };
+    let temperature_c = read_f32s("temperature.bin", total)
+        .unwrap_or_else(|| vec![project.domain.ambient_temp_c; total]);
+    let averages = (meta.avg_samples > 0)
+        .then(|| read_f32s("averages.bin", total * 5))
+        .flatten();
 
-    let mut velocity = Vec::with_capacity(total);
-    let mut pressure_pa = Vec::with_capacity(total);
-    let mut eddy_viscosity = Vec::with_capacity(total);
-    let mut air_age_s = Vec::with_capacity(total);
-    let mut liquid_alpha = Vec::with_capacity(total);
-    let mut species_ppm = Vec::with_capacity(total);
+    let column = |k: usize| packed.iter().skip(k).step_by(8).copied().collect::<Vec<f32>>();
+    let velocity: Vec<[f32; 3]> = packed.chunks_exact(8).map(|c| [c[0], c[1], c[2]]).collect();
+    let pressure_pa = column(3);
 
-    for chunk in raw_bytes.chunks_exact(8 * 4) {
-        let f = |k: usize| -> f32 {
-            let b = [
-                chunk[k * 4],
-                chunk[k * 4 + 1],
-                chunk[k * 4 + 2],
-                chunk[k * 4 + 3],
-            ];
-            f32::from_le_bytes(b)
-        };
-        velocity.push([f(0), f(1), f(2)]);
-        pressure_pa.push(f(3));
-        eddy_viscosity.push(f(4));
-        air_age_s.push(f(5));
-        liquid_alpha.push(f(6));
-        species_ppm.push(f(7));
-    }
-
-    let mean_velocity = velocity.clone();
-    let mean_pressure_pa = pressure_pa.clone();
+    let avg_samples = averages.as_ref().map_or(0, |_| meta.avg_samples);
+    let (mean_velocity, mean_pressure_pa, vel_m2) = match &averages {
+        Some(a) => (
+            a.chunks_exact(5).map(|c| [c[0], c[1], c[2]]).collect(),
+            a.iter().skip(3).step_by(5).copied().collect(),
+            a.iter().skip(4).step_by(5).copied().collect::<Vec<f32>>(),
+        ),
+        None => (velocity.clone(), pressure_pa.clone(), vec![0.0; total]),
+    };
+    let vel_rms = vel_m2
+        .iter()
+        .map(|m2| (m2.max(0.0) / (3.0 * avg_samples.max(1) as f32)).sqrt())
+        .collect();
     let fields = MacroFields {
         dims: meta.dims,
         origin: meta.origin,
         dx: meta.dx,
         velocity,
         pressure_pa,
-        eddy_viscosity,
-        air_age_s,
-        liquid_alpha,
-        species_ppm,
-        temperature_c: vec![project.domain.ambient_temp_c; total],
+        eddy_viscosity: column(4),
+        air_age_s: column(5),
+        liquid_alpha: column(6),
+        species_ppm: column(7),
+        temperature_c,
         mean_velocity,
         mean_pressure_pa,
-        vel_rms: vec![0.0; total],
-        vel_m2: vec![0.0; total],
-        avg_samples: 0,
+        vel_rms,
+        vel_m2,
+        avg_samples,
         aero_force_n: meta.aero_force_n,
         sim_time_s: meta.sim_time_s,
     };
