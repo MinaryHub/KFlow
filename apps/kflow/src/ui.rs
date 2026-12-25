@@ -482,7 +482,10 @@ pub struct UiState {
     /// Keyboard-shortcut reference window (F1)
     pub show_shortcuts: bool,
     /// Collapse the floating viewport visualization HUD to a single compact row
-    pub hud_collapsed: bool,
+    /// The 3D view is too small for the full set of controls.
+    pub small_viewport: bool,
+    /// Viewport controls folded away; until the user decides, small windows fold them.
+    pub hud_collapsed: Option<bool>,
     /// Playback speed (× of the standard viewing speed) for tracers, slice streaks and replay
     pub playback_speed: f32,
     /// Also scale the live solver stepping rate by the playback speed
@@ -598,7 +601,8 @@ impl Default for UiState {
             steps_per_sec: 0.0,
             geom_build_ms: 0.0,
             show_shortcuts: false,
-            hud_collapsed: false,
+            hud_collapsed: None,
+            small_viewport: false,
             playback_speed: crate::playback::DEFAULT_SPEED,
             sync_solver_speed: true,
             realtime_factor: 0.0,
@@ -749,7 +753,7 @@ fn handle_shortcuts(ui: &egui::Ui, state: &mut UiState, actions: &mut Vec<UiActi
             state.animate_flow = !state.animate_flow;
         }
         if i.consume_key(Modifiers::NONE, Key::H) {
-            state.hud_collapsed = !state.hud_collapsed;
+            state.hud_collapsed = Some(!state.hud_collapsed.unwrap_or(state.small_viewport));
         }
         // Playback: [ / ] slower / faster, , / . frame back / forward, End = back to live
         if i.consume_key(Modifiers::NONE, Key::OpenBracket) {
@@ -1059,32 +1063,34 @@ fn draw_desktop_shell(
                     state.show_sidebar = !state.show_sidebar;
                 }
                 ui.label(RichText::new("KFlow").strong().size(17.0).color(pal.accent));
-                let ver_btn = egui::Button::new(
-                    RichText::new(format!("v{CURRENT_VERSION}"))
-                        .monospace()
-                        .size(11.0)
-                        .color(pal.text_muted),
-                )
-                .fill(pal.bg_card)
-                .stroke(Stroke::new(1.0, pal.border))
-                .corner_radius(CornerRadius::same(10));
-                if ui
-                    .add(ver_btn)
-                    .on_hover_text(if ko {
-                        format!("KFlow v{CURRENT_VERSION} · 클릭하여 업데이트 확인")
-                    } else {
-                        format!("KFlow v{CURRENT_VERSION} · Click to check for updates")
-                    })
-                    .clicked()
-                {
-                    state.update_modal_open = true;
-                    if matches!(
-                        state.update_status,
-                        UpdateUiStatus::Idle
-                            | UpdateUiStatus::UpToDate { .. }
-                            | UpdateUiStatus::Error(_)
-                    ) {
-                        actions.push(UiAction::CheckForUpdates { silent: false });
+                if avail_w >= 1240.0 {
+                    let ver_btn = egui::Button::new(
+                        RichText::new(format!("v{CURRENT_VERSION}"))
+                            .monospace()
+                            .size(11.0)
+                            .color(pal.text_muted),
+                    )
+                    .fill(pal.bg_card)
+                    .stroke(Stroke::new(1.0, pal.border))
+                    .corner_radius(CornerRadius::same(10));
+                    if ui
+                        .add(ver_btn)
+                        .on_hover_text(if ko {
+                            format!("KFlow v{CURRENT_VERSION} · 클릭하여 업데이트 확인")
+                        } else {
+                            format!("KFlow v{CURRENT_VERSION} · Click to check for updates")
+                        })
+                        .clicked()
+                    {
+                        state.update_modal_open = true;
+                        if matches!(
+                            state.update_status,
+                            UpdateUiStatus::Idle
+                                | UpdateUiStatus::UpToDate { .. }
+                                | UpdateUiStatus::Error(_)
+                        ) {
+                            actions.push(UiAction::CheckForUpdates { silent: false });
+                        }
                     }
                 }
                 toolbar_divider(ui, pal);
@@ -1202,28 +1208,32 @@ fn draw_desktop_shell(
                 toolbar_divider(ui, pal);
 
                 // Quick Preset Picker
-                egui::ComboBox::from_id_salt("top_preset")
-                    .selected_text(
-                        RichText::new(format!("📦 {}", display_name(&project.name, ko))).color(pal.text),
-                    )
-                    .width(if compact { 150.0 } else { 205.0 })
-                    .truncate()
-                    .show_ui(ui, |ui| {
-                        for p in list_presets() {
-                            let title = if ko { p.title_ko } else { p.title_en };
-                            let sub = if ko { p.subtitle_ko } else { p.subtitle_en };
-                            let selected = project.preset_id.as_deref() == Some(p.id);
-                            if ui
-                                .selectable_label(selected, title)
-                                .on_hover_text(sub)
-                                .clicked()
-                            {
-                                actions.push(UiAction::LoadPreset(p.id.to_string()));
+                let width = (avail_w - 945.0).clamp(130.0, 260.0);
+                ui.scope(|ui| {
+                    ui.set_max_width(width + 24.0);
+                    egui::ComboBox::from_id_salt("top_preset")
+                        .selected_text(
+                            RichText::new(format!("📦 {}", display_name(&project.name, ko))).color(pal.text),
+                        )
+                        .width(width)
+                        .truncate()
+                        .show_ui(ui, |ui| {
+                            for p in list_presets() {
+                                let title = if ko { p.title_ko } else { p.title_en };
+                                let sub = if ko { p.subtitle_ko } else { p.subtitle_en };
+                                let selected = project.preset_id.as_deref() == Some(p.id);
+                                if ui
+                                    .selectable_label(selected, title)
+                                    .on_hover_text(sub)
+                                    .clicked()
+                                {
+                                    actions.push(UiAction::LoadPreset(p.id.to_string()));
+                                }
                             }
-                        }
-                    })
-                    .response
-                    .on_hover_text(if ko { "원클릭 예제 프리셋" } else { "1-click starter presets" });
+                        })
+                        .response
+                        .on_hover_text(if ko { "원클릭 예제 프리셋" } else { "1-click starter presets" });
+                });
 
                 if toolbar_button(ui, pal, "📂", if ko { "열기" } else { "Open" }, compact,
                     &tip(ko, ".kflow · .kreate · CAD 파일 열기 (드래그&드롭 지원)", "Open .kflow / .kreate / CAD (drag & drop supported)", "Ctrl+O")).clicked()
@@ -1899,7 +1909,7 @@ fn draw_mobile_shell(
 
                 // Dismissible Status Toast Banner (only when viewport has room & no probe card overlap)
                 if !state.status_banner.is_empty() && rect.height() > 210.0 {
-                    draw_mobile_toast(ui, pal, rect, state, view);
+                    draw_mobile_toast(ui, pal, rect, state);
                 }
 
                 // Bottom-Left Probe Readout Card & Bottom-Right Compact Colorbar
@@ -2327,7 +2337,16 @@ fn draw_viewport_3d_labels(
     let line_layer = painter.add(egui::Shape::Noop);
     let mut lines = Vec::new();
     // Labels keep clear of the floating panels
-    let mut placed: Vec<Rect> = ["kflow_vp_hud", "kflow_orient_gizmo", "kflow_colorbar", "kflow_probe_hud"]
+    let mut placed: Vec<Rect> = [
+        "kflow_vp_hud",
+        "kflow_orient_gizmo",
+        "kflow_colorbar",
+        "kflow_probe_hud",
+        "kflow_mobile_telemetry",
+        "kflow_mobile_rail",
+        "kflow_mobile_toast",
+        "kflow_mobile_viz_sheet",
+    ]
         .into_iter()
         .filter_map(|id| ui.ctx().memory(|m| m.area_rect(egui::Id::new(id))))
         .collect();
@@ -2617,25 +2636,41 @@ fn draw_mobile_toast(
     pal: Palette,
     vp_rect: Rect,
     state: &mut UiState,
-    view: &ViewportSettings,
 ) {
+    // A message shows for a few seconds and then gives the view back
+    const SHOWN_FOR: f64 = 7.0;
+    let id = egui::Id::new("kflow_mobile_toast");
+    let now = ui.input(|i| i.time);
+    let since = ui.data_mut(|d| {
+        let shown = d.get_temp_mut_or_insert_with(id, || (String::new(), now));
+        if shown.0 != state.status_banner {
+            *shown = (state.status_banner.clone(), now);
+        }
+        shown.1
+    });
+    let left = since + SHOWN_FOR - now;
+    if left <= 0.0 {
+        return;
+    }
+    ui.ctx().request_repaint_after_secs(left as f32);
+
     let max_w = (vp_rect.width() - 80.0).clamp(180.0, 340.0);
-    let bottom_clear = if view.scale_lock {
-        98.0
-    } else if state.last_click_probe.is_some() {
-        92.0
-    } else {
-        70.0
-    };
-    let pos = egui::pos2(vp_rect.left() + 10.0, vp_rect.bottom() - bottom_clear - 32.0);
-    if pos.y < vp_rect.top() + 72.0 {
+    // Sits on top of whatever panel is at the bottom of the view
+    let floor = ["kflow_colorbar", "kflow_probe_hud"]
+        .into_iter()
+        .filter_map(|id| ui.ctx().memory(|m| m.area_rect(egui::Id::new(id))))
+        .map(|r| r.top())
+        .fold(vp_rect.bottom() - 4.0, f32::min);
+    let pos = egui::pos2(vp_rect.left() + 10.0, floor - 6.0);
+    if pos.y < vp_rect.top() + 240.0 {
         return;
     }
     egui::Area::new(egui::Id::new("kflow_mobile_toast"))
+        .pivot(egui::Align2::LEFT_BOTTOM)
         .fixed_pos(pos)
         .show(ui.ctx(), |ui| {
             Frame::NONE
-                .fill(pal.bg_card.gamma_multiply(0.92))
+                .fill(pal.bg_card)
                 .stroke(Stroke::new(1.0, pal.accent.gamma_multiply(0.65)))
                 .corner_radius(CornerRadius::same(10))
                 .inner_margin(Margin::symmetric(9, 5))
@@ -2679,33 +2714,38 @@ fn draw_mobile_action_rail(
                         ui.spacing_mut().item_spacing.y = 4.0;
 
                         let rail_btn = |ui: &mut egui::Ui, icon: &str, label: &str, active: bool| {
-                            let mut job = egui::text::LayoutJob::default();
-                            job.halign = Align::Center;
-                            job.append(
-                                icon,
-                                0.0,
-                                egui::TextFormat {
-                                    font_id: egui::FontId::proportional(14.5),
-                                    color: if active { pal.on_accent } else { pal.text },
-                                    ..Default::default()
-                                },
+                            let (rect, resp) =
+                                ui.allocate_exact_size(Vec2::new(48.0, 44.0), Sense::click());
+                            let (fill, icon_color, text_color) = if active {
+                                (pal.accent, pal.on_accent, pal.on_accent)
+                            } else if resp.is_pointer_button_down_on() {
+                                (pal.bg_elevated, pal.text, pal.text)
+                            } else {
+                                (pal.bg_panel, pal.text, pal.text_muted)
+                            };
+                            let painter = ui.painter();
+                            painter.rect(
+                                rect,
+                                CornerRadius::same(10),
+                                fill,
+                                Stroke::new(1.0, pal.border),
+                                egui::StrokeKind::Inside,
                             );
-                            job.append(
-                                &format!("\n{label}"),
-                                0.0,
-                                egui::TextFormat {
-                                    font_id: egui::FontId::proportional(9.5),
-                                    color: if active { pal.on_accent } else { pal.text_muted },
-                                    ..Default::default()
-                                },
-                            );
-                            ui.add(
-                                egui::Button::new(job)
-                                    .fill(if active { pal.accent } else { pal.bg_panel })
-                                    .corner_radius(CornerRadius::same(10))
-                                    .min_size(Vec2::new(46.0, 40.0)),
-                            )
-                            .clicked()
+                            for (y, text, size, color) in
+                                [(15.0, icon, 16.0, icon_color), (33.0, label, 11.0, text_color)]
+                            {
+                                painter.text(
+                                    rect.center_top() + Vec2::new(0.0, y),
+                                    egui::Align2::CENTER_CENTER,
+                                    text,
+                                    egui::FontId::proportional(size),
+                                    color,
+                                );
+                            }
+                            resp.widget_info(|| {
+                                egui::WidgetInfo::selected(egui::WidgetType::Button, true, active, label)
+                            });
+                            resp.clicked()
                         };
 
                         if rail_btn(
@@ -2770,7 +2810,7 @@ fn draw_mobile_viz_sheet(
         .fixed_pos(pos)
         .show(ui.ctx(), |ui| {
             Frame::NONE
-                .fill(pal.hud_fill)
+                .fill(pal.bg_panel)
                 .stroke(Stroke::new(1.2, pal.accent))
                 .corner_radius(CornerRadius::same(14))
                 .inner_margin(Margin::same(10))
@@ -6587,6 +6627,7 @@ fn draw_viewport_hud(
 ) {
     let pos = vp_rect.left_top() + Vec2::new(10.0, 10.0);
     let max_w = (vp_rect.width() - GIZMO_WIDTH - 60.0).clamp(240.0, 900.0);
+    state.small_viewport = vp_rect.width() < 780.0 || vp_rect.height() < 540.0;
     let t = |k: &'static str, e: &'static str| if ko { k } else { e };
     let small = |text: &str| RichText::new(text).size(11.5).color(pal.text_muted);
     let mut dirty = false;
@@ -6601,7 +6642,7 @@ fn draw_viewport_hud(
                 .show(ui, |ui| {
                     ui.set_max_width(max_w);
                     ui.spacing_mut().item_spacing = Vec2::new(12.0, 5.0);
-                    let collapsed = state.hud_collapsed;
+                    let collapsed = state.hud_collapsed.unwrap_or(state.small_viewport);
 
                     // Colour field and slice plane
                     ui.horizontal_wrapped(|ui| {
@@ -6615,7 +6656,7 @@ fn draw_viewport_hud(
                                 ))
                                 .clicked()
                             {
-                                state.hud_collapsed = !state.hud_collapsed;
+                                state.hud_collapsed = Some(!collapsed);
                             }
                             let prev_field = view.field;
                             egui::ComboBox::from_id_salt("hud_field")
