@@ -413,11 +413,14 @@ fn test_multigrid_warm_start_prolongation() {
     sim.step_n(20);
     let fine_sum = sim.summary(&proj);
     assert!(fine_sum.max_velocity_m_s.is_finite() && fine_sum.max_velocity_m_s > 1.5);
-    // Confidence grows once the flow has crossed the refined domain
-    sim.step_n(400);
+    // Confidence stays low until the flow on the refined grid has settled
+    assert!(!fine_sum.settled && fine_sum.confidence_pct <= 55.0);
+    sim.run_until_steady(&proj, 4000, &mut |_| true);
     let settled = sim.summary(&proj);
     assert!(
-        settled.confidence_pct > 60.0 && settled.confidence_pct > fine_sum.confidence_pct,
+        settled.settled
+            && settled.confidence_pct > 60.0
+            && settled.confidence_pct > fine_sum.confidence_pct,
         "confidence {:.0}% -> {:.0}%",
         fine_sum.confidence_pct,
         settled.confidence_pct
@@ -800,6 +803,25 @@ fn test_focus_refinement_is_steady_and_agrees_on_cpu_and_gpu() {
             assert!((g - c).abs() < 1.5, "force {k}: {g:.2} N on the GPU, {c:.2} N on the CPU");
         }
     }
+}
+
+/// A run that is still starting up must not be signed off, however many steps it took.
+#[test]
+fn test_no_sign_off_before_the_flow_has_settled() {
+    let mut proj = preset_by_id("wind_tunnel");
+    proj.domain.grid_preset = GridPreset::Fast;
+    let mut sim = SimulationEngine::new_cpu(&proj);
+    sim.step_n(150);
+    let early = sim.summary(&proj);
+    assert!(!early.settled && !early.converged, "{:.2} crossings", early.flow_throughs);
+    assert!(early.sign_off.grade.starts_with('C'), "{}", early.sign_off.grade);
+    assert!(early.confidence_pct <= 55.0, "{}", early.confidence_pct);
+
+    sim.run_until_steady(&proj, 4000, &mut |_| true);
+    let late = sim.summary(&proj);
+    assert!(late.settled && late.converged);
+    assert!(!late.sign_off.grade.starts_with('C'), "{}", late.sign_off.grade);
+    assert!(late.confidence_pct > early.confidence_pct + 20.0);
 }
 
 /// Drag is the force along the wind, whichever way it blows.

@@ -1467,7 +1467,7 @@ pub enum SafetyVerdict {
 impl SafetyVerdict {
     pub fn label(self, ko: bool) -> &'static str {
         match (self, ko) {
-            (Self::Safe, true) => "양호 · 정상 유동",
+            (Self::Safe, true) => "양호 · 경고 없음",
             (Self::Safe, false) => "OPTIMAL · Healthy Flow",
             (Self::Caution, true) => "주의 · 차압/정체 검토",
             (Self::Caution, false) => "CAUTION · High ΔP / Stagnation",
@@ -1587,6 +1587,10 @@ pub struct SimulationSummary {
     /// How many times the fastest flow has crossed the longest side of the domain so far.
     #[serde(default)]
     pub flow_throughs: f32,
+    /// The start-up transient is over: the flow is steady or, if it keeps fluctuating, has crossed
+    /// the domain often enough for averages. Until then the numbers still change.
+    #[serde(default)]
+    pub settled: bool,
     pub converged: bool,
     pub backend_name: String,
     /// Active discretization & precision tier (`D3Q19 RR-LBM · FP16S` or `D3Q27 Cumulant · FP32`).
@@ -1943,6 +1947,7 @@ pub fn summarize_simulation(
     steps: u64,
     backend_name: &str,
     speed_limit: f32,
+    converged: bool,
 ) -> SimulationSummary {
     let fluid = project.domain.fluid();
     let dx = grid.dx;
@@ -2538,7 +2543,7 @@ pub fn summarize_simulation(
         })
         .collect();
 
-    let (headline_ko, headline_en, advice_ko, advice_en) = build_plain_advice(
+    let (mut headline_ko, mut headline_en, advice_ko, advice_en) = build_plain_advice(
         project,
         overall_verdict,
         max_vel,
@@ -2602,14 +2607,23 @@ pub fn summarize_simulation(
         )
     };
 
-    // Development of the flow: a through-flow says little before it has crossed the domain once.
+    // Development of the flow: it says little before it has crossed the domain a few times.
     let length = nx.max(ny).max(nz) as f32 * grid.dx;
     let flow_throughs = fields.sim_time_s * max_vel / length.max(1e-6);
-    let mut developed = steps as f32 / 140.0;
-    if max_mflow > 1e-7 {
-        developed = developed.min(flow_throughs);
+    let mut developed = (steps as f32 / 140.0).min(1.0);
+    if !converged && !project.domain.multiphase_vof {
+        developed = developed.min(flow_throughs / 3.0);
     }
-    let step_score = developed.clamp(0.0, 1.0) * 45.0;
+    let settled = converged || developed >= 1.0;
+    if !settled && steps > 0 && overall_verdict == SafetyVerdict::Safe {
+        headline_ko = format!(
+            "최대 유속 {max_vel:.2} m/s · 정압 강하 {dp:.1} Pa — 유동이 아직 자리 잡는 중이라 수치가 계속 바뀝니다."
+        );
+        headline_en = format!(
+            "Peak speed {max_vel:.2} m/s · ΔP = {dp:.1} Pa — the flow is still settling, so the numbers keep changing."
+        );
+    }
+    let step_score = developed * if converged { 45.0 } else { 35.0 };
     let avg_bonus = ((fields.avg_samples as f32) / 10.0).clamp(0.0, 1.0) * 15.0;
     let mass_score = if max_mflow > 1e-7 {
         (1.0 - (mass_balance_err_pct / 25.0).clamp(0.0, 1.0)) * 25.0
@@ -2626,11 +2640,13 @@ pub fn summarize_simulation(
     let confidence_pct = if steps == 0 {
         0.0
     } else {
-        (step_score + avg_bonus + mass_score + grid_score).clamp(5.0, 99.0)
+        let bonus = if converged { 8.0 } else { 0.0 };
+        let most = if settled { 99.0 } else { 55.0 };
+        (step_score + avg_bonus + mass_score + grid_score + bonus).clamp(5.0, most)
     };
 
     let sign_off = build_engineering_sign_off(
-        steps,
+        (settled, flow_throughs, steps),
         max_mflow,
         mass_balance_err_pct,
         min_dim,
@@ -2658,7 +2674,8 @@ pub fn summarize_simulation(
         steps,
         sim_time_s: fields.sim_time_s,
         flow_throughs,
-        converged: false,
+        settled,
+        converged,
         backend_name: backend_name.to_string(),
         precision_tier_label,
         grid_dims: grid.dims,
@@ -2945,7 +2962,7 @@ impl SimulationSummary {
 }
 
 fn build_engineering_sign_off(
-    steps: u64,
+    (settled, flow_throughs, steps): (bool, f32, u64),
     max_mflow: f32,
     mass_balance_err_pct: f32,
     min_dim: usize,
@@ -2953,7 +2970,6 @@ fn build_engineering_sign_off(
     speed_limited: bool,
     verdict: SafetyVerdict,
 ) -> EngineeringSignOff {
-    let c_steps = steps >= 140;
     let c_mass = max_mflow <= 1e-7 || mass_balance_err_pct <= 8.0;
     let c_grid = min_dim >= 24 && (mean_y_plus <= 250.0 || mean_y_plus == 0.0);
     let c_mach = !speed_limited;
@@ -2961,8 +2977,8 @@ fn build_engineering_sign_off(
 
     let checks_ko = vec![
         (
-            c_steps,
-            format!("수치 수렴 성숙도 ({steps} 스텝 완료, 권장 ≥ 140)"),
+            settled,
+            format!("유동 정상 상태 도달 (도메인 통과 {flow_throughs:.1}회, {steps} 스텝)"),
         ),
         (
             c_mass,
@@ -2983,8 +2999,8 @@ fn build_engineering_sign_off(
     ];
     let checks_en = vec![
         (
-            c_steps,
-            format!("Iteration maturity ({steps} steps, target ≥ 140)"),
+            settled,
+            format!("Flow has settled ({flow_throughs:.1} domain crossings, {steps} steps)"),
         ),
         (
             c_mass,
@@ -3007,7 +3023,8 @@ fn build_engineering_sign_off(
     let passed_checks = checks_ko.iter().filter(|(ok, _)| *ok).count();
     let total_checks = checks_ko.len();
     let grade = match passed_checks {
-        5 if min_dim >= 36 && steps >= 240 => "A+ (Contract Sign-Off)".to_string(),
+        _ if !settled => "C (Preliminary Screening)".to_string(),
+        5 if min_dim >= 36 => "A+ (Contract Sign-Off)".to_string(),
         5 => "A (Verified)".to_string(),
         4 => "B (Engineering Review)".to_string(),
         _ => "C (Preliminary Screening)".to_string(),

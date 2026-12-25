@@ -535,6 +535,7 @@ impl SimulationEngine {
             self.step_count(),
             &self.backend_label,
             lbm_cpu::MAX_U_LB * self.scaling().vel_scale,
+            self.is_converged(project),
         );
         populate_probe_spectra(
             &mut sum.probe_readings,
@@ -542,10 +543,6 @@ impl SimulationEngine {
             project,
             sum.max_velocity_m_s.max(0.01),
         );
-        sum.converged = self.is_converged(project);
-        if sum.converged {
-            sum.confidence_pct = (sum.confidence_pct + 8.0).min(99.0);
-        }
         sum
     }
 }

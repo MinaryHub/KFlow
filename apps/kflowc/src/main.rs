@@ -94,7 +94,7 @@ fn parse_steps(name: &str, value: Option<&String>) -> Result<usize, String> {
 fn main() {
     cleanup_previous_update();
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
+    if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
         print_help();
         return;
     }
@@ -255,6 +255,8 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
 
     let chunk = 40usize;
     let mut done = 0usize;
+    // A restored run continues its step count
+    let last_step = engine.step_count() + steps as u64;
     while done < steps {
         let c = (steps - done).min(chunk);
         let res = engine.step_n(c);
@@ -262,7 +264,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         done += c;
         println!(
             "  step {:>4}/{} | vel_res={:.4e} | |u|_max={:.2} m/s | dP={:.2} Pa",
-            res.step, steps, res.velocity_residual, res.max_speed_m_s, res.pressure_drop_pa
+            res.step, last_step, res.velocity_residual, res.max_speed_m_s, res.pressure_drop_pa
         );
         if until_converged && engine.is_converged(&project) {
             break;

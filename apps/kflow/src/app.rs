@@ -1474,6 +1474,11 @@ impl KFlowApp {
                         );
                         self.ui_state.last_click_probe = Some(pr);
                         self.geom_dirty = true;
+                    } else {
+                        self.say(
+                            "📍 색이 칠해진 단면 위를 클릭하면 그 지점의 유속과 압력을 표시합니다.",
+                            "📍 Click on the coloured slice to read the speed and pressure there.",
+                        );
                     }
                 }
                 UiAction::PinActiveProbe => {
